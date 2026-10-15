@@ -68,7 +68,7 @@ private:
   int queenPromoCount_ = 0;                  ///< Number of queen promotions found.
   
   bool countermoveReturned_ = false;         ///< True if the countermove has already been returned.
-  int phase_ = 0;                            ///< Current phase: 0: Promos, 1: TT, 2: Captures, 3: Killers, 4: Countermove, 5: Quiets, 6: Bad Captures.
+  int phase_ = 0;                            ///< Current phase: 0: TT, 1: Promos, 2: Captures, 3: Killers, 4: Countermove, 5: Quiets, 6: Bad Captures.
 
 public:
   /**

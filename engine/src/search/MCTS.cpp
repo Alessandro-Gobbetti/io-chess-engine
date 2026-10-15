@@ -176,7 +176,7 @@ MCTSNode *MCTS::selectUCBChild(MCTSNode *node) const {
     return nullptr;
 
   MCTSNode *best = nullptr;
-  float bestUcb = -std::numeric_limits<float>::infinity();
+  float bestUcb = -1e30f;
 
   for (const auto &child : node->children) {
     float ucb = child->ucb(explorationConstant_);

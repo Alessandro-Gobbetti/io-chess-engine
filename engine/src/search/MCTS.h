@@ -38,7 +38,7 @@ struct MCTSNode {
    */
   float ucb(float explorationConstant) const {
     if (visits == 0)
-      return std::numeric_limits<float>::infinity();
+      return 1e9f;
     float avgValue = valueSum / visits;
     float exploration =
         explorationConstant * std::sqrt(std::log(parent->visits) / visits);

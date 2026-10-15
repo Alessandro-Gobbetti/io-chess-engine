@@ -155,7 +155,7 @@ private:
    * @param ply The distance from the root.
    * @return The resolved stable score.
    */
-  int quiescence(Board &board, int alpha, int beta, int ply);
+  int quiescence(Board &board, int alpha, int beta, int ply, int qsDepth = 0);
 
   /**
    * @brief Determines if the position can bypass a full neural network evaluation.

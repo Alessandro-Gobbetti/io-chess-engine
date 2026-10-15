@@ -92,34 +92,28 @@ int MovePicker::scoreMove(const Move &move, const Board &board,
 
 Move MovePicker::nextMove(const Board &board, const Negamax *search,
                           bool inCheck) {
-  // Phase 0: Queen promotions first (highest priority)
+  // Phase 0: Return TT move (highest priority, searched first)
   if (phase_ == 0) {
-    for (; nextQueenPromo_ < static_cast<int>(allMoves_.size());
-         ++nextQueenPromo_) {
-      const auto &move = allMoves_[nextQueenPromo_];
-      if (move.typeOf() == Move::PROMOTION &&
-          move.promotionType() == PieceType::QUEEN) {
-        nextQueenPromo_++;
-        return move;
+    phase_ = 1;
+    if (ttMove_ != Move(0)) {
+      for (const auto &m : allMoves_) {
+        if (m == ttMove_)
+          return ttMove_;
       }
     }
-    phase_ = 1;
   }
 
-  // Phase 1: Return TT move (if legal and not already returned)
+  // Phase 1: Queen promotions (skip TT move if already returned)
   if (phase_ == 1) {
-    phase_ = 2;
-    if (ttMove_ != Move(0)) {
-      bool alreadyReturned = (ttMove_.typeOf() == Move::PROMOTION &&
-                              ttMove_.promotionType() == PieceType::QUEEN);
-      if (!alreadyReturned) {
-        // Validate it is actually a legal move in this position
-        for (const auto &m : allMoves_) {
-          if (m == ttMove_)
-            return ttMove_;
-        }
+    while (nextQueenPromo_ < static_cast<int>(allMoves_.size())) {
+      const auto &move = allMoves_[nextQueenPromo_++];
+      if (move.typeOf() == Move::PROMOTION &&
+          move.promotionType() == PieceType::QUEEN) {
+        if (move != ttMove_)
+          return move;
       }
     }
+    phase_ = 2;
   }
 
   // Phase 2: Good Captures
@@ -234,7 +228,7 @@ void MovePicker::generateAndScoreCaptures(const Board &board,
     if (move == ttMove_)
       continue;
 
-    // Queen promotions are yielded in Phase 0; skip them here to avoid
+    // Queen promotions are yielded in Phase 1; skip them here to avoid
     // re-adding and re-searching the same move in later phases.
     if (move.typeOf() == Move::PROMOTION &&
         move.promotionType() == PieceType::QUEEN)
