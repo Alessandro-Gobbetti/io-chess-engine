@@ -22,11 +22,12 @@ void UciOptions::printOptions() const {
   std::cout << "option name BookPath type string default " << bookPath << "\n";
   std::cout << "option name BookPath2 type string default " << bookPath2 << "\n";
   std::cout << "option name SyzygyPath type string default " << tbPath << "\n";
+  std::cout << "option name SyzygyProbeDepth type spin default 5 min 0 max 100\n";
   std::cout << "option name Aggression type spin default 0 min -100 max 100\n";
   std::cout << "option name EvalNormalizationBase type spin default 750 min 0 max 2000\n";
   std::cout << "option name EvalNormalizationWeight type spin default 25 min 1 max 200\n";
   std::cout << "option name EnableEvalNormalization type check default true\n";
-  std::cout << "option name NativeRebuildEveryNEvals type spin default 0 min 0 max 1000000\n";
+  std::cout << "option name NativeRebuildEveryNEvals type spin default 1024 min 0 max 1000000\n";
   std::cout << "option name DisableTT type check default false\n";
   std::cout << "option name LazyEvalMaxDepth type spin default 6 min 0 max 10\n";
   std::cout << "option name LazyEvalBaseMargin type spin default 500 min 0 max 2000\n";
@@ -121,6 +122,9 @@ void UciOptions::setOption(const std::string& optionName, const std::string& val
   } else if (optionName == "SyzygyPath") {
     tbPath = value;
     if (uci) uci->initTablebase();
+  } else if (optionName == "SyzygyProbeDepth") {
+    syzygyProbeDepth = std::max(0, std::stoi(value));
+    std::cout << "info string SyzygyProbeDepth set to " << syzygyProbeDepth << std::endl;
   } else if (optionName == "DisableTT") {
     bool disable = (value == "true");
     if (uci) uci->setTTDisabled(disable);

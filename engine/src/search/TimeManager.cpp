@@ -177,8 +177,10 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
 
   // Fixed move time
   if (params.movetime > 0) {
-    int64_t available =
-        std::max(1, (params.movetime * 95) / 100 - config_.moveOverheadMs);
+    int64_t overhead = std::min(static_cast<int64_t>(config_.moveOverheadMs),
+                                static_cast<int64_t>(params.movetime / 5));
+    int64_t available = std::max(static_cast<int64_t>(config_.minTimeMs),
+                                 params.movetime - overhead);
     result.softLimit = available;
     result.hardLimit = available;
     result.optimalTime = available;

@@ -62,16 +62,16 @@ public:
     float endgameMultiplier = 0.70f;    ///< Simpler, fewer variations.
 
     // Time control multipliers
-    float bulletMultiplier = 0.55f;     ///< Very aggressive time saving.
-    float blitzMultiplier = 0.75f;      ///< Balanced.
-    float rapidMultiplier = 1.0f;       ///< Normal.
-    float classicalMultiplier = 1.15f;  ///< Can think deeper.
+    float bulletMultiplier = 0.55f;    ///< Very aggressive time saving.
+    float blitzMultiplier = 0.75f;     ///< Balanced.
+    float rapidMultiplier = 1.0f;      ///< Normal.
+    float classicalMultiplier = 1.15f; ///< Can think deeper.
 
     // Eval-based multipliers
-    float criticalMultiplier = 1.4f;    ///< Unclear position (±50cp).
-    float edgeMultiplier = 1.0f;        ///< Slight edge (50-150cp).
-    float winningMultiplier = 0.65f;    ///< Clear advantage (>200cp).
-    float losingMultiplier = 0.85f;     ///< Swindle mode (<-150cp).
+    float criticalMultiplier = 1.4f; ///< Unclear position (±50cp).
+    float edgeMultiplier = 1.0f;     ///< Slight edge (50-150cp).
+    float winningMultiplier = 0.65f; ///< Clear advantage (>200cp).
+    float losingMultiplier = 0.85f;  ///< Swindle mode (<-150cp).
 
     // Instability extension
     float maxInstabilityExtension = 2.0f; ///< Max extension factor.
@@ -83,7 +83,7 @@ public:
     int minMovesForIncrement = 5;  ///< Don't rely on inc for first moves.
 
     // Safety margins
-    int moveOverheadMs = 50;     ///< Network latency buffer.
+    int moveOverheadMs = 150;    ///< Network latency buffer.
     int minTimeMs = 10;          ///< Absolute minimum thinking time.
     int panicThresholdMs = 3000; ///< Enter panic below this.
     int ultraPanicMs = 1000;     ///< Emergency mode.
@@ -97,7 +97,8 @@ public:
    *
    * @param params     Search parameters (time, inc, movestogo, etc.).
    * @param side       Side to move.
-   * @param phase      Game phase from FeatureExtractor (0.0=opening, 1.0=endgame).
+   * @param phase      Game phase from FeatureExtractor
+   * (0.0=opening, 1.0=endgame).
    * @param evalCp     Current evaluation in centipawns (from previous search).
    * @param moveNumber Full move number (1-based).
    * @return TimeAllocation with soft/hard limits.
@@ -120,9 +121,9 @@ public:
 
   /**
    * @brief Gets the extension factor based on search instability.
-   * 
+   *
    * Called during iterative deepening to adjust time limits dynamically.
-   * 
+   *
    * @param bestMoveChanges Count of root best move changes.
    * @param scoreDrops Count of significant score drops.
    * @return Multiplier to extend the soft limit.

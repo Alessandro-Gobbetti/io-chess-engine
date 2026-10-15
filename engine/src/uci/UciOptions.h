@@ -41,7 +41,8 @@ struct UciOptions {
   int evalScaleBase = 750;       ///< Base scale for centipawn conversion.
   int evalScaleWeight = 25;      ///< Weight scalar for evaluation.
   bool enableEvalNormalization = true; ///< Normalizes scores.
-  int nativeRebuildEveryNEvals = 0;    ///< Incremental MoE rebuild interval.
+  int nativeRebuildEveryNEvals = 1024; ///< Incremental MoE rebuild interval.
+  int syzygyProbeDepth = 5;            ///< Minimum search depth to probe Syzygy tablebases in-tree.
 
   SearchSharedData::SearchConfig searchConfig; ///< Search-specific heuristics configuration.
   

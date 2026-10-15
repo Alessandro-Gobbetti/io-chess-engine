@@ -224,12 +224,20 @@ void UciProtocol::handleSetOption(std::istringstream &is) {
 }
 
 void UciProtocol::handleUciNewGame() {
+  if (searchThread_.joinable()) {
+    handleStop();
+  }
   tt_.clear();
   consecutiveBookMisses_ = 0;
   options_.chess960 = false;  // Reset to standard chess by default
 }
 
 void UciProtocol::handlePosition(std::istringstream &is) {
+  // Ensure any running search is stopped before modifying currentBoard_
+  if (searchThread_.joinable()) {
+    handleStop();
+  }
+
   std::string token;
   is >> token;
   std::string lastAppliedMove;
@@ -270,9 +278,7 @@ void UciProtocol::handlePosition(std::istringstream &is) {
 void UciProtocol::handleGo(std::istringstream &is) {
   // Wait for any previous search to finish
   if (searchThread_.joinable()) {
-    if (searcher_)
-      searcher_->stop();
-    searchThread_.join();
+    handleStop();
   }
 
   // Initialize engine if needed (same SimpleEval-aware check as handleIsReady)
@@ -466,12 +472,17 @@ void UciProtocol::handleGo(std::istringstream &is) {
     searchThread_ = std::thread([this, params, searchBoard]() {
       Board board = searchBoard;
       Move bestMove = searcher_->startSearch(board, params);
-
-      if (params.ponder) {
+      bool outputNow = false;
+      {
         std::lock_guard<std::mutex> lk(ponderMutex_);
-        ponderResultMove_ = bestMove;
-        ponderResultReady_ = true;
-      } else {
+        if (pondering_.load(std::memory_order_acquire)) {
+          ponderResultMove_ = bestMove;
+          ponderResultReady_ = true;
+        } else {
+          outputNow = true;
+        }
+      }
+      if (outputNow) {
         sendBestMove(bestMove, ponderMove_);
       }
       searchMayRunForever_.store(false, std::memory_order_relaxed);
@@ -484,11 +495,13 @@ void UciProtocol::handleGo(std::istringstream &is) {
     // 1. Create Shared Data
     auto searchShared = std::make_shared<SearchSharedData>();
     searchData_ = searchShared; // Store for handlePonderHit() access
+    searchShared->isPonder.store(params.ponder, std::memory_order_release);
     // Set tuning params
     searchShared->lazyEvalMaxDepth = options_.lazyEvalMaxDepth;
     searchShared->lazyEvalBaseMargin = options_.lazyEvalBaseMargin;
     searchShared->lazyEvalDepthMargin = options_.lazyEvalDepthMargin;
     searchShared->enableLazyEval = options_.enableLazyEval;
+    searchShared->syzygyProbeDepth = options_.syzygyProbeDepth;
     searchShared->config = options_.searchConfig;
 
     searchBaseTbHits_ = searchShared->tbHits.load(std::memory_order_relaxed);
@@ -571,11 +584,18 @@ void UciProtocol::handleGo(std::istringstream &is) {
       searchShared->stop.store(true, std::memory_order_relaxed);
 
       // Output Result
-      if (params.ponder) {
+      bool outputNow = false;
+      {
         std::lock_guard<std::mutex> lk(ponderMutex_);
-        ponderResultMove_ = bestMove;
-        ponderResultReady_ = true;
-      } else {
+        if (searchShared->isPonder.load(std::memory_order_acquire)) {
+          ponderResultMove_ = bestMove;
+          ponderResultReady_ = true;
+        } else {
+          outputNow = true;
+        }
+      }
+
+      if (outputNow) {
         // --- Export Tree Data ---
         if (searchShared->exportTree && !searchShared->vizTree.empty()) {
             // Helper to convert PruneReason to string
@@ -650,6 +670,21 @@ void UciProtocol::handlePonderHit() {
   // This allows us to save time for later moves.
   
   pondering_ = false;
+
+  // If search finished while we were pondering, send bestmove immediately
+  {
+    std::lock_guard<std::mutex> lk(ponderMutex_);
+    if (ponderResultReady_) {
+      sendBestMove(ponderResultMove_, ponderMove_);
+      ponderResultReady_ = false;
+      return;
+    }
+  }
+
+  // Signal that ponder mode is finished so searchThread_ knows to output bestmove when it finishes
+  if (searchData_) {
+    searchData_->isPonder.store(false, std::memory_order_release);
+  }
   
   // Check if we have time params from the original go ponder command
   bool hasTimeParams = (ponderParams_.wtime > 0 || ponderParams_.btime > 0 || 
@@ -659,13 +694,6 @@ void UciProtocol::handlePonderHit() {
     // No time info available - fall back to immediate stop behavior
     if (searcher_) {
       searcher_->stop();
-    }
-    if (searchThread_.joinable()) {
-      searchThread_.join();
-    }
-    if (ponderResultReady_) {
-      sendBestMove(ponderResultMove_, ponderMove_);
-      ponderResultReady_ = false;
     }
     return;
   }
@@ -701,31 +729,27 @@ void UciProtocol::handlePonderHit() {
   allocation.hardLimit = std::max(allocation.hardLimit, static_cast<int64_t>(100));
   
   // Update the shared search data with new time limits
-  // The search will pick these up on its next time check (every 128 nodes)
-  searchData_->softLimit = allocation.softLimit;
-  searchData_->hardLimit = allocation.hardLimit;
+  // The search will pick these up on its next time check (every 1024 nodes or next depth)
+  searchData_->softLimit.store(allocation.softLimit, std::memory_order_release);
+  searchData_->hardLimit.store(allocation.hardLimit, std::memory_order_release);
   // Reset start time to now since we're starting the "real" search
-  searchData_->startTimeNs.store(steadyNowNs(), std::memory_order_relaxed);
+  searchData_->startTimeNs.store(steadyNowNs(), std::memory_order_release);
   
   std::cout << "info string ponderhit: reduced time (soft="
             << allocation.softLimit << "ms hard=" << allocation.hardLimit 
             << "ms, " << static_cast<int>(PONDERHIT_TIME_FACTOR * 100) << "% of normal)"
             << std::endl;
-  
-  // Now wait for the search to complete naturally (it will stop when time runs out)
-  if (searchThread_.joinable()) {
-    searchThread_.join();
-  }
-  
-  // The search thread already sent bestmove, so we're done
-  // (unless ponderResultReady_ is still set from an earlier ponder result)
-  if (ponderResultReady_) {
-    sendBestMove(ponderResultMove_, ponderMove_);
-    ponderResultReady_ = false;
-  }
+
+  // Note: Do NOT join searchThread_ here!
+  // The search continues asynchronously in searchThread_ and will emit bestmove
+  // when time runs out or search completes. The UCI thread remains responsive to
+  // "stop", "isready", etc.
 }
 
 void UciProtocol::handleStop() {
+  if (searchData_) {
+    searchData_->isPonder.store(false, std::memory_order_release);
+  }
   if (searcher_) {
     searcher_->stop();
   }
@@ -733,9 +757,18 @@ void UciProtocol::handleStop() {
     searchThread_.join();
   }
 
+  // If a search was pondering and finished before stop arrived,
+  // ensure bestmove is sent as required by UCI specification.
+  {
+    std::lock_guard<std::mutex> lk(ponderMutex_);
+    if (ponderResultReady_) {
+      sendBestMove(ponderResultMove_, ponderMove_);
+      ponderResultReady_ = false;
+    }
+  }
+
   searchMayRunForever_.store(false, std::memory_order_relaxed);
   pondering_ = false;
-  ponderResultReady_ = false;
 }
 
 void UciProtocol::handleQuit() { handleStop(); }

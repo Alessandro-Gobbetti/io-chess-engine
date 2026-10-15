@@ -26,6 +26,7 @@
 struct SearchSharedData {
   std::atomic<bool> stop{false};            ///< Global flag to immediately stop all search threads.
   std::atomic<bool> disableTablebase{false}; ///< Disables tablebase probing (e.g., when Syzygy coverage is incomplete).
+  int syzygyProbeDepth = 5;                  ///< Minimum search depth to probe Syzygy tablebases in-tree.
   std::atomic<uint64_t> totalNodes{0};       ///< Global node count across all threads.
   std::atomic<int> selDepth{0};              ///< Maximum selective depth reached by any thread.
   std::atomic<uint64_t> tbHits{0};           ///< Total tablebase hits across all threads.
@@ -40,10 +41,11 @@ struct SearchSharedData {
   std::atomic<int> targetDepth{0};     ///< Target search depth (set by main thread at search start).
   int numThreads{1};                   ///< Total number of active search threads.
 
-  // Time management (written by Main, read by Helpers)
+  // Time management (written by Main/UCI, read by Helpers/Search)
   std::atomic<int64_t> startTimeNs{0}; ///< Search start time in steady_clock nanoseconds (atomic for ponderhit updates).
-  int64_t softLimit = 0;               ///< Soft time limit in milliseconds.
-  int64_t hardLimit = 0;               ///< Hard time limit in milliseconds.
+  std::atomic<int64_t> softLimit{0};   ///< Soft time limit in milliseconds.
+  std::atomic<int64_t> hardLimit{0};   ///< Hard time limit in milliseconds.
+  std::atomic<bool> isPonder{false};   ///< True if currently in ponder mode (waiting for ponderhit or stop).
 
   /**
    * @struct SearchConfig
