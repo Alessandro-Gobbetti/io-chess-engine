@@ -2,7 +2,7 @@
  * @file EvalContextMoECache.cpp
  * @brief Implementation of the thread-local MoE evaluator.
  *
- * Implements the incremental accumulator state updates and rapid board 
+ * Implements the incremental accumulator state updates and rapid board
  * evaluation logic using the Factorized Mixture of Experts (MoE) network.
  * @ingroup engine
  */
@@ -52,7 +52,7 @@ ExpertPoolMode EvalContextMoECache::pool_mode_from_code(int code) {
 
 void EvalContextMoECache::load_weights_into_target(
     const std::string &weightsPath, BenchConfig &cfg,
-  SharedMoEWeights &weights) {
+    SharedMoEWeights &weights) {
   std::ifstream in(weightsPath, std::ios::binary);
   if (!in.is_open())
     throw std::runtime_error("Cannot open weights file: " + weightsPath);
@@ -84,12 +84,12 @@ void EvalContextMoECache::load_weights_into_target(
     oss << "Weights dimensions do not match fixed native architecture: "
         << "bin=[bd=" << cfg.branchDim << ", nf=" << cfg.mixerOut
         << ", bypass=" << cfg.nBypass << ", globals=" << cfg.nGlobals
-        << ", experts=" << cfg.nExperts << ", ebo="
-        << cfg.expertBottleneck << ", eh=" << cfg.expertHidden << "] "
+        << ", experts=" << cfg.nExperts << ", ebo=" << cfg.expertBottleneck
+        << ", eh=" << cfg.expertHidden << "] "
         << "expected=[bd=" << NET_BRANCH_DIM << ", nf=" << NET_MIXER_OUT
         << ", bypass=" << NET_BYPASS << ", globals=" << NET_GLOBALS
-        << ", experts=" << NET_EXPERTS << ", ebo="
-        << NET_EXPERT_BOTTLENECK << ", eh=" << NET_EXPERT_HIDDEN << "]";
+        << ", experts=" << NET_EXPERTS << ", ebo=" << NET_EXPERT_BOTTLENECK
+        << ", eh=" << NET_EXPERT_HIDDEN << "]";
     throw std::runtime_error(oss.str());
   }
   if (maxBranchPlanes != FactorizedInput::MAX_BRANCH_PLANES)
@@ -120,8 +120,9 @@ void EvalContextMoECache::load_weights_into_target(
     read_floats(in, br.l2.b, (size_t)cfg.branchDim);
   }
 
-  // Export stores mixer as one contiguous matrix [mixerOut][12*branchDim+nBypass].
-  // Re-split into runtime layout expected by MoEDoubleAccumulator.
+  // Export stores mixer as one contiguous matrix
+  // [mixerOut][12*branchDim+nBypass]. Re-split into runtime layout expected by
+  // MoEDoubleAccumulator.
   std::vector<float> mixerW;
   const int mixerIn = 12 * cfg.branchDim + cfg.nBypass;
   read_floats(in, mixerW, (size_t)cfg.mixerOut * mixerIn);
@@ -144,12 +145,11 @@ void EvalContextMoECache::load_weights_into_target(
   read_floats(in, weights.gateW, (size_t)cfg.nExperts * cfg.nGlobals);
   read_floats(in, weights.gateB, (size_t)cfg.nExperts);
 
-  const int hiddenIn =
-      (cfg.expertPoolMode == ExpertPoolMode::Flat)
-          ? (cfg.expertBottleneck * 64)
-          : (cfg.expertPoolMode == ExpertPoolMode::Gap)
-                ? cfg.expertBottleneck
-                : (cfg.expertBottleneck * kPool2x2Regions);
+  const int hiddenIn = (cfg.expertPoolMode == ExpertPoolMode::Flat)
+                           ? (cfg.expertBottleneck * 64)
+                       : (cfg.expertPoolMode == ExpertPoolMode::Gap)
+                           ? cfg.expertBottleneck
+                           : (cfg.expertBottleneck * kPool2x2Regions);
 
   for (int e = 0; e < cfg.nExperts; ++e) {
     auto &ex = weights.experts[(size_t)e];
@@ -176,7 +176,8 @@ void EvalContextMoECache::load_weights_into_target(
   }
 }
 
-void EvalContextMoECache::load_weights_into_model(const std::string &weightsPath) {
+void EvalContextMoECache::load_weights_into_model(
+    const std::string &weightsPath) {
   init_from_shared_model(loadSharedModel(weightsPath));
 }
 
@@ -239,9 +240,8 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 
   bool didFullRebuild = false;
   const bool forcePeriodicRebuild =
-      rebuildEveryNEvals_ > 0 &&
-      evalsSinceFullByStm_[(size_t)stm_bucket] >=
-          static_cast<uint32_t>(rebuildEveryNEvals_);
+      rebuildEveryNEvals_ > 0 && evalsSinceFullByStm_[(size_t)stm_bucket] >=
+                                     static_cast<uint32_t>(rebuildEveryNEvals_);
 
   if (!hasPrev || forcePeriodicRebuild) {
     model.full_rebuild_accumulators(cur, active_experts, activeExpertCount);
@@ -285,8 +285,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 
 float EvalContextMoECache::evaluate(const Board &board, int ply) {
   const WDLConverter::WDL wdl = evaluateWDL(board, ply);
-  const float raw_eval =
-      wdlConverter_.convert(wdl.win, wdl.draw, wdl.loss);
+  const float raw_eval = wdlConverter_.convert(wdl.win, wdl.draw, wdl.loss);
 
   int total_mat = 0;
   total_mat += board.pieces(PieceType::PAWN).count() * 100;
@@ -298,10 +297,10 @@ float EvalContextMoECache::evaluate(const Board &board, int ply) {
   if (!enableEvalNormalization_)
     return raw_eval;
 
-  float multiplier = (static_cast<float>(evalScaleBase_) +
-                      static_cast<float>(total_mat) /
-                          static_cast<float>(evalScaleWeight_)) /
-                     1024.0f;
+  float multiplier =
+      (static_cast<float>(evalScaleBase_) +
+       static_cast<float>(total_mat) / static_cast<float>(evalScaleWeight_)) /
+      1024.0f;
 
   const Color us = board.sideToMove();
   const bool weAreWinning = (raw_eval > 0.0f);
