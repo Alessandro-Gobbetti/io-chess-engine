@@ -98,7 +98,7 @@ if(EMSCRIPTEN)
         "-sEXPORT_NAME=createChessEngine"
         "-sSTACK_SIZE=5242880"
         "-sDEFAULT_PTHREAD_STACK_SIZE=1048576"
-        "SHELL:--embed-file ${IO_WASM_MODEL_PATH}@/model"
+        "SHELL:--embed-file ${IO_WASM_MODEL_PATH}/native_weights.bin@/model/native_weights.bin"
         ${WASM_EMBED_BOOK_ARGS}
     )
     set_target_properties(io-chess PROPERTIES SUFFIX ".js")
