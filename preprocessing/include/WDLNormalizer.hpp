@@ -28,7 +28,7 @@ class WDLNormalizer {
 public:
   // Lichess constant: 1 / 0.00368208 = 271.58
   // Tuned on millions of real games
-  static constexpr float SCALE = 1.0f / 0.00368208;
+  static constexpr float SCALE = 1.0f / 0.00368208f;
 
   // Large CP value for mate scores (for router)
   static constexpr float MATE_CP = 15000.0f;
@@ -36,38 +36,30 @@ public:
   /**
    * Parse eval string into WDL (Side-to-Move perspective).
    *
-   * CSV evals are from White's perspective. This function flips the result
-   * when Black is to move, so the output is always from the current player's
-   * view.
+   * CSV evals are from White's perspective. This function converts to the
+   * current player's perspective first, then computes smooth, symmetric WDL
+   * probabilities whose expected score W + 0.5*D equals sigmoid(cp_stm / SCALE)
+   * so WDLConverter::convert() is its exact mathematical inverse.
    *
    * @param eval_str         Raw eval string: "35", "-400", "#5", "#-3"
    * @param is_white_to_move True if White is the side to move
    * @return WDLOutput with probabilities summing to 1.0 (from STM perspective)
    */
   static WDLOutput convert(const std::string &eval_str, bool is_white_to_move) {
-    WDLOutput result;
-
-    // Check for mate scores
     if (eval_str.find('#') != std::string::npos) {
-      result = handle_mate(eval_str);
-    } else {
-      // Handle centipawns
-      float cp = 0.0f;
-      try {
-        cp = std::stof(eval_str);
-      } catch (...) {
-        // Fallback to equal position
-        return {0.33f, 0.34f, 0.33f};
-      }
-      result = handle_centipawns(cp);
+      return handle_mate(eval_str, is_white_to_move);
     }
 
-    // Flip perspective for Black: swap Win <-> Loss
-    if (!is_white_to_move) {
-      std::swap(result.win, result.loss);
+    float cp_white = 0.0f;
+    try {
+      cp_white = std::stof(eval_str);
+    } catch (...) {
+      // Fallback to equal position (0 cp => s = 0.5 => {0.25, 0.50, 0.25})
+      return {0.25f, 0.50f, 0.25f};
     }
 
-    return result;
+    const float cp_stm = is_white_to_move ? cp_white : -cp_white;
+    return handle_centipawns(cp_stm);
   }
 
   /**
@@ -80,78 +72,80 @@ public:
    */
   static float to_centipawns(const std::string &eval_str,
                              bool is_white_to_move) {
-    float cp = 0.0f;
-
     if (eval_str.find('#') != std::string::npos) {
-      // Mate string → large CP value
       std::string s = eval_str;
       s.erase(std::remove(s.begin(), s.end(), '#'), s.end());
-      int moves = std::stoi(s);
-      int sign = (moves > 0) ? 1 : -1;
-      // Cap at ±15000, decay slightly with move count
-      cp = sign * (MATE_CP - std::abs(moves) * 10.0f);
-    } else {
+      int moves = 0;
       try {
-        cp = std::stof(eval_str);
+        moves = std::stoi(s);
       } catch (...) {
         return 0.0f;
       }
+      // Mate in 0 means side to move has already been checkmated.
+      if (moves == 0) {
+        return -MATE_CP;
+      }
+      const float mag = std::max(0.0f, MATE_CP - std::abs(moves) * 10.0f);
+      const float cp_white = (moves > 0) ? mag : -mag;
+      return is_white_to_move ? cp_white : -cp_white;
     }
 
-    // Flip for Black (CSV is from White's perspective)
-    if (!is_white_to_move) {
-      cp = -cp;
+    float cp_white = 0.0f;
+    try {
+      cp_white = std::stof(eval_str);
+    } catch (...) {
+      return 0.0f;
     }
-
-    return cp;
+    return is_white_to_move ? cp_white : -cp_white;
   }
 
 private:
   /**
-   * Convert centipawn score to WDL.
-   * Uses logistic sigmoid: P(win) = 1 / (1 + exp(-cp/SCALE))
+   * Convert Side-to-Move centipawn score to smooth, symmetric WDL probabilities.
+   *
+   * Expected score: s = 1 / (1 + exp(-cp_stm / SCALE))
+   * Independent half-point (Davidson/binomial) decomposition:
+   *   W = s^2,  D = 2*s*(1 - s),  L = (1 - s)^2
+   *
+   * Properties:
+   *   - Smooth (C^inf) across cp = 0: at 0 cp, W=0.25, D=0.50, L=0.25
+   *   - Symmetric: negating cp swaps W <-> L identically (no White/Black bias)
+   *   - Exact inverse with WDLConverter: W + 0.5*D = s^2 + s*(1-s) = s
    */
-  static WDLOutput handle_centipawns(float cp) {
-    // Sigmoid for win probability
-    float win_rate = 1.0f / (1.0f + std::exp(-cp / SCALE));
+  static WDLOutput handle_centipawns(float cp_stm) {
+    const float x = std::clamp(cp_stm / SCALE, -80.0f, 80.0f);
+    const float s = 1.0f / (1.0f + std::exp(-x));
 
-    float w, d, l;
-
-    if (cp > 0) {
-      // Winning position
-      w = win_rate;
-      l = (1.0f - w) * 0.3f; // Small loss chance
-      d = 1.0f - w - l;      // Remainder is draw
-    } else {
-      // Losing position
-      l = 1.0f - win_rate; // High loss probability
-      w = win_rate * 0.3f; // Small win chance
-      d = 1.0f - l - w;    // Remainder is draw
-    }
-
-    // Clamp and normalize
-    w = std::max(0.0f, w);
-    d = std::max(0.0f, d);
-    l = std::max(0.0f, l);
-    float sum = w + d + l;
+    const float w = s * s;
+    const float d = 2.0f * s * (1.0f - s);
+    const float l = (1.0f - s) * (1.0f - s);
+    const float sum = w + d + l;
 
     return {w / sum, d / sum, l / sum};
   }
 
   /**
-   * Convert mate score to WDL.
-   * "#5" = we mate in 5, "#-3" = they mate us in 3.
+   * Convert CSV mate score (White's perspective) to Side-to-Move WDL.
+   * "#5" = White mates in 5, "#-3" = Black mates in 3, "#0" = STM checkmated.
    */
-  static WDLOutput handle_mate(std::string s) {
+  static WDLOutput handle_mate(std::string s, bool is_white_to_move) {
     s.erase(std::remove(s.begin(), s.end(), '#'), s.end());
-    int moves = std::stoi(s);
+    int moves = 0;
+    try {
+      moves = std::stoi(s);
+    } catch (...) {
+      return {0.25f, 0.50f, 0.25f};
+    }
 
-    if (moves > 0) {
-      // We mate them: Win=1.0
-      return {1.0f, 0.0f, 0.0f};
-    } else {
-      // They mate us: Loss=1.0
+    if (moves == 0) {
       return {0.0f, 0.0f, 1.0f};
     }
+
+    const bool white_wins = (moves > 0);
+    const bool stm_wins = (white_wins == is_white_to_move);
+    if (stm_wins) {
+      return {1.0f, 0.0f, 0.0f};
+    }
+    return {0.0f, 0.0f, 1.0f};
   }
 };

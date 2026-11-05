@@ -106,4 +106,9 @@ public:
    * @return The number of full rebuilds.
    */
   virtual uint64_t getFullRebuilds() const { return 0; }
+
+  /**
+   * @brief Resets any stateful incremental evaluation caches (e.g. on ucinewgame).
+   */
+  virtual void reset() {}
 };

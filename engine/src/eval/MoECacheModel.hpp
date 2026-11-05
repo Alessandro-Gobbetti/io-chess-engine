@@ -135,6 +135,20 @@ static inline double us(Clock::time_point a, Clock::time_point b) {
          1000.0;
 }
 
+#if defined(IO_PROFILE_EVAL)
+using ProfileTimePoint = Clock::time_point;
+static inline ProfileTimePoint profile_now() { return Clock::now(); }
+static inline double profile_us(ProfileTimePoint a, ProfileTimePoint b) {
+  return us(a, b);
+}
+#else
+struct ProfileTimePoint {};
+static inline ProfileTimePoint profile_now() { return {}; }
+static inline double profile_us(ProfileTimePoint, ProfileTimePoint) {
+  return 0.0;
+}
+#endif
+
 #include "PersistentThreadPool.hpp"
 
 /**
@@ -1667,7 +1681,7 @@ struct MoEDoubleAccumulator {
     const auto &shared = shared_weights();
     const float *w_mixer_br = shared.mixerWBr.data();
     const float *w_mixer_bp = shared.mixerWBp.data();
-    auto tBranch0 = Clock::now();
+    auto tBranch0 = profile_now();
     // 1) Recompute and cache all branch outputs.
     parallel_for_indices(12, 2, [&](int b) {
       const float *pin = &inp.branches[b][0][0];
@@ -1676,11 +1690,11 @@ struct MoEDoubleAccumulator {
                                   scratchParallelBranch0[(size_t)b].data(),
                                   scratchParallelBranch1[(size_t)b].data());
     });
-    auto tBranch1 = Clock::now();
-    profile.fullBranchForwardUs += us(tBranch0, tBranch1);
+    auto tBranch1 = profile_now();
+    profile.fullBranchForwardUs += profile_us(tBranch0, tBranch1);
 
     // 2) Rebuild mixer linear accumulator from branches + bypass + bias.
-    auto tMix0 = Clock::now();
+    auto tMix0 = profile_now();
     // Bias initialize.
     for (int oc = 0; oc < nf; ++oc) {
       float *macc = &mixerLinearAccum[(size_t)oc * 64];
@@ -1717,11 +1731,11 @@ struct MoEDoubleAccumulator {
         }
       }
     });
-    auto tMix1 = Clock::now();
-    profile.fullMixerAccumUs += us(tMix0, tMix1);
+    auto tMix1 = profile_now();
+    profile.fullMixerAccumUs += profile_us(tMix0, tMix1);
 
     // 3) Build post-ReLU mixer cache.
-    auto tRelu0 = Clock::now();
+    auto tRelu0 = profile_now();
     for (int oc = 0; oc < nf; ++oc) {
       const float g = global_proj_at(oc, inp.global);
       for (int sq = 0; sq < 64; ++sq) {
@@ -1729,11 +1743,11 @@ struct MoEDoubleAccumulator {
         mixerReluCache[(size_t)oc * 64 + sq] = std::max(0.0f, v);
       }
     }
-    auto tRelu1 = Clock::now();
-    profile.fullMixerReluUs += us(tRelu0, tRelu1);
+    auto tRelu1 = profile_now();
+    profile.fullMixerReluUs += profile_us(tRelu0, tRelu1);
 
     // 4) Build only active expert bottleneck caches (Top-2 routing).
-    auto tEx0 = Clock::now();
+    auto tEx0 = profile_now();
     std::fill(exValid.begin(), exValid.end(), 0);
     if (active_count == 2 && active_experts[0] != active_experts[1]) {
       parallel_for_indices(2, 2, [&](int i) {
@@ -1743,8 +1757,8 @@ struct MoEDoubleAccumulator {
       for (int i = 0; i < active_count; ++i)
         rebuild_expert_cache_from_mixer(active_experts[i]);
     }
-    auto tEx1 = Clock::now();
-    profile.fullExpertCacheUs += us(tEx0, tEx1);
+    auto tEx1 = profile_now();
+    profile.fullExpertCacheUs += profile_us(tEx0, tEx1);
 
     std::memcpy(oldGlobalV.data(), inp.global, sizeof(float) * nGlobals);
 
@@ -1786,7 +1800,7 @@ struct MoEDoubleAccumulator {
     std::fill(scratchFlatDelta.begin(), scratchFlatDelta.end(), 0.0f);
 
     // A) Branch deltas -> mixer linear accumulator.
-    auto tA0 = Clock::now();
+    auto tA0 = profile_now();
     parallel_for_indices(dirty_count, minParallelDirtyHeads, [&](int i) {
       const int b = dirty_branches[i];
       const float *pin = &cur.branches[b][0][0];
@@ -1836,11 +1850,11 @@ struct MoEDoubleAccumulator {
 
       std::memcpy(old_cache, new_branch, (size_t)bd * 64 * sizeof(float));
     }
-    auto tA1 = Clock::now();
-    profile.incBranchDeltaUs += us(tA0, tA1);
+    auto tA1 = profile_now();
+    profile.incBranchDeltaUs += profile_us(tA0, tA1);
 
     // B) Bypass deltas -> mixer linear accumulator.
-    auto tB0 = Clock::now();
+    auto tB0 = profile_now();
     std::array<uint8_t, kMaxBypass> bypass_dirty{};
     for (int bp = 0; bp < nBypass; ++bp) {
       bool has_delta = false;
@@ -1874,12 +1888,12 @@ struct MoEDoubleAccumulator {
         }
       }
     }
-    auto tB1 = Clock::now();
-    profile.incBypassDeltaUs += us(tB0, tB1);
+    auto tB1 = profile_now();
+    profile.incBypassDeltaUs += profile_us(tB0, tB1);
 
     // C) If globals changed, all squares are dirty (global is broadcast over
     // board).
-    auto tCD0 = Clock::now();
+    auto tCD0 = profile_now();
     bool globals_changed = false;
     for (int g = 0; g < nGlobals; ++g) {
       if (std::abs(cur.global[g] - oldGlobalV[(size_t)g]) > 1e-6f) {
@@ -1887,8 +1901,8 @@ struct MoEDoubleAccumulator {
         break;
       }
     }
-    auto tCD1 = Clock::now();
-    profile.incGlobalReluUs += us(tCD0, tCD1);
+    auto tCD1 = profile_now();
+    profile.incGlobalReluUs += profile_us(tCD0, tCD1);
     std::memcpy(oldGlobalV.data(), cur.global, sizeof(float) * nGlobals);
     if (globals_changed)
       dirty_sq_mask = ~0ULL;
@@ -1945,10 +1959,10 @@ struct MoEDoubleAccumulator {
       parallel_for_indices(active_count, minParallelActiveExperts, [&](int i) {
         const int e = active_experts[i];
         if (!exValid[(size_t)e]) {
-          const auto tReb0 = Clock::now();
+          const auto tReb0 = profile_now();
           rebuild_expert_cache_from_mixer(e);
-          const auto tReb1 = Clock::now();
-          reb_us[(size_t)i] = us(tReb0, tReb1);
+          const auto tReb1 = profile_now();
+          reb_us[(size_t)i] = profile_us(tReb0, tReb1);
         }
       });
       for (int i = 0; i < active_count; ++i)
@@ -1967,10 +1981,10 @@ struct MoEDoubleAccumulator {
       processed_e[(size_t)i] = e;
 
       if (!exValid[(size_t)e]) {
-        const auto tReb0 = Clock::now();
+        const auto tReb0 = profile_now();
         rebuild_expert_cache_from_mixer(e);
-        const auto tReb1 = Clock::now();
-        reb_us[(size_t)i] = us(tReb0, tReb1);
+        const auto tReb1 = profile_now();
+        reb_us[(size_t)i] = profile_us(tReb0, tReb1);
         return;
       }
 
@@ -1988,7 +2002,7 @@ struct MoEDoubleAccumulator {
       if (expertPoolMode == ExpertPoolMode::Flat)
         std::fill(localFlatDelta, localFlatDelta + flat_sz, 0.0f);
 
-      const auto tBott0 = Clock::now();
+      const auto tBott0 = profile_now();
       if (expertPoolMode == ExpertPoolMode::Gap) {
         constexpr float inv64 = 1.0f / 64.0f;
         for (int bo = 0; bo < ebo; ++bo) {
@@ -2186,10 +2200,10 @@ struct MoEDoubleAccumulator {
           }
         }
       }
-      const auto tBott1 = Clock::now();
-      bott_us[(size_t)i] = us(tBott0, tBott1);
+      const auto tBott1 = profile_now();
+      bott_us[(size_t)i] = profile_us(tBott0, tBott1);
 
-      const auto tHidden0 = Clock::now();
+      const auto tHidden0 = profile_now();
       if (expertPoolMode == ExpertPoolMode::Gap) {
         for (int bo = 0; bo < ebo; ++bo) {
           const float delta = localGapDelta[(size_t)bo];
@@ -2257,8 +2271,8 @@ struct MoEDoubleAccumulator {
           }
         }
       }
-      const auto tHidden1 = Clock::now();
-      hidden_us[(size_t)i] = us(tHidden0, tHidden1);
+      const auto tHidden1 = profile_now();
+      hidden_us[(size_t)i] = profile_us(tHidden0, tHidden1);
     });
 
     for (int i = 0; i < active_count; ++i) {

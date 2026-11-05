@@ -258,7 +258,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
     if (dirtyCount > 6) {
       model.full_rebuild_accumulators(cur, active_experts, activeExpertCount);
       didFullRebuild = true;
-    } else if (dirtyCount > 0) {
+    } else {
       model.update_incremental(cur, prevInput, dirty.data(), dirtyCount,
                                active_experts, activeExpertCount);
     }

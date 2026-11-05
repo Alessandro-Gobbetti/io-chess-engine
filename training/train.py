@@ -32,7 +32,7 @@ except ImportError:
 
 from dataset import ChessExpertFactorizedDataset, ChessMoEFactorizedDataset
 from loss import base_loss_components
-from model import ChessNetFactorizedMoE
+from model import ChessNetFactorizedMoE, apply_top2_routing
 from utils import Colors, set_seed
 
 C = Colors
@@ -437,11 +437,7 @@ def to_planes_list(branches):
 
 
 def top2_sparse_weights(base_weights):
-    top_vals, top_idx = torch.topk(base_weights, k=2, dim=1)
-    top_prob = top_vals / (top_vals.sum(dim=1, keepdim=True) + 1e-8)
-    sparse = torch.zeros_like(base_weights)
-    sparse.scatter_(1, top_idx, top_prob)
-    return sparse, top_idx
+    return apply_top2_routing(base_weights, dominant_cutoff=0.8)
 
 
 def unpack_common_batch(batch, device):

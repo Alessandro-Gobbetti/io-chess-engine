@@ -20,6 +20,14 @@ struct alignas(64) ChebTableF {
 
 static const auto CHEBYSHEV_F = []() {
   ChebTableF t{};
+  // Match PackedFactorizedInput uint8 quantization (round(dist / 7 * 255) / 255)
+  // so training features decoded from features.bin are bit-exact with runtime.
+  auto quantize_dist = [](int dist) -> float {
+    const int q =
+        static_cast<int>((static_cast<float>(dist) / 7.0f) * 255.0f + 0.5f);
+    return static_cast<float>(q) * (1.0f / 255.0f);
+  };
+
   for (int sq1 = 0; sq1 < 64; ++sq1) {
     int r1 = sq1 / 8, c1 = sq1 % 8;
 
@@ -27,7 +35,7 @@ static const auto CHEBYSHEV_F = []() {
     for (int sq2 = 0; sq2 < 64; ++sq2) {
       int r2 = sq2 / 8, c2 = sq2 % 8;
       int dist = std::max(std::abs(r1 - r2), std::abs(c1 - c2));
-      t.data[0][sq1][sq2] = static_cast<float>(dist) / 7.0f;
+      t.data[0][sq1][sq2] = quantize_dist(dist);
     }
 
     // Table 1: White perspective (rank-flipped output positions)
@@ -36,7 +44,7 @@ static const auto CHEBYSHEV_F = []() {
       int sq2 = (7 - out_r) * 8 + out_c;
       int r2 = sq2 / 8, c2 = sq2 % 8;
       int dist = std::max(std::abs(r1 - r2), std::abs(c1 - c2));
-      t.data[1][sq1][out_sq] = static_cast<float>(dist) / 7.0f;
+      t.data[1][sq1][out_sq] = quantize_dist(dist);
     }
   }
   return t;
@@ -594,15 +602,16 @@ static void fill_factorized_rich_impl(const chess::Board &board,
                   ((pawns & ~chess::Bitboard(chess::File::FILE_A)) >> 9);
       }
 
-      chess::Bitboard mobility = push1 | push2 | (attacks & enemies);
+      chess::Bitboard ep_eff =
+          (side == board.sideToMove()) ? ep_mask : chess::Bitboard(0);
+      chess::Bitboard mobility = push1 | push2 | (attacks & (enemies | ep_eff));
       fill_branch(g, FE::MOBILITY, mobility);
       fill_branch(g, FE::ATTACKS, attacks & enemies);
       fill_branch(g, FE::DEFENDS, attacks & friendly);
       safe_mobility_map |= (mobility & ~opponent_pawn_attacks);
       king_ring_map |= (attacks & (is_us ? them_king_ring : us_king_ring));
 
-      chess::Bitboard ep_eff = (side == board.sideToMove()) ? ep_mask : chess::Bitboard(0);
-      total_moves += (push1 | push2 | (attacks & (enemies | ep_eff))).count();
+      total_moves += mobility.count();
     }
 
     // --- B. Knights (4 planes: Presence, Mobility, Attacks, Defends) ---
@@ -847,24 +856,31 @@ static void fill_factorized_rich_impl(const chess::Board &board,
   out.global[FE::US_ROOK_VS_MINORS] = is_rook_vs_2m(us_color);
   out.global[FE::THEM_ROOK_VS_MINORS] = is_rook_vs_2m(them_color);
 
-    // Phase (material weighted by current mobility density).
-    float mat_score = 0.0f;
-    mat_score +=
-      (out.global[FE::US_MAT_PAWN] + out.global[FE::THEM_MAT_PAWN]) * 8.0f * 1.0f;
-    mat_score +=
-      (out.global[FE::US_MAT_KNIGHT] + out.global[FE::THEM_MAT_KNIGHT]) * 2.0f * 3.0f;
-    mat_score +=
-      (out.global[FE::US_MAT_BISHOP] + out.global[FE::THEM_MAT_BISHOP]) * 2.0f * 3.1f;
-    mat_score +=
-      (out.global[FE::US_MAT_ROOK] + out.global[FE::THEM_MAT_ROOK]) * 2.0f * 5.0f;
-    mat_score +=
-      (out.global[FE::US_MAT_QUEEN] + out.global[FE::THEM_MAT_QUEEN]) * 9.0f;
+  // Phase (material vitality weighted by current mobility density).
+  // Uses Q=4, R=2, B=1, N=1, P=0.2 (startpos sum = 27.2), matching
+  // FeatureExtractor and ExpertRouter::PHASE_ENDGAME_THRESHOLD = 0.65f.
+  float mat_score = 0.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_QUEEN] + out.global[FE::THEM_MAT_QUEEN]) * 1.0f *
+      4.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_ROOK] + out.global[FE::THEM_MAT_ROOK]) * 2.0f *
+      2.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_BISHOP] + out.global[FE::THEM_MAT_BISHOP]) * 2.0f *
+      1.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_KNIGHT] + out.global[FE::THEM_MAT_KNIGHT]) * 2.0f *
+      1.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_PAWN] + out.global[FE::THEM_MAT_PAWN]) * 8.0f *
+      0.2f;
 
-    constexpr float MAX_MATERIAL = 27.2f;
-    constexpr float AVG_MIDGAME_MOVES = 75.0f;
-    float omega = std::clamp(static_cast<float>(total_moves) / AVG_MIDGAME_MOVES,
-                 0.5f, 1.5f);
-    out.global[FE::PHASE] =
+  constexpr float MAX_MATERIAL = 27.2f;
+  constexpr float AVG_MIDGAME_MOVES = 75.0f;
+  float omega = std::clamp(static_cast<float>(total_moves) / AVG_MIDGAME_MOVES,
+                           0.5f, 1.5f);
+  out.global[FE::PHASE] =
       1.0f - std::clamp((mat_score * omega) / MAX_MATERIAL, 0.0f, 1.0f);
   out.global[FE::IS_WHITE_TO_MOVE] =
       (board.sideToMove() == chess::Color::WHITE) ? 1.0f : 0.0f;

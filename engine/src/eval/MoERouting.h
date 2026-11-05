@@ -15,21 +15,30 @@
 namespace MoERouting {
 
 /**
- * @brief Collapses the top 2 experts into a single expert if the top one is highly dominant.
- * 
+ * @brief Smoothly tapers and collapses the top 2 experts into a single expert
+ * when the primary expert reaches dominantExpertCutoff.
+ *
+ * Maps top1Weight in [0.5, dominantExpertCutoff] linearly onto [0.5, 1.0] so
+ * there is zero evaluation discontinuity at dominantExpertCutoff, while still
+ * executing only 1 expert whenever raw top1Weight >= dominantExpertCutoff.
+ *
  * @param top1Weight Weight of the highest ranked expert (modified in place).
  * @param top2Weight Weight of the second highest ranked expert (modified in place).
- * @param dominantExpertCutoff Threshold weight above which the second expert is dropped.
+ * @param dominantExpertCutoff Threshold weight at/above which the second expert is dropped.
  * @return Number of active experts (1 or 2).
  */
 inline int collapse_top2_if_dominant(
     float &top1Weight, float &top2Weight,
     float dominantExpertCutoff = 0.8f) {
-  if (top1Weight > dominantExpertCutoff) {
-    // Renormalize to 1.0 when we intentionally skip the second expert.
+  if (dominantExpertCutoff <= 0.5f || top1Weight >= dominantExpertCutoff) {
     top1Weight = 1.0f;
     top2Weight = 0.0f;
     return 1;
+  }
+  if (dominantExpertCutoff < 1.0f && top1Weight > 0.5f) {
+    const float scale = 0.5f / (dominantExpertCutoff - 0.5f);
+    top1Weight = std::clamp(0.5f + (top1Weight - 0.5f) * scale, 0.5f, 1.0f);
+    top2Weight = 1.0f - top1Weight;
   }
   return 2;
 }

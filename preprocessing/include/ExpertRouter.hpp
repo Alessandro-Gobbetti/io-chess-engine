@@ -340,20 +340,33 @@ private:
     return cct;
   }
 
-  static bool has_overlap_factorized(const FactorizedInput &input,
-                                     int attacker_group_begin,
-                                     int attacker_group_end,
-                                     int target_presence_group) {
+  static uint64_t pack_presence_mask(const FactorizedInput &input,
+                                     int presence_group) {
     using FE = FactorizedFeatureExtractor;
+    uint64_t mask = 0;
+    const float *plane = input.branches[presence_group][FE::PRESENCE];
+    for (int sq = 0; sq < 64; ++sq) {
+      if (plane[sq] > 0.5f) {
+        mask |= (1ULL << sq);
+      }
+    }
+    return mask;
+  }
+
+  static uint64_t pack_attacks_union_mask(const FactorizedInput &input,
+                                          int attacker_group_begin,
+                                          int attacker_group_end) {
+    using FE = FactorizedFeatureExtractor;
+    uint64_t mask = 0;
     for (int g = attacker_group_begin; g <= attacker_group_end; ++g) {
+      const float *plane = input.branches[g][FE::ATTACKS];
       for (int sq = 0; sq < 64; ++sq) {
-        if (input.branches[g][FE::ATTACKS][sq] > 0.5f &&
-            input.branches[target_presence_group][FE::PRESENCE][sq] > 0.5f) {
-          return true;
+        if (plane[sq] > 0.5f) {
+          mask |= (1ULL << sq);
         }
       }
     }
-    return false;
+    return mask;
   }
 
   static float compute_cct(const FactorizedInput &input) {
@@ -361,54 +374,51 @@ private:
 
     float cct = 0.0f;
 
-    const int us_begin = FE::US_PAWN;
-    const int us_end = FE::US_KING;
-    const int them_begin = FE::THEM_PAWN;
-    const int them_end = FE::THEM_KING;
+    const uint64_t us_attacks =
+        pack_attacks_union_mask(input, FE::US_PAWN, FE::US_KING);
+    const uint64_t them_attacks =
+        pack_attacks_union_mask(input, FE::THEM_PAWN, FE::THEM_KING);
 
-    bool us_in_check = has_overlap_factorized(input, them_begin, them_end,
-                                              FE::US_KING);
-    bool them_in_check = has_overlap_factorized(input, us_begin, us_end,
-                                                FE::THEM_KING);
+    const bool us_in_check =
+        (them_attacks & pack_presence_mask(input, FE::US_KING)) != 0ULL;
+    const bool them_in_check =
+        (us_attacks & pack_presence_mask(input, FE::THEM_KING)) != 0ULL;
     cct += (us_in_check ? CCT_WEIGHT_CHECK : 0.0f);
     cct += (them_in_check ? CCT_WEIGHT_CHECK : 0.0f);
 
-    if (has_overlap_factorized(input, us_begin, us_end, FE::THEM_PAWN))
+    if ((us_attacks & pack_presence_mask(input, FE::THEM_PAWN)) != 0ULL)
       cct += PIECE_VALUE_PAWN;
-    if (has_overlap_factorized(input, us_begin, us_end,
-                               FE::THEM_KNIGHT))
+    if ((us_attacks & pack_presence_mask(input, FE::THEM_KNIGHT)) != 0ULL)
       cct += PIECE_VALUE_KNIGHT;
-    if (has_overlap_factorized(input, us_begin, us_end,
-                               FE::THEM_BISHOP))
+    if ((us_attacks & pack_presence_mask(input, FE::THEM_BISHOP)) != 0ULL)
       cct += PIECE_VALUE_BISHOP;
-    if (has_overlap_factorized(input, us_begin, us_end, FE::THEM_ROOK))
+    const bool them_rook_threatened =
+        (us_attacks & pack_presence_mask(input, FE::THEM_ROOK)) != 0ULL;
+    const bool them_queen_threatened =
+        (us_attacks & pack_presence_mask(input, FE::THEM_QUEEN)) != 0ULL;
+    if (them_rook_threatened)
       cct += PIECE_VALUE_ROOK;
-    if (has_overlap_factorized(input, us_begin, us_end,
-                               FE::THEM_QUEEN))
+    if (them_queen_threatened)
       cct += PIECE_VALUE_QUEEN;
 
-    if (has_overlap_factorized(input, them_begin, them_end, FE::US_PAWN))
+    if ((them_attacks & pack_presence_mask(input, FE::US_PAWN)) != 0ULL)
       cct += PIECE_VALUE_PAWN;
-    if (has_overlap_factorized(input, them_begin, them_end,
-                               FE::US_KNIGHT))
+    if ((them_attacks & pack_presence_mask(input, FE::US_KNIGHT)) != 0ULL)
       cct += PIECE_VALUE_KNIGHT;
-    if (has_overlap_factorized(input, them_begin, them_end,
-                               FE::US_BISHOP))
+    if ((them_attacks & pack_presence_mask(input, FE::US_BISHOP)) != 0ULL)
       cct += PIECE_VALUE_BISHOP;
-    if (has_overlap_factorized(input, them_begin, them_end, FE::US_ROOK))
+    const bool us_rook_threatened =
+        (them_attacks & pack_presence_mask(input, FE::US_ROOK)) != 0ULL;
+    const bool us_queen_threatened =
+        (them_attacks & pack_presence_mask(input, FE::US_QUEEN)) != 0ULL;
+    if (us_rook_threatened)
       cct += PIECE_VALUE_ROOK;
-    if (has_overlap_factorized(input, them_begin, them_end,
-                               FE::US_QUEEN))
+    if (us_queen_threatened)
       cct += PIECE_VALUE_QUEEN;
 
-    bool us_major_threatened =
-        has_overlap_factorized(input, them_begin, them_end, FE::US_ROOK) ||
-        has_overlap_factorized(input, them_begin, them_end,
-                               FE::US_QUEEN);
-    bool them_major_threatened =
-        has_overlap_factorized(input, us_begin, us_end, FE::THEM_ROOK) ||
-        has_overlap_factorized(input, us_begin, us_end,
-                               FE::THEM_QUEEN);
+    const bool us_major_threatened = us_rook_threatened || us_queen_threatened;
+    const bool them_major_threatened =
+        them_rook_threatened || them_queen_threatened;
 
     cct += (us_major_threatened ? CCT_WEIGHT_MAJOR_THREAT : 0.0f);
     cct += (them_major_threatened ? CCT_WEIGHT_MAJOR_THREAT : 0.0f);
@@ -586,46 +596,17 @@ private:
   // =========================================================================
 
   /**
-   * Fast approximation of exp(x).
-   * Range: Valid for inputs approx -87 to +87.
-   * Speed: ~10x faster than std::exp.
-   */
-  static inline float fast_exp(float x) {
-    // Clamp to avoid Infinity/NaN artifacts
-    if (x < -88.0f)
-      return 0.0f;
-    if (x > 88.0f)
-      x = 88.0f;
-
-    // Schraudolph's approximation / Magic Polynomial
-    x = 1.0f + x / 256.0f;
-    x *= x;
-    x *= x;
-    x *= x;
-    x *= x;
-    x *= x;
-    x *= x;
-    x *= x;
-    x *= x;
-    return x;
-  }
-
-  /**
-   * Fast sigmoid approximation using fast_exp.
+   * Standard logistic sigmoid matching PyTorch/ONNX IEEE-754 sigmoid(x).
    * sigmoid(x) = 1 / (1 + exp(-x))
-   * Range: 0.0 to 1.0 (centered at 0.0)
    */
   static float sigmoid(float x) {
-    if (x > 10.0f)
-      return 1.0f;
-    if (x < -10.0f)
-      return 0.0f;
-    return 1.0f / (1.0f + fast_exp(-x));
+    const float clamped = std::clamp(x, -80.0f, 80.0f);
+    return 1.0f / (1.0f + std::exp(-clamped));
   }
 
   /**
-   * Optimized Softmax with Safety Fallback.
-   * If numerical instability occurs, defaults to TACTICAL/STRATEGIC split.
+   * Softmax with shift invariance and safety fallback.
+   * Uses std::exp for exact parity with PyTorch/ONNX routing.
    */
   static void softmax(const float *scores, float *probs, int n) {
     // 1. Find Max (Shift invariance to prevent overflow)
@@ -638,8 +619,7 @@ private:
     // 2. Exponentiate & Sum
     float sum = 0.0f;
     for (int i = 0; i < n; ++i) {
-      // fast_exp guarantees result >= 0
-      float e = fast_exp(scores[i] - max_score);
+      float e = std::exp(std::max(-80.0f, scores[i] - max_score));
       probs[i] = e;
       sum += e;
     }

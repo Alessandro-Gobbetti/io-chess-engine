@@ -407,7 +407,7 @@ int main(int argc, char **argv) {
       FeatureExtractor::fill_input(board, standard_features);
     }
     if (feature_mode == FeatureMode::Factorized) {
-      FactorizedFeatureExtractor::fill_input(board, factorized_features);
+      FactorizedFeatureExtractor::fill_input_rich(board, factorized_features);
       pack_factorized_input(factorized_features, packed_factorized_features);
     }
 
@@ -560,8 +560,8 @@ int main(int argc, char **argv) {
       processed > 0 ? (100.0 * static_cast<double>(val_count) / processed)
                     : 0.0;
   const size_t feature_size =
-      feature_mode == FeatureMode::Standard ? sizeof(ChessInput)
-                        : sizeof(PackedFactorizedInput);
+      feature_mode == FeatureMode::Standard ? sizeof(PackedChessInput)
+                                            : sizeof(PackedFactorizedInput);
 
   // Print summary
   std::cout << "\n=== Dataset Summary ===" << std::endl;
@@ -577,7 +577,7 @@ int main(int argc, char **argv) {
             << train_count * feature_size / (1024 * 1024) << " MB)"
             << std::endl;
   std::cout << "  - labels.bin         ("
-            << train_count * 4 * sizeof(float) / (1024 * 1024) << " MB)"
+            << train_count * sizeof(WDLOutput) / (1024 * 1024) << " MB)"
             << std::endl;
   std::cout << "  - expert_weights.bin ("
             << train_count * 6 * sizeof(float) / (1024 * 1024) << " MB)"
@@ -608,7 +608,7 @@ int main(int argc, char **argv) {
             << val_count * feature_size / (1024 * 1024) << " MB)"
             << std::endl;
   std::cout << "  - labels.bin         ("
-            << val_count * 4 * sizeof(float) / (1024 * 1024) << " MB)"
+            << val_count * sizeof(WDLOutput) / (1024 * 1024) << " MB)"
             << std::endl;
   std::cout << "  - expert_weights.bin ("
             << val_count * 6 * sizeof(float) / (1024 * 1024) << " MB)"

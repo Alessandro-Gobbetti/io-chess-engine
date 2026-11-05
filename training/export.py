@@ -195,6 +195,80 @@ def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
             _write_f32_array(f, ex_wdl_b)
 
 
+def _sample_factorized_inputs(
+    rng: np.random.Generator,
+    planes_per_type: list[int],
+    n_samples: int,
+    n_bypass: int,
+    n_globals: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Generate deterministic, domain-valid factorized feature tensors (binary bitboards
+    and [0, 1] scalars/distances) spanning middlegame/endgame and tactical/quiet
+    regimes so routing parity tests exercise all experts and collapse paths.
+    """
+    branches = np.zeros(
+        (n_samples, 12, MAX_BRANCH_PLANES, 8, 8), dtype=np.float32
+    )
+    for s in range(n_samples):
+        tactical = (s % 2) == 1
+        att_prob = 0.14 if tactical else 0.02
+        for b, ch in enumerate(planes_per_type):
+            # Plane 0: PRESENCE (sparse piece occupancy)
+            p_occ = (1.0 / 64.0) if (b % 6 == 5) else 0.04
+            branches[s, b, 0] = (rng.random((8, 8)) < p_occ).astype(np.float32)
+            # Plane 1: MOBILITY
+            branches[s, b, 1] = (rng.random((8, 8)) < 0.10).astype(np.float32)
+            # Plane 2: ATTACKS
+            branches[s, b, 2] = (rng.random((8, 8)) < att_prob).astype(np.float32)
+            # Plane 3..ch-1: DEFENDS / X_RAY
+            for p in range(3, ch):
+                branches[s, b, p] = (rng.random((8, 8)) < 0.08).astype(np.float32)
+
+    bypass = np.zeros((n_samples, n_bypass, 8, 8), dtype=np.float32)
+    if n_bypass >= 1:
+        bypass[:, 0] = np.round(rng.uniform(0.0, 1.0, (n_samples, 8, 8)) * 255.0).astype(
+            np.float32
+        ) / 255.0
+    if n_bypass >= 2:
+        bypass[:, 1] = np.round(rng.uniform(0.0, 1.0, (n_samples, 8, 8)) * 255.0).astype(
+            np.float32
+        ) / 255.0
+    for bp in range(2, n_bypass):
+        bypass[:, bp] = (rng.random((n_samples, 8, 8)) < 0.12).astype(np.float32)
+
+    global_v = np.zeros((n_samples, n_globals), dtype=np.float32)
+    for s in range(n_samples):
+        regime = s % 4  # 0: opening/mid, 1: mid, 2: major end, 3: minor end
+        if n_globals >= 10:
+            global_v[s, 0:2] = rng.integers(0, 9, size=2).astype(np.float32) / 8.0
+            if regime == 2:
+                # Major-heavy endgame
+                global_v[s, 2:6] = 0.0
+                global_v[s, 6:8] = rng.integers(1, 3, size=2).astype(np.float32) / 2.0
+                global_v[s, 8:10] = rng.integers(0, 2, size=2).astype(np.float32)
+            elif regime == 3:
+                # Minor-only endgame
+                global_v[s, 2:6] = rng.integers(0, 3, size=4).astype(np.float32) / 2.0
+                global_v[s, 6:10] = 0.0
+            else:
+                global_v[s, 2:8] = rng.integers(0, 3, size=6).astype(np.float32) / 2.0
+                global_v[s, 8:10] = rng.integers(0, 2, size=2).astype(np.float32)
+        if n_globals >= 14:
+            global_v[s, 10:14] = rng.integers(0, 2, size=4).astype(np.float32)
+        if n_globals >= 15:
+            # Span both middlegame (<0.65) and endgame (>0.65) including transition zone
+            global_v[s, 14] = float(
+                rng.uniform(0.10, 0.55) if regime < 2 else rng.uniform(0.66, 0.95)
+            )
+        if n_globals >= 20:
+            global_v[s, 15:20] = rng.integers(0, 2, size=5).astype(np.float32)
+        if n_globals >= 21:
+            global_v[s, 20] = float(s % 2)
+
+    return branches, bypass, global_v
+
+
 def export_inputs_and_refs(
     inputs_path: Path,
     refs_path: Path,
@@ -207,9 +281,9 @@ def export_inputs_and_refs(
     n_bypass = model.pointwise_mixer.in_channels - 12 * branch_dim
     n_globals = model.stem_global.in_features
 
-    branches = rng.standard_normal((n_samples, 12, MAX_BRANCH_PLANES, 8, 8), dtype=np.float32)
-    bypass = rng.standard_normal((n_samples, n_bypass, 8, 8), dtype=np.float32)
-    global_v = rng.standard_normal((n_samples, n_globals), dtype=np.float32)
+    branches, bypass, global_v = _sample_factorized_inputs(
+        rng, list(model.PLANES_PER_TYPE), n_samples, n_bypass, n_globals
+    )
 
     refs = np.zeros((n_samples, 3), dtype=np.float32)
 
@@ -262,6 +336,8 @@ def main() -> None:
     parser.add_argument("--expert-bottleneck", type=int, default=32)
     parser.add_argument("--expert-hidden", type=int, default=128)
     parser.add_argument("--expert-pool", type=str, default="flat", choices=["flat", "gap", "pool2avg", "pool2max"])
+    parser.add_argument("--skip-onnx", action="store_true", help="Skip ONNX export and only write native weights + parity inputs/refs")
+    parser.add_argument("--require-onnx", action="store_true", help="Fail if ONNX Python dependencies are unavailable")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -301,11 +377,39 @@ def main() -> None:
     refs_path = out_dir / "refs.bin"
 
     export_native_weights(weights_path, model)
+    export_inputs_and_refs(inputs_path, refs_path, model, n_samples=args.samples, seed=args.seed + 1)
+
+    print(f"Exported native weights: {weights_path}")
+    print(f"Exported inputs: {inputs_path}")
+    print(f"Exported refs: {refs_path}")
+
+    if args.skip_onnx:
+        print("Skipped ONNX export (--skip-onnx)")
+        return
+
+    try:
+        import onnx  # noqa: F401
+    except ImportError:
+        if args.require_onnx:
+            raise
+        print(
+            "[WARN] Python 'onnx' package is not installed; skipping ONNX export "
+            "(native_weights.bin, inputs.bin, and refs.bin were exported successfully)."
+        )
+        return
 
     wrapper = OnnxWrapper(model).eval()
-    dummy_branch = torch.randn(1, 12, MAX_BRANCH_PLANES, 8, 8, dtype=torch.float32)
-    dummy_bypass = torch.randn(1, args.n_bypass, 8, 8, dtype=torch.float32)
-    dummy_global = torch.randn(1, args.n_globals, dtype=torch.float32)
+    dummy_rng = np.random.default_rng(args.seed)
+    d_br, d_bp, d_gl = _sample_factorized_inputs(
+        dummy_rng, list(model.PLANES_PER_TYPE), 1, args.n_bypass, args.n_globals
+    )
+    dummy_branch = torch.from_numpy(d_br)
+    dummy_bypass = torch.from_numpy(d_bp)
+    dummy_global = torch.from_numpy(d_gl)
+
+    onnx_extra_kwargs = {}
+    if "dynamo" in torch.onnx.export.__code__.co_varnames:
+        onnx_extra_kwargs["dynamo"] = False
 
     torch.onnx.export(
         wrapper,
@@ -321,6 +425,7 @@ def main() -> None:
         },
         opset_version=17,
         do_constant_folding=True,
+        **onnx_extra_kwargs,
     )
 
     backbone_wrapper = OnnxBackboneWrapper(model).eval()
@@ -338,6 +443,7 @@ def main() -> None:
         },
         opset_version=17,
         do_constant_folding=True,
+        **onnx_extra_kwargs,
     )
 
     dummy_features = torch.randn(1, args.mixer_out, 8, 8, dtype=torch.float32)
@@ -356,17 +462,13 @@ def main() -> None:
             },
             opset_version=17,
             do_constant_folding=True,
+            **onnx_extra_kwargs,
         )
 
-    export_inputs_and_refs(inputs_path, refs_path, model, n_samples=args.samples, seed=args.seed + 1)
-
-    print(f"Exported native weights: {weights_path}")
     print(f"Exported ONNX (monolithic): {onnx_path}")
     print(f"Exported ONNX backbone: {backbone_onnx_path}")
     for i in range(len(model.experts)):
         print(f"Exported ONNX expert{i}: {out_dir / f'expert{i}.onnx'}")
-    print(f"Exported inputs: {inputs_path}")
-    print(f"Exported refs: {refs_path}")
 
 
 if __name__ == "__main__":

@@ -67,6 +67,12 @@ public:
   uint64_t getFullRebuilds() const override {
     return totalRebuilds_.load(std::memory_order_relaxed);
   }
+  void reset() override {
+    models_[0].initialized = false;
+    models_[1].initialized = false;
+    hasPrevByStm_ = {false, false};
+    evalsSinceFullByStm_ = {0, 0};
+  }
 
 private:
   static constexpr uint32_t kMagicWeights = 0x32454F4D; // MOE2

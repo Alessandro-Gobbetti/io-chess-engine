@@ -4,23 +4,18 @@
  * @file WDLConverter.hpp
  * @brief Converts neural network WDL outputs to centipawns.
  *
- * IMPORTANT: This is the INVERSE of WDLNormalizer.hpp's handle_centipawns().
- * The training formula uses a 0.3 factor that must be accounted for.
+ * IMPORTANT: This is the exact inverse of WDLNormalizer::handle_centipawns().
  *
  * Training (WDLNormalizer.hpp):
- *   win_rate = sigmoid(cp / SCALE)
- *   if cp > 0:
- *     w = win_rate, l = (1-w) * 0.3, d = 1 - w - l
- *   else:
- *     l = 1 - win_rate, w = win_rate * 0.3, d = 1 - l - w
+ *   s = sigmoid(cp_stm / SCALE)
+ *   w = s^2,  d = 2*s*(1 - s),  l = (1 - s)^2
  *
- * Inverse derivation (this file):
- *   We observe that w/(l+w) gives us the key ratio needed to invert.
- *   win_ratio = w / (w + l)
- *   cp = SCALE * ln(win_ratio / (1 - win_ratio))
+ * Inverse derivation (this file, neutral aggression = 0):
+ *   expected_score = w + 0.5 * d = s^2 + s*(1 - s) = s
+ *   cp_stm = SCALE * ln(s / (1 - s))
  *
  * Features:
- *   - Correct inversion of the 0.3 scaling factor
+ *   - Exact round-trip inversion of WDLNormalizer
  *   - Aggression parameter for playstyle tuning (-1.0 to +1.0)
  */
 
@@ -64,23 +59,15 @@ public:
 
 private:
   /**
-   * Convert WDL to centipawns - CORRECT INVERSE of WDLNormalizer.
+   * Convert WDL to centipawns - exact inverse of WDLNormalizer.
    *
-   * The key insight is that the 0.3 factor creates a ratio that we can invert.
-   * From training:
-   *   if cp > 0: w = sigmoid(cp/S), l = (1-w)*0.3
-   *                → w/(w+l) = w/(w + 0.3*(1-w)) = w/(0.3 + 0.7*w)
-   *   if cp < 0: l = 1-sigmoid(cp/S), w = sigmoid(cp/S)*0.3
-   *                → w/(w+l) = 0.3*sig / (0.3*sig + 1-sig) = sig (after
-   * solving)
+   * For W = s^2, D = 2*s*(1-s), L = (1-s)^2 and aggression = 0:
+   *   win_adj = W + 0.5 * D = s
+   *   loss_adj = L + 0.5 * D = 1 - s
+   *   win_ratio = win_adj / (win_adj + loss_adj) = s
+   *   cp = lround(SCALE * ln(win_ratio / (1 - win_ratio)))
    *
-   * Actually, the simplest correct inverse:
-   *   win_ratio = w / (w + l)  -- this extracts the sigmoid!
-   *   sigmoid(x) = 1 / (1 + exp(-x))
-   *   x = ln(win_ratio / (1 - win_ratio))
-   *   cp = SCALE * ln(win_ratio / (1 - win_ratio))
-   *
-   * Aggression adjusts draw distribution before computing ratio.
+   * Aggression adjusts draw credit before computing the expected-score ratio.
    */
   int convertWDL(float win, float draw, float loss) const {
     // Aggression adjusts how draws affect win/loss perception
@@ -93,8 +80,7 @@ private:
     float win_adj = win + draw * draw_to_win;
     float loss_adj = loss + draw * (1.0f - draw_to_win);
 
-    // The key ratio - this extracts the original sigmoid value
-    // regardless of the 0.3 factor used in training
+    // Extract expected score s in (0, 1)
     float total = win_adj + loss_adj;
     if (total < 1e-6f) {
       return 0; // Draw-only position
@@ -105,8 +91,8 @@ private:
     win_ratio = std::clamp(win_ratio, 1e-6f, 1.0f - 1e-6f);
 
     // Inverse sigmoid: cp = SCALE * ln(win_ratio / (1 - win_ratio))
-    int cp =
-        static_cast<int>(WDL_SCALE * std::log(win_ratio / (1.0f - win_ratio)));
+    int cp = static_cast<int>(
+        std::lround(WDL_SCALE * std::log(win_ratio / (1.0f - win_ratio))));
 
     // Clamp to non-mate range
     return std::clamp(cp, -MAX_CP, MAX_CP);
