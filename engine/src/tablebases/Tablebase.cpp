@@ -12,11 +12,13 @@ extern "C" {
 }
 #include <cstring>
 #include <iostream>
+#include <mutex>
 
 namespace Tablebase {
 
 static bool initialized_ = false;
 static int maxPieces_ = 0;
+static std::mutex tbRootMutex_;
 
 bool init(const std::string &path) {
   if (path.empty()) {
@@ -103,6 +105,9 @@ std::optional<std::tuple<Move, WDL, int>> probeRoot(const Board &board) {
   if (!available(board))
     return std::nullopt;
 
+  // Fathom's tb_probe_root is not thread-safe
+  std::lock_guard<std::mutex> lock(tbRootMutex_);
+
   // Get bitboards - Fathom expects combined bitboards for both colors
   uint64_t white = board.us(Color::WHITE).getBits();
   uint64_t black = board.us(Color::BLACK).getBits();
@@ -115,9 +120,9 @@ std::optional<std::tuple<Move, WDL, int>> probeRoot(const Board &board) {
   uint64_t knights = board.pieces(PieceType::KNIGHT).getBits();
   uint64_t pawns = board.pieces(PieceType::PAWN).getBits();
 
-  // Fathom requires rule50=0 for reliable probing if exact 50mr handling is not
-  // guaranteed
-  unsigned rule50 = 0;
+  // Pass the actual 50-move clock so tb_probe_root accounts for cursed wins /
+  // blessed losses and selects DTZ-optimal moves under 50-move pressure.
+  unsigned rule50 = static_cast<unsigned>(board.halfMoveClock());
   unsigned ep = (board.enpassantSq() != Square::underlying::NO_SQ)
                     ? board.enpassantSq().index()
                     : 0;
@@ -134,7 +139,8 @@ std::optional<std::tuple<Move, WDL, int>> probeRoot(const Board &board) {
       tb_probe_root(white, black, kings, queens, rooks, bishops, knights, pawns,
                     rule50, castling, ep, turn, results);
 
-  if (result == TB_RESULT_FAILED) {
+  if (result == TB_RESULT_FAILED || result == TB_RESULT_CHECKMATE ||
+      result == TB_RESULT_STALEMATE) {
     return std::nullopt;
   }
 

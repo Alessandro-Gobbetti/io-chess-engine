@@ -55,13 +55,15 @@ private:
 
   // The active search algorithm
   std::unique_ptr<ISearch> searcher_;
+  std::unique_ptr<Negamax> mainSearcher_;
+  std::vector<std::unique_ptr<Negamax>> helperSearchers_;
   std::thread searchThread_;
   std::atomic<bool> searchRunning_{false};
   std::atomic<bool> searchMayRunForever_{false};
   std::atomic<bool> pondering_{false};
   std::atomic<bool> ponderResultReady_{false};
   Move ponderResultMove_{};
-  Move ponderMove_{}; ///< Expected opponent reply (2nd move in PV)
+  std::atomic<uint16_t> ponderMoveRaw_{Move::NO_MOVE}; ///< Expected opponent reply (2nd move in PV)
   SearchParams ponderParams_{}; ///< Time params from go ponder for ponderhit use
   std::mutex ponderMutex_;
 

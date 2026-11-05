@@ -73,6 +73,8 @@ UciProtocol::~UciProtocol() {
   if (searchThread_.joinable()) {
     if (searcher_)
       searcher_->stop();
+    if (mainSearcher_)
+      mainSearcher_->stop();
     searchThread_.join();
   }
 }
@@ -92,6 +94,8 @@ void UciProtocol::loop() {
         if (searchMayRunForever_.load(std::memory_order_relaxed)) {
           if (searcher_)
             searcher_->stop();
+          if (mainSearcher_)
+            mainSearcher_->stop();
         }
         searchThread_.join();
       }
@@ -228,6 +232,19 @@ void UciProtocol::handleUciNewGame() {
     handleStop();
   }
   tt_.clear();
+  if (mainSearcher_) {
+    mainSearcher_->resetHeuristics();
+  }
+  for (auto &helper : helperSearchers_) {
+    if (helper) {
+      helper->resetHeuristics();
+    }
+  }
+  for (auto &ctx : evalCtxs_) {
+    if (ctx) {
+      ctx->reset();
+    }
+  }
   consecutiveBookMisses_ = 0;
   options_.chess960 = false;  // Reset to standard chess by default
 }
@@ -302,7 +319,24 @@ void UciProtocol::handleGo(std::istringstream &is) {
   // Parse search parameters early (needed for ponder handling)
   SearchParams params;
   std::string token;
-  while (is >> token) {
+  bool hasBufferedToken = false;
+  std::string bufferedToken;
+  auto nextToken = [&](std::string &out) -> bool {
+    if (hasBufferedToken) {
+      out = std::move(bufferedToken);
+      hasBufferedToken = false;
+      return true;
+    }
+    return static_cast<bool>(is >> out);
+  };
+  auto isGoKeyword = [](const std::string &tok) -> bool {
+    return tok == "wtime" || tok == "btime" || tok == "winc" || tok == "binc" ||
+           tok == "movestogo" || tok == "depth" || tok == "nodes" ||
+           tok == "movetime" || tok == "infinite" || tok == "multipv" ||
+           tok == "ponder" || tok == "searchmoves" || tok == "mate";
+  };
+
+  while (nextToken(token)) {
     if (token == "wtime")
       is >> params.wtime;
     else if (token == "btime")
@@ -323,34 +357,41 @@ void UciProtocol::handleGo(std::istringstream &is) {
       params.infinite = true;
     else if (token == "multipv")
       is >> params.multiPV;
-    else if (token == "ponder") {
+    else if (token == "searchmoves") {
+      std::string moveToken;
+      while (nextToken(moveToken)) {
+        if (isGoKeyword(moveToken)) {
+          bufferedToken = moveToken;
+          hasBufferedToken = true;
+          break;
+        }
+        Move m = chess::uci::uciToMove(currentBoard_, moveToken);
+        if (m.move() != Move::NO_MOVE && m.move() != Move::NULL_MOVE) {
+          params.searchMoves.push_back(m);
+        }
+      }
+    } else if (token == "ponder") {
       params.ponder = true;
       // Non-standard extension: support "go ponder <move>" where GUI provides
       // the predicted move inline. If present, apply it to the board.
       // Standard UCI expects the position to already include the ponder move.
       std::string ponderMoveStr;
-      if (is >> ponderMoveStr) {
-        // Check if it looks like a move (4-5 chars, e.g., e2e4 or e7e8q)
-        if (ponderMoveStr.length() >= 4 && ponderMoveStr.length() <= 5 &&
-            ponderMoveStr[0] >= 'a' && ponderMoveStr[0] <= 'h') {
+      if (nextToken(ponderMoveStr)) {
+        if (!isGoKeyword(ponderMoveStr) && ponderMoveStr.length() >= 4 &&
+            ponderMoveStr.length() <= 5 && ponderMoveStr[0] >= 'a' &&
+            ponderMoveStr[0] <= 'h') {
           Move pMove = chess::uci::uciToMove(currentBoard_, ponderMoveStr);
           if (pMove.move() != Move::NO_MOVE &&
               pMove.move() != Move::NULL_MOVE) {
             currentBoard_.makeMove(pMove);
+          } else {
+            bufferedToken = ponderMoveStr;
+            hasBufferedToken = true;
           }
         } else {
-          // Not a move, might be another parameter - put it back
-          // Unfortunately istringstream doesn't support putback easily,
-          // so we need to re-parse. For simplicity, just continue.
-          // This handles cases like "go ponder wtime 60000"
-          if (ponderMoveStr == "wtime")
-            is >> params.wtime;
-          else if (ponderMoveStr == "btime")
-            is >> params.btime;
-          else if (ponderMoveStr == "winc")
-            is >> params.winc;
-          else if (ponderMoveStr == "binc")
-            is >> params.binc;
+          // Not a move, buffer token so the main loop parses it normally
+          bufferedToken = ponderMoveStr;
+          hasBufferedToken = true;
         }
       }
     }
@@ -359,7 +400,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
   // Reset pondering state
   pondering_ = params.ponder;
   ponderResultReady_ = false;
-  ponderMove_ = Move(Move::NO_MOVE); // Clear previous ponder move
+  ponderMoveRaw_.store(Move::NO_MOVE, std::memory_order_relaxed); // Clear previous ponder move
   
   // Store params for potential ponderhit use
   if (params.ponder) {
@@ -459,9 +500,9 @@ void UciProtocol::handleGo(std::istringstream &is) {
       sendInfo(d, s, n, nps, pv, searchBoard);
       // Store the ponder move (2nd move in PV) for later
       if (pv.size() >= 2) {
-        ponderMove_ = pv[1];
+        ponderMoveRaw_.store(pv[1].move(), std::memory_order_relaxed);
       } else {
-        ponderMove_ = Move(Move::NO_MOVE);
+        ponderMoveRaw_.store(Move::NO_MOVE, std::memory_order_relaxed);
       }
     });
     searcher_ = std::move(mcts);
@@ -483,7 +524,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
         }
       }
       if (outputNow) {
-        sendBestMove(bestMove, ponderMove_);
+        sendBestMove(bestMove, Move(ponderMoveRaw_.load(std::memory_order_relaxed)));
       }
       searchMayRunForever_.store(false, std::memory_order_relaxed);
       searchRunning_ = false;
@@ -491,6 +532,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
 
   } else {
     // --- Negamax (Lazy SMP) ---
+    searcher_.reset();
 
     // 1. Create Shared Data
     auto searchShared = std::make_shared<SearchSharedData>();
@@ -519,60 +561,69 @@ void UciProtocol::handleGo(std::istringstream &is) {
         searchShared->vizTree.reserve(options_.exportTreeDepth * 50000); 
     }
 
-    // 2. Create Workers using PERSISTENT contexts
+    // 2. Ensure persistent Negamax workers exist and share current SearchSharedData
+    if (!mainSearcher_) {
+      mainSearcher_ = std::make_unique<Negamax>(
+          *evalCtxs_[0], tt_, searchShared, true, 0); // threadId=0
+    } else {
+      mainSearcher_->setSharedData(searchShared);
+    }
 
-    // Main Worker (Thread 0)
-    auto mainWorker = std::make_unique<Negamax>(
-        *evalCtxs_[0], tt_, searchShared, true, 0); // threadId=0
+    const size_t desiredHelpers =
+        options_.numThreads > 1
+            ? std::min(static_cast<size_t>(options_.numThreads - 1),
+                       evalCtxs_.size() > 0 ? evalCtxs_.size() - 1 : 0)
+            : 0;
+    if (helperSearchers_.size() != desiredHelpers) {
+      helperSearchers_.clear();
+      helperSearchers_.reserve(desiredHelpers);
+      for (size_t i = 0; i < desiredHelpers; ++i) {
+        helperSearchers_.push_back(std::make_unique<Negamax>(
+            *evalCtxs_[i + 1], tt_, searchShared, false,
+            static_cast<int>(i + 1)));
+      }
+    } else {
+      for (auto &helper : helperSearchers_) {
+        helper->setSharedData(searchShared);
+      }
+    }
 
     // Capture board BY VALUE at search start to avoid race condition
     Board searchBoard = currentBoard_;
-    mainWorker->setInfoCallback(
+    mainSearcher_->setInfoCallback(
         [this, searchBoard](int d, int s, int n, int nps,
                             const std::vector<Move> &pv) {
           sendInfo(d, s, n, nps, pv, searchBoard);
           // Store the ponder move (2nd move in PV) for later
           if (pv.size() >= 2) {
-            ponderMove_ = pv[1];
+            ponderMoveRaw_.store(pv[1].move(), std::memory_order_relaxed);
           } else {
-            ponderMove_ = Move(Move::NO_MOVE);
+            ponderMoveRaw_.store(Move::NO_MOVE, std::memory_order_relaxed);
           }
         });
 
-    // Store Main Worker in searcher_ so handleStop() can access it
-    Negamax *mainWorkerPtr = mainWorker.get();
-    searcher_ = std::move(mainWorker);
-
-    // Prepare Helpers
-    std::vector<std::unique_ptr<Negamax>> helpers;
-
-    // Create helpers for threads 1..numThreads-1
-    for (int i = 1; i < options_.numThreads; ++i) {
-      if (i >= evalCtxs_.size())
-        break; // Safety check
-
-      auto helper = std::make_unique<Negamax>(*evalCtxs_[i], tt_, searchShared,
-                                              false, i); // threadId=i
-      helpers.push_back(std::move(helper));
+    Negamax *mainWorkerPtr = mainSearcher_.get();
+    std::vector<Negamax *> helperPtrs;
+    helperPtrs.reserve(helperSearchers_.size());
+    for (auto &h : helperSearchers_) {
+      helperPtrs.push_back(h.get());
     }
 
     // 3. Start Search Thread
     searchRunning_ = true;
 
-    // NOTE: We do NOT move contexts. They stay in UciProtocol.
-    // They are thread-safe or thread-local by design (one per thread).
-    // Pass searchBoard into the lambda.
-    // Reading currentBoard_ inside the lambda is WRONG because another "position"
-    // command may have modified it between handleGo() return and lambda execution.
-    searchThread_ = std::thread([this, params, helpers = std::move(helpers),
+    // NOTE: We do NOT move contexts or searchers. They stay in UciProtocol so
+    // history tables, continuation histories, and correction histories persist
+    // and decay across moves within a game.
+    searchThread_ = std::thread([this, params, helperPtrs = std::move(helperPtrs),
                                  searchShared, mainWorkerPtr, searchBoard]() mutable {
       Board board = searchBoard;
 
       // Launch Helper Threads
       std::vector<std::thread> threadPool;
-      for (size_t i = 0; i < helpers.size(); ++i) {
-        auto *w = helpers[i].get();
-        threadPool.emplace_back([w, board, params, i]() mutable {
+      for (size_t i = 0; i < helperPtrs.size(); ++i) {
+        auto *w = helperPtrs[i];
+        threadPool.emplace_back([w, board, params]() mutable {
           w->startSearch(board, params);
         });
       }
@@ -643,7 +694,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
             ss << "]";
             std::cout << ss.str() << std::endl;
         }
-        sendBestMove(bestMove, ponderMove_);
+        sendBestMove(bestMove, Move(ponderMoveRaw_.load(std::memory_order_relaxed)));
       }
 
       // Join helpers after emitting bestmove so UCI stop responses are immediate.
@@ -675,7 +726,7 @@ void UciProtocol::handlePonderHit() {
   {
     std::lock_guard<std::mutex> lk(ponderMutex_);
     if (ponderResultReady_) {
-      sendBestMove(ponderResultMove_, ponderMove_);
+      sendBestMove(ponderResultMove_, Move(ponderMoveRaw_.load(std::memory_order_relaxed)));
       ponderResultReady_ = false;
       return;
     }
@@ -694,6 +745,9 @@ void UciProtocol::handlePonderHit() {
     // No time info available - fall back to immediate stop behavior
     if (searcher_) {
       searcher_->stop();
+    }
+    if (mainSearcher_) {
+      mainSearcher_->stop();
     }
     return;
   }
@@ -753,6 +807,9 @@ void UciProtocol::handleStop() {
   if (searcher_) {
     searcher_->stop();
   }
+  if (mainSearcher_) {
+    mainSearcher_->stop();
+  }
   if (searchThread_.joinable()) {
     searchThread_.join();
   }
@@ -762,7 +819,7 @@ void UciProtocol::handleStop() {
   {
     std::lock_guard<std::mutex> lk(ponderMutex_);
     if (ponderResultReady_) {
-      sendBestMove(ponderResultMove_, ponderMove_);
+      sendBestMove(ponderResultMove_, Move(ponderMoveRaw_.load(std::memory_order_relaxed)));
       ponderResultReady_ = false;
     }
   }
@@ -774,6 +831,8 @@ void UciProtocol::handleStop() {
 void UciProtocol::handleQuit() { handleStop(); }
 
 void UciProtocol::initializeEngine() {
+  mainSearcher_.reset();
+  helperSearchers_.clear();
   evaluators_.clear();
   evalCtxs_.clear();
 
@@ -845,15 +904,12 @@ void UciProtocol::initializeEngine() {
     std::cout << "info string Engine initialized with " << evalCtxs_.size()
               << " evaluation contexts" << std::endl;
 
-    for (auto &ctx : evalCtxs_) {
-      ctx->setAggression(options_.aggression);
-      ctx->setEvalScale(options_.evalScaleBase, options_.evalScaleWeight);
-      ctx->setEvalNormalization(options_.enableEvalNormalization);
-      ctx->setIncrementalRebuildInterval(options_.nativeRebuildEveryNEvals);
-    }
+    updateEvalContexts();
 
   } catch (const std::exception &e) {
     std::cerr << "Failed to initialize engine: " << e.what() << std::endl;
+    mainSearcher_.reset();
+    helperSearchers_.clear();
     evaluators_.clear();
     evalCtxs_.clear();
   }
@@ -1026,12 +1082,22 @@ void UciProtocol::resizeHash(size_t mb) {
 }
 
 void UciProtocol::updateThreads(int numThreads) {
+  if (searchThread_.joinable()) {
+    handleStop();
+  }
   tt_.setNumThreads(numThreads);
+  mainSearcher_.reset();
+  helperSearchers_.clear();
   evaluators_.clear();
   evalCtxs_.clear();
 }
 
 void UciProtocol::reinitEngine() {
+  if (searchThread_.joinable()) {
+    handleStop();
+  }
+  mainSearcher_.reset();
+  helperSearchers_.clear();
   evaluators_.clear();
   evalCtxs_.clear();
   initializeEngine();
