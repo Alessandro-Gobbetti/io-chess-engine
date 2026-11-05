@@ -9,6 +9,7 @@
 #include "MCTS.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 MCTS::MCTS(IEvaluator &eval) : evalCtx_(eval) {}
 
@@ -41,9 +42,20 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
   }
 
   auto startTime = std::chrono::steady_clock::now();
-  int64_t timeLimit = params.movetime > 0
-                          ? params.movetime
-                          : (params.infinite ? 0 : 5000); // Default 5 seconds
+  int64_t timeLimit = 0;
+  if (params.movetime > 0) {
+    timeLimit = params.movetime;
+  } else if (!params.infinite && !params.ponder) {
+    int64_t myTime = (root.sideToMove() == Color::WHITE) ? params.wtime : params.btime;
+    int64_t myInc = (root.sideToMove() == Color::WHITE) ? params.winc : params.binc;
+    if (myTime > 0) {
+      int movesToGo = params.movestogo > 0 ? params.movestogo : 25;
+      timeLimit = std::max<int64_t>(10, (myTime / movesToGo) + (myInc / 2) - 20);
+      timeLimit = std::min<int64_t>(timeLimit, std::max<int64_t>(10, myTime - 50));
+    } else {
+      timeLimit = 5000; // Default 5 seconds when no clock parameters provided
+    }
+  }
 
   maxPlayouts_ = params.nodes > 0 ? params.nodes : 100000;
 
@@ -83,7 +95,8 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
     if (infoCallback_ && (playouts % 1000 == 0)) {
       MCTSNode *bestChild = selectBestChild(root_.get());
       if (bestChild) {
-        int score = static_cast<int>(bestChild->meanValue() * 100);
+        float winProb = std::clamp(bestChild->meanValue(), 0.001f, 0.999f);
+        int score = static_cast<int>(-271.58f * std::log((1.0f / winProb) - 1.0f));
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - startTime)
                            .count();
@@ -131,24 +144,33 @@ void MCTS::expansion(MCTSNode *node, Board &board) {
 }
 
 float MCTS::simulation(Board &board) {
-  // Use neural network evaluation directly (no caching)
-  float eval = evalCtx_.evaluate(board);
+  // Check for terminal/draw positions first
+  if (board.halfMoveClock() >= 100 || board.isRepetition(1) ||
+      board.isInsufficientMaterial()) {
+    return 0.5f;
+  }
 
-  // Convert to value in [0, 1] range (from side to move perspective)
-  // Assuming eval is roughly in [-1, 1] range (win probability style)
-  float value = (eval + 1.0f) / 2.0f;
-  value = std::max(0.0f, std::min(1.0f, value));
+  Movelist moves;
+  MoveGen::generateLegalMoves(moves, board);
+  if (moves.empty()) {
+    return board.inCheck() ? 0.0f : 0.5f;
+  }
 
-  return value;
+  // Evaluate position (centipawns from side-to-move perspective)
+  float evalCp = evalCtx_.evaluate(board);
+
+  // Convert centipawns to win probability in [0, 1] using logistic sigmoid
+  float value = 1.0f / (1.0f + std::exp(-evalCp / 271.58f));
+  return std::clamp(value, 0.0f, 1.0f);
 }
 
 void MCTS::backpropagation(MCTSNode *node, float value) {
   while (node != nullptr) {
     node->visits++;
-    node->valueSum += value;
-
-    // Flip value for opponent's perspective
+    // Flip value first so node->valueSum stores value from node->parent's
+    // perspective (matching parent->selectUCBChild()).
     value = 1.0f - value;
+    node->valueSum += value;
     node = node->parent;
   }
 }

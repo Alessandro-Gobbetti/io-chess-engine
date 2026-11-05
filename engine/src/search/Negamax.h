@@ -80,19 +80,26 @@ private:
    */
   uint64_t getNonPawnKey(const Board& board, Color c) const;
 
+  /**
+   * @brief Retrieves or computes cached 14-bit correction history keys for the board at ply.
+   */
+  void getCorrKeys(const Board &board, int ply, uint16_t &pKey,
+                   uint16_t &npKeyW, uint16_t &npKeyB) const;
+
   // Search context tracking arrays
   std::array<Move, SearchConstants::MAX_PLY> prevMove_;  ///< Records the move made at each ply to reach the current state.
   std::array<Piece, SearchConstants::MAX_PLY> prevPiece_{}; ///< Records the piece that moved at each ply.
   std::array<int, SearchConstants::MAX_PLY> pvLength_;   ///< Tracks the length of the principal variation at each ply.
   std::array<int, SearchConstants::MAX_PLY> evalHistory_{}; ///< Tracks static evaluation history for pruning thresholds.
+  mutable std::array<uint64_t, SearchConstants::MAX_PLY> cachedCorrPosHash_{};
+  mutable std::array<uint16_t, SearchConstants::MAX_PLY> cachedPawnKey_{};
+  mutable std::array<std::array<uint16_t, 2>, SearchConstants::MAX_PLY> cachedNonPawnKey_{};
   
   int currentIter_ = 0; ///< The current depth iteration in Iterative Deepening.
 
   std::vector<Move> searchMoves_; ///< Restricts the search to only these root moves (used for 'searchmoves' command).
 
   InfoCallback infoCallback_; ///< Callback function to output search progress to the UCI protocol.
-
-  SimpleEvalContext simpleEval_; ///< A fast, simple evaluator used for pre-NN filtering or lazy evaluation.
 
 public:
   /**
@@ -124,6 +131,18 @@ public:
   uint64_t getNodes() const override {
     return shared_ ? shared_->totalNodes.load(std::memory_order_relaxed) : 0;
   }
+
+  /**
+   * @brief Updates the shared search coordination data for a new search.
+   */
+  void setSharedData(std::shared_ptr<SearchSharedData> shared) {
+    shared_ = std::move(shared);
+  }
+
+  /**
+   * @brief Completely zeroes all persistent heuristics (for ucinewgame).
+   */
+  void resetHeuristics();
 
 private:
   /**
@@ -158,37 +177,6 @@ private:
   int quiescence(Board &board, int alpha, int beta, int ply, int qsDepth = 0);
 
   /**
-   * @brief Determines if the position can bypass a full neural network evaluation.
-   * 
-   * @param board The board state.
-   * @param depth Remaining depth.
-   * @param alpha Alpha bound.
-   * @param beta Beta bound.
-   * @param ply Distance from root.
-   * @param fastScore Score from the fast/simple evaluator.
-   * @param outBound Output bound (Upper or Lower) if skipping is permitted.
-   * @param prevWasCapture True if previous move was a capture.
-   * @param pvNode True if this is a Principal Variation node.
-   * @return True if the evaluation can be skipped.
-   */
-  bool canLazySkip(const Board &board, int depth, int alpha, int beta, int ply,
-                   int fastScore, Bound &outBound, bool prevWasCapture,
-                   bool pvNode);
-
-  /**
-   * @brief Scores a move rapidly for sorting during move generation.
-   * 
-   * @param move The move to score.
-   * @param board The current board state.
-   * @param ttMove The best move retrieved from the Transposition Table.
-   * @param ply The current distance from the root.
-   * @param isCapture True if the move is a capture.
-   * @return The heuristic sorting score.
-   */
-  int scoreMoveFast(const Move &move, const Board &board, Move ttMove, int ply,
-                    bool isCapture);
-
-  /**
    * @brief Updates killer move heuristics when a quiet move causes a beta cutoff.
    * 
    * @param move The move that caused the cutoff.
@@ -206,7 +194,7 @@ private:
    */
   void updateHistory(const Board& board, Move move, int bonus, int ply);
 
-  friend class MovePicker; ///< MovePicker requires access to `scoreMoveFast` and heuristics.
+  friend class MovePicker; ///< MovePicker requires access to heuristics.
 
   /**
    * @brief Static Exchange Evaluation (SEE) for a move.
@@ -235,25 +223,6 @@ private:
    * @return The history-corrected evaluation.
    */
   int applyCorrHist(int rawEval, const Board &board, int ply) const;
-
-  // --- Extension Condition Checkers ---
-  
-  /**
-   * @brief Determines if the pawn on the given square is a passed pawn.
-   * @param board The current board state.
-   * @param sq The square of the pawn.
-   * @param side The color of the pawn.
-   * @return True if the pawn has no opposing pawns blocking its path to promotion.
-   */
-  bool isPassedPawn(const Board &board, Square sq, Color side) const;
-
-  /**
-   * @brief Determines if the move pushes a pawn to the 7th rank (or 2nd for black).
-   * @param board The current board state.
-   * @param move The move to evaluate.
-   * @return True if it is a 7th rank pawn push.
-   */
-  bool isPawnPush7th(const Board &board, Move move) const;
 
   // --- Time Management Helpers ---
 

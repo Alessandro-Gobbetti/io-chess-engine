@@ -25,11 +25,11 @@ int MovePicker::scoreMove(const Move &move, const Board &board,
     if (move.typeOf() == Move::PROMOTION) {
       PieceType pt = move.promotionType();
       if (pt == PieceType::QUEEN) {
-        promoBonus = 400;
+        promoBonus = 4096;
       } else if (pt == PieceType::ROOK) {
-        promoBonus = 200;
+        promoBonus = 2048;
       } else if (pt == PieceType::BISHOP || pt == PieceType::KNIGHT) {
-        promoBonus = 100;
+        promoBonus = 1024;
       }
     }
 
@@ -52,10 +52,10 @@ int MovePicker::scoreMove(const Move &move, const Board &board,
     // Add Capture History score
     int capHistory = (*captureHist_)[attackerType][toSq];
 
-    return static_cast<int16_t>(CAPTURE_BASE + promoBonus + capturedType * 10 +
-                                (capHistory / 128) - attackerType);
+    return CAPTURE_BASE + promoBonus + (capturedType * 512) +
+           (capHistory / 64) - (attackerType * 16);
   } else {
-    // Quiet moves: history score + thread-based diversity
+    // Quiet moves: history score + continuation history
     int fromSq = move.from().index();
     int toSq = move.to().index();
     int baseScore = (*history_)[fromSq][toSq];
@@ -86,7 +86,7 @@ int MovePicker::scoreMove(const Move &move, const Board &board,
       }
     }
 
-    return static_cast<int16_t>(baseScore);
+    return baseScore;
   }
 }
 

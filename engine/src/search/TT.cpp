@@ -57,6 +57,7 @@ TranspositionTable::~TranspositionTable() {
 }
 
 void TranspositionTable::resize(size_t mb) {
+  size_t oldClusterCount = clusterCount_;
   size_t bytes = mb * 1024 * 1024;
   size_t requested = bytes / sizeof(Cluster);
 
@@ -66,7 +67,6 @@ void TranspositionTable::resize(size_t mb) {
     clusterCount_ <<= 1;
   indexMask_ = clusterCount_ - 1;
 
-  size_t oldClusterCount = clusterCount_;
   // Free old table
   if (table_) {
 #ifdef __linux__
@@ -139,13 +139,15 @@ bool TranspositionTable::probe(uint64_t key, int depth, int &score,
     return false;
 
   const Cluster &cluster = table_[index(key)];
-  int maxMoveDepth = -1;
+  int maxMoveDepth = -1000;
+  int maxScorePriority = -1000;
+  bool foundCutoff = false;
 
   // Check all 3 slots in the cluster
   for (int i = 0; i < 3; ++i) {
     uint64_t d;
     if (cluster.entries[i].probe(key, d)) {
-      // Found matching entry
+      // Found matching entry (verified against full 64-bit Zobrist key)
       uint16_t move = TTEntry::getMove(d);
       uint8_t eDepth = TTEntry::getDepth(d);
       uint8_t eAge = TTEntry::getAge(d);
@@ -154,39 +156,31 @@ bool TranspositionTable::probe(uint64_t key, int depth, int &score,
       // Strip Lazy Flag for logic
       Bound bound = static_cast<Bound>(static_cast<uint8_t>(boundRaw) & 0x3);
       int16_t eScore = TTEntry::getScore(d);
+      int priority = static_cast<int>(eDepth) - ageDiff(eAge);
 
-      // Export entry data ONLY from recent entries (≤2 generations).
-      // Stale entries may belong to different positions sharing the same
-      // hash index. Using their score/bound for heuristics like Singular
-      // Extensions can cause blunders (e.g. incorrect sBeta cutoff).
-      if (ageDiff(eAge) <= 2) {
+      if (priority > maxScorePriority) {
+        maxScorePriority = priority;
         score = eScore;
         entryDepth = static_cast<int>(eDepth);
         entryBound = bound;
       }
 
-      // Move ordering: also age-guarded
-      if (move != 0 && ageDiff(eAge) <= 2) {
-        int priority = static_cast<int>(eDepth) - ageDiff(eAge);
-        if (priority > maxMoveDepth) {
-          maxMoveDepth = priority;
-          bestMove = Move(move);
-        }
+      if (move != 0 && priority > maxMoveDepth) {
+        maxMoveDepth = priority;
+        bestMove = Move(move);
       }
 
       // Depth check for score cutoff
-      if (static_cast<int>(eDepth) < depth)
-        continue;
-
-      // Age check - only trust scores from current search for CUTOFFS
-      if (eAge != currentAge_)
-        continue;
-
-      return true;
+      if (static_cast<int>(eDepth) >= depth) {
+        score = eScore;
+        entryDepth = static_cast<int>(eDepth);
+        entryBound = bound;
+        foundCutoff = true;
+      }
     }
   }
 
-  return false;
+  return foundCutoff;
 }
 
 Move TranspositionTable::probeMove(uint64_t key) const {
@@ -195,16 +189,14 @@ Move TranspositionTable::probeMove(uint64_t key) const {
 
   const Cluster &cluster = table_[index(key)];
   Move bestFound = Move(Move::NO_MOVE);
-  int maxDepth = -1;
+  int maxDepth = -1000;
 
   for (int i = 0; i < 3; ++i) {
     uint64_t d;
     if (cluster.entries[i].probe(key, d)) {
-      // Accept moves only from recent entries (≤2 generations)
-      // to avoid pollution from stale positions sharing the same hash index.
       uint16_t move = TTEntry::getMove(d);
       uint8_t eAge = TTEntry::getAge(d);
-      if (move != 0 && ageDiff(eAge) <= 2) {
+      if (move != 0) {
         int eDepth = static_cast<int>(TTEntry::getDepth(d));
         int priority = eDepth - ageDiff(eAge);
 
@@ -224,18 +216,23 @@ std::optional<int> TranspositionTable::probeScore(uint64_t key) const {
     return std::nullopt;
 
   const Cluster &cluster = table_[index(key)];
+  std::optional<int> bestScore = std::nullopt;
+  int maxPriority = -1000;
 
   for (int i = 0; i < 3; ++i) {
     uint64_t d;
     if (cluster.entries[i].probe(key, d)) {
       uint8_t eAge = TTEntry::getAge(d);
-      if (eAge == currentAge_) {
-        return static_cast<int>(TTEntry::getScore(d));
+      int eDepth = static_cast<int>(TTEntry::getDepth(d));
+      int priority = eDepth - ageDiff(eAge);
+      if (priority > maxPriority) {
+        maxPriority = priority;
+        bestScore = static_cast<int>(TTEntry::getScore(d));
       }
     }
   }
 
-  return std::nullopt;
+  return bestScore;
 }
 
 // --- Dedicated Eval Cache ---
@@ -369,14 +366,13 @@ int TranspositionTable::hashfull() const {
     const Cluster &cluster = table_[i];
     for (int j = 0; j < 3; ++j) {
       uint64_t d = __atomic_load_n(&cluster.entries[j].data, __ATOMIC_RELAXED);
-      if (d != 0) { // Count any occupied slot
+      if (d != 0 && TTEntry::getAge(d) == currentAge_) {
         used++;
-        break; // Count each cluster only once
       }
     }
   }
 
-  return (used * 1000) / static_cast<int>(samplesToCheck);
+  return (used * 1000) / static_cast<int>(samplesToCheck * 3);
 }
 
 void TranspositionTable::dumpToFile(const std::string &filename) const {

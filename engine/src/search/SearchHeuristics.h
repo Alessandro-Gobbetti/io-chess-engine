@@ -41,4 +41,5 @@ struct SearchHeuristics {
   std::array<std::array<int, 256>, SearchConstants::MAX_PLY> quietScores_{};    ///< Scores corresponding to quiet moves.
   std::array<std::array<Move, 256>, SearchConstants::MAX_PLY> badCaptures_{};   ///< Buffer for captures that fail SEE.
   std::array<std::array<Move, 256>, SearchConstants::MAX_PLY> searchedQuiets_{}; ///< Buffer for tracking which quiets have been searched.
+  std::array<std::array<Move, 256>, SearchConstants::MAX_PLY> searchedCaptures_{}; ///< Buffer for tracking which captures have been searched.
 };
