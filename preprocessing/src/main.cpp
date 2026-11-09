@@ -11,6 +11,7 @@
 #include "progressbar.hpp"
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -18,7 +19,10 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -79,6 +83,8 @@ void print_usage(const char *exe_name) {
   std::cout << "    --limit, -l N     : only process the first N samples" << std::endl;
   std::cout << "    --skip, -s N      : skip the first N input rows (after header)"
             << std::endl;
+  std::cout << "    --threads, -t N   : number of worker threads (default: hardware_concurrency)"
+            << std::endl;
   std::cout << "    --factorized-global-only : in factorized mode, skip"
                " per-expert factorized feature files"
             << std::endl;
@@ -121,41 +127,36 @@ void pack_factorized_input(const FactorizedInput &in, PackedFactorizedInput &out
   std::memcpy(out.global, in.global, sizeof(out.global));
 }
 
-void flush_factorized_buffer(const std::string &filename,
+void flush_factorized_buffer(std::ofstream &file,
                              std::vector<PackedFactorizedInput> &buffer) {
   if (buffer.empty()) {
     return;
   }
 
-  std::ofstream file(filename, std::ios::binary | std::ios::app);
-  if (!file.is_open()) {
-    std::cerr << "Error: Could not open file for append " << filename
-              << std::endl;
-    std::exit(1);
-  }
-
   file.write(reinterpret_cast<const char *>(buffer.data()),
-             buffer.size() * sizeof(PackedFactorizedInput));
+             static_cast<std::streamsize>(buffer.size() *
+                                          sizeof(PackedFactorizedInput)));
   buffer.clear();
 }
 
-void flush_index_buffer(const std::string &filename,
+void flush_index_buffer(std::ofstream &file,
                         std::vector<uint32_t> &buffer) {
   if (buffer.empty()) {
     return;
   }
 
-  std::ofstream file(filename, std::ios::binary | std::ios::app);
-  if (!file.is_open()) {
-    std::cerr << "Error: Could not open file for append " << filename
-              << std::endl;
-    std::exit(1);
-  }
-
   file.write(reinterpret_cast<const char *>(buffer.data()),
-             buffer.size() * sizeof(uint32_t));
+             static_cast<std::streamsize>(buffer.size() * sizeof(uint32_t)));
   buffer.clear();
 }
+
+struct ProcessedSample {
+  PackedFactorizedInput packed_factorized;
+  WDLOutput wdl;
+  ExpertRouter::ExpertWeights expert_weights;
+  uint8_t is_val = 0;
+  uint8_t valid = 0;
+};
 
 } // namespace
 
@@ -168,6 +169,7 @@ int main(int argc, char **argv) {
   bool factorized_use_standard_router = false;
   size_t limit = 0;
   size_t skip = 0;
+  unsigned int num_threads = std::max(1u, std::thread::hardware_concurrency());
 
   // Parse command line args
   std::vector<std::string> positional_args;
@@ -211,6 +213,17 @@ int main(int argc, char **argv) {
         skip = std::stoull(argv[++i]);
       } else {
         std::cerr << "Error: --skip requires a value" << std::endl;
+        return 1;
+      }
+      continue;
+    }
+
+    if (arg == "--threads" || arg == "-t") {
+      if (i + 1 < argc) {
+        unsigned long parsed = std::stoul(argv[++i]);
+        num_threads = static_cast<unsigned int>(std::max(1ul, parsed));
+      } else {
+        std::cerr << "Error: --threads requires a value" << std::endl;
         return 1;
       }
       continue;
@@ -266,14 +279,18 @@ int main(int argc, char **argv) {
     }
   } else {
     std::cout << "Counting lines in " << fens_file << "..." << std::endl;
-    std::ifstream file_count(fens_file);
+    std::ifstream file_count(fens_file, std::ios::binary);
     if (!file_count.is_open()) {
       std::cerr << "Error: Could not open file " << fens_file << std::endl;
       return 1;
     }
-    file_count.unsetf(std::ios_base::skipws);
-    total_lines = std::count(std::istreambuf_iterator<char>(file_count),
-                                    std::istreambuf_iterator<char>(), '\n');
+    std::vector<char> count_buf(8 * 1024 * 1024);
+    while (file_count.read(count_buf.data(), static_cast<std::streamsize>(count_buf.size())) ||
+           file_count.gcount() > 0) {
+      const auto bytes_read = file_count.gcount();
+      total_lines += static_cast<size_t>(
+          std::count(count_buf.data(), count_buf.data() + bytes_read, '\n'));
+    }
     if (total_lines > 0)
       total_lines--; // Subtract header
     if (skip > 0) {
@@ -288,80 +305,92 @@ int main(int argc, char **argv) {
   }
 
   // 2. Setup Writers for train and val separately
-  const size_t BATCH_CAPACITY = 10000;
+  // Large sequential buffers to avoid small random-write stalls on USB/HDD drives:
+  // - Features: 32,768 * 768 B = ~24 MB per flush
+  // - Labels:  131,072 * 12 B  = ~1.5 MB per flush
+  // - Weights: 131,072 * 24 B  = ~3.0 MB per flush
+  // - Indices: 262,144 * 4 B   = ~1.0 MB per flush
+  const size_t FEATURES_BATCH_CAPACITY = 32768;
+  const size_t LABELS_BATCH_CAPACITY = 131072;
+  const size_t WEIGHTS_BATCH_CAPACITY = 131072;
+  const size_t INDEX_BATCH_CAPACITY = 262144;
 
   // Train writers (global)
-    std::unique_ptr<DatasetWriter> train_feature_writer;
-  WDLWriter train_wdl_writer(train_dir + "/labels.bin", BATCH_CAPACITY);
+  std::unique_ptr<DatasetWriter> train_feature_writer;
+  WDLWriter train_wdl_writer(train_dir + "/labels.bin", LABELS_BATCH_CAPACITY);
   ExpertWeightsWriter train_expert_weight_writer(
-      train_dir + "/expert_weights.bin", BATCH_CAPACITY);
+      train_dir + "/expert_weights.bin", WEIGHTS_BATCH_CAPACITY);
 
   // Val writers (global)
-    std::unique_ptr<DatasetWriter> val_feature_writer;
-  WDLWriter val_wdl_writer(val_dir + "/labels.bin", BATCH_CAPACITY);
+  std::unique_ptr<DatasetWriter> val_feature_writer;
+  WDLWriter val_wdl_writer(val_dir + "/labels.bin", LABELS_BATCH_CAPACITY);
   ExpertWeightsWriter val_expert_weight_writer(val_dir + "/expert_weights.bin",
-                                               BATCH_CAPACITY);
+                                               WEIGHTS_BATCH_CAPACITY);
 
   // Per-expert writers (train and val)
-    std::unique_ptr<ExpertDatasetWriter> train_expert_datasets;
-    std::unique_ptr<ExpertDatasetWriter> val_expert_datasets;
+  std::unique_ptr<ExpertDatasetWriter> train_expert_datasets;
+  std::unique_ptr<ExpertDatasetWriter> val_expert_datasets;
 
-    std::vector<PackedFactorizedInput> train_factorized_buffer;
-    std::vector<PackedFactorizedInput> val_factorized_buffer;
-    std::array<std::vector<uint32_t>, ExpertRouter::NUM_EXPERTS>
+  std::vector<PackedFactorizedInput> train_factorized_buffer;
+  std::vector<PackedFactorizedInput> val_factorized_buffer;
+  std::ofstream train_factorized_file;
+  std::ofstream val_factorized_file;
+  std::array<std::vector<uint32_t>, ExpertRouter::NUM_EXPERTS>
       train_factorized_expert_index_buffers;
-    std::array<std::vector<uint32_t>, ExpertRouter::NUM_EXPERTS>
+  std::array<std::vector<uint32_t>, ExpertRouter::NUM_EXPERTS>
       val_factorized_expert_index_buffers;
-    std::array<size_t, ExpertRouter::NUM_EXPERTS> train_expert_counts{};
-    std::array<size_t, ExpertRouter::NUM_EXPERTS> val_expert_counts{};
-    std::array<std::string, ExpertRouter::NUM_EXPERTS> train_expert_index_paths;
-    std::array<std::string, ExpertRouter::NUM_EXPERTS> val_expert_index_paths;
+  std::array<size_t, ExpertRouter::NUM_EXPERTS> train_expert_counts{};
+  std::array<size_t, ExpertRouter::NUM_EXPERTS> val_expert_counts{};
+  std::array<std::ofstream, ExpertRouter::NUM_EXPERTS> train_expert_index_files;
+  std::array<std::ofstream, ExpertRouter::NUM_EXPERTS> val_expert_index_files;
 
-    if (feature_mode == FeatureMode::Standard) {
-    train_feature_writer =
-      std::make_unique<DatasetWriter>(train_dir + "/features.bin",
-                      BATCH_CAPACITY);
+  if (feature_mode == FeatureMode::Standard) {
+    train_feature_writer = std::make_unique<DatasetWriter>(
+        train_dir + "/features.bin", FEATURES_BATCH_CAPACITY);
     val_feature_writer = std::make_unique<DatasetWriter>(
-      val_dir + "/features.bin", BATCH_CAPACITY);
+        val_dir + "/features.bin", FEATURES_BATCH_CAPACITY);
 
-    train_expert_datasets =
-      std::make_unique<ExpertDatasetWriter>(train_dir, BATCH_CAPACITY);
-    val_expert_datasets =
-      std::make_unique<ExpertDatasetWriter>(val_dir, BATCH_CAPACITY);
-    } else {
-    std::ofstream train_file(train_dir + "/features.bin", std::ios::binary);
-    std::ofstream val_file(val_dir + "/features.bin", std::ios::binary);
-    if (!train_file.is_open() || !val_file.is_open()) {
+    train_expert_datasets = std::make_unique<ExpertDatasetWriter>(
+        train_dir, FEATURES_BATCH_CAPACITY);
+    val_expert_datasets = std::make_unique<ExpertDatasetWriter>(
+        val_dir, FEATURES_BATCH_CAPACITY);
+  } else {
+    train_factorized_file.open(train_dir + "/features.bin",
+                               std::ios::binary | std::ios::trunc);
+    val_factorized_file.open(val_dir + "/features.bin",
+                             std::ios::binary | std::ios::trunc);
+    if (!train_factorized_file.is_open() || !val_factorized_file.is_open()) {
       std::cerr << "Error: Failed to create factorized feature files."
-          << std::endl;
+                << std::endl;
       return 1;
     }
 
-    train_factorized_buffer.reserve(BATCH_CAPACITY);
-    val_factorized_buffer.reserve(BATCH_CAPACITY);
+    train_factorized_buffer.reserve(FEATURES_BATCH_CAPACITY);
+    val_factorized_buffer.reserve(FEATURES_BATCH_CAPACITY);
 
     if (!factorized_global_only) {
       for (int i = 0; i < ExpertRouter::NUM_EXPERTS; ++i) {
-        train_factorized_expert_index_buffers[i].reserve(BATCH_CAPACITY);
-        val_factorized_expert_index_buffers[i].reserve(BATCH_CAPACITY);
+        train_factorized_expert_index_buffers[i].reserve(INDEX_BATCH_CAPACITY);
+        val_factorized_expert_index_buffers[i].reserve(INDEX_BATCH_CAPACITY);
 
-        train_expert_index_paths[i] =
-          train_dir + "/expert" + std::to_string(i) + "_indices.bin";
-        val_expert_index_paths[i] =
-          val_dir + "/expert" + std::to_string(i) + "_indices.bin";
+        const std::string train_idx_path =
+            train_dir + "/expert" + std::to_string(i) + "_indices.bin";
+        const std::string val_idx_path =
+            val_dir + "/expert" + std::to_string(i) + "_indices.bin";
 
-        std::ofstream train_expert_file(train_expert_index_paths[i],
-                                        std::ios::binary);
-        std::ofstream val_expert_file(val_expert_index_paths[i],
-                                      std::ios::binary);
-        if (!train_expert_file.is_open() || !val_expert_file.is_open()) {
+        train_expert_index_files[i].open(train_idx_path,
+                                         std::ios::binary | std::ios::trunc);
+        val_expert_index_files[i].open(val_idx_path,
+                                       std::ios::binary | std::ios::trunc);
+        if (!train_expert_index_files[i].is_open() ||
+            !val_expert_index_files[i].is_open()) {
           std::cerr << "Error: Failed to create per-expert index files."
                     << std::endl;
           return 1;
         }
       }
     }
-    }
+  }
 
   // 3. Process File
   std::ifstream file(fens_file);
@@ -369,185 +398,318 @@ int main(int argc, char **argv) {
     std::cerr << "Error: Could not open file " << fens_file << std::endl;
     return 1;
   }
+  std::vector<char> io_buf(8 * 1024 * 1024);
+  file.rdbuf()->pubsetbuf(io_buf.data(),
+                          static_cast<std::streamsize>(io_buf.size()));
+
   std::string line;
   std::getline(file, line); // Skip header
 
-  // Create reusable structs (optimization)
-  ChessInput standard_features{};
-  FactorizedInput factorized_features{};
-  PackedFactorizedInput packed_factorized_features{};
-  ExpertRouter::ExpertWeights expert_weights{};
+  std::cout << "Worker threads: " << num_threads << " (+ 1 async I/O writer)"
+            << std::endl;
 
   ProgressBar pbar(total_lines, 50, false);
   size_t processed = 0;
+  size_t total_valid_queued = 0;
   size_t lines_read = 0;
   size_t train_count = 0;
   size_t val_count = 0;
 
-  while (std::getline(file, line)) {
+  // Fast skip loop using stream buffer scan (memchr) without string allocation
+  while (lines_read < skip &&
+         file.ignore(std::numeric_limits<std::streamsize>::max(), '\n')) {
     lines_read++;
-    if (lines_read <= skip) {
-      continue;
+  }
+
+  const size_t CHUNK_SIZE = 32768;
+  std::vector<std::string> line_batch;
+  line_batch.reserve(CHUNK_SIZE);
+
+  // Double buffers: compute_* is used by CPU workers while write_* is flushed to disk
+  std::vector<ProcessedSample> compute_results(CHUNK_SIZE);
+  std::vector<ProcessedSample> write_results(CHUNK_SIZE);
+  std::vector<ChessInput> compute_standard_features;
+  std::vector<ChessInput> write_standard_features;
+  if (feature_mode == FeatureMode::Standard) {
+    compute_standard_features.resize(CHUNK_SIZE);
+    write_standard_features.resize(CHUNK_SIZE);
+  }
+
+  auto flush_factorized_global = [&](std::vector<PackedFactorizedInput> &buffer,
+                                     std::ofstream &out_file) {
+    if (buffer.size() >= FEATURES_BATCH_CAPACITY) {
+      flush_factorized_buffer(out_file, buffer);
     }
-    if (limit > 0 && processed >= limit) {
+  };
+
+  auto add_factorized_expert_index_entry =
+      [&](std::array<std::vector<uint32_t>, ExpertRouter::NUM_EXPERTS>
+              &expert_index_buffers,
+          std::array<size_t, ExpertRouter::NUM_EXPERTS> &expert_counts,
+          std::array<std::ofstream, ExpertRouter::NUM_EXPERTS> &index_files,
+          uint32_t sample_index, const ExpertRouter::ExpertWeights &weights) {
+        int best_expert = 0;
+        float best_score = weights.raw_scores[0];
+        for (int i = 1; i < ExpertRouter::NUM_BASE; ++i) {
+          if (weights.raw_scores[i] > best_score) {
+            best_score = weights.raw_scores[i];
+            best_expert = i;
+          }
+        }
+
+        for (int i = 0; i < ExpertRouter::NUM_BASE; ++i) {
+          if (i == best_expert ||
+              weights.raw_scores[i] > kBaseExpertThreshold) {
+            expert_index_buffers[i].push_back(sample_index);
+            expert_counts[i]++;
+
+            if (expert_index_buffers[i].size() >= INDEX_BATCH_CAPACITY) {
+              flush_index_buffer(index_files[i], expert_index_buffers[i]);
+            }
+          }
+        }
+
+        if (weights.weights[4] > kAuxGateThreshold) {
+          expert_index_buffers[4].push_back(sample_index);
+          expert_counts[4]++;
+          if (expert_index_buffers[4].size() >= INDEX_BATCH_CAPACITY) {
+            flush_index_buffer(index_files[4], expert_index_buffers[4]);
+          }
+        }
+
+        if (weights.weights[5] > kAuxGateThreshold) {
+          expert_index_buffers[5].push_back(sample_index);
+          expert_counts[5]++;
+          if (expert_index_buffers[5].size() >= INDEX_BATCH_CAPACITY) {
+            flush_index_buffer(index_files[5], expert_index_buffers[5]);
+          }
+        }
+      };
+
+  // Background writer thread state
+  std::mutex writer_mtx;
+  std::condition_variable writer_cv;
+  bool writer_has_work = false;
+  bool writer_stop = false;
+  size_t write_chunk_len = 0;
+
+  std::thread writer_thread([&]() {
+    std::unique_lock<std::mutex> lock(writer_mtx);
+    while (true) {
+      writer_cv.wait(lock, [&]() { return writer_has_work || writer_stop; });
+      if (!writer_has_work && writer_stop) {
+        break;
+      }
+      const size_t current_len = write_chunk_len;
+      lock.unlock();
+
+      // Sequential write of results in exact input line order
+      for (size_t j = 0; j < current_len; ++j) {
+        const ProcessedSample &res = write_results[j];
+        if (!res.valid) {
+          continue;
+        }
+
+        if (res.is_val) {
+          const uint32_t sample_index = static_cast<uint32_t>(val_count);
+          if (feature_mode == FeatureMode::Standard) {
+            val_feature_writer->add(write_standard_features[j]);
+          } else {
+            val_factorized_buffer.push_back(res.packed_factorized);
+            flush_factorized_global(val_factorized_buffer, val_factorized_file);
+          }
+
+          val_wdl_writer.add(res.wdl);
+          val_expert_weight_writer.add(res.expert_weights);
+
+          if (feature_mode == FeatureMode::Standard) {
+            val_expert_datasets->add(write_standard_features[j], res.wdl,
+                                     res.expert_weights);
+          } else if (!factorized_global_only) {
+            add_factorized_expert_index_entry(
+                val_factorized_expert_index_buffers, val_expert_counts,
+                val_expert_index_files, sample_index, res.expert_weights);
+          }
+
+          val_count++;
+        } else {
+          const uint32_t sample_index = static_cast<uint32_t>(train_count);
+          if (feature_mode == FeatureMode::Standard) {
+            train_feature_writer->add(write_standard_features[j]);
+          } else {
+            train_factorized_buffer.push_back(res.packed_factorized);
+            flush_factorized_global(train_factorized_buffer,
+                                    train_factorized_file);
+          }
+
+          train_wdl_writer.add(res.wdl);
+          train_expert_weight_writer.add(res.expert_weights);
+
+          if (feature_mode == FeatureMode::Standard) {
+            train_expert_datasets->add(write_standard_features[j], res.wdl,
+                                       res.expert_weights);
+          } else if (!factorized_global_only) {
+            add_factorized_expert_index_entry(
+                train_factorized_expert_index_buffers, train_expert_counts,
+                train_expert_index_files, sample_index, res.expert_weights);
+          }
+
+          train_count++;
+        }
+
+        processed++;
+      }
+
+      lock.lock();
+      writer_has_work = false;
+      writer_cv.notify_one();
+    }
+  });
+
+  while (true) {
+    line_batch.clear();
+    while (line_batch.size() < CHUNK_SIZE) {
+      if (limit > 0 && (total_valid_queued + line_batch.size()) >= limit) {
+        break;
+      }
+      if (!std::getline(file, line)) {
+        break;
+      }
+      lines_read++;
+      line_batch.push_back(std::move(line));
+    }
+
+    const size_t chunk_len = line_batch.size();
+    if (chunk_len == 0) {
       break;
     }
-    size_t comma_pos = line.find(',');
-    if (comma_pos == std::string::npos)
-      continue;
 
-    std::string fen = line.substr(0, comma_pos);
-    std::string eval_str = line.substr(comma_pos + 1);
+    auto process_slice = [&](size_t start_idx, size_t end_idx) {
+      ChessInput local_standard{};
+      FactorizedInput local_factorized{};
 
-    // Parse Board & Features
-    chess::Board board(fen);
+      for (size_t j = start_idx; j < end_idx; ++j) {
+        ProcessedSample &out = compute_results[j];
+        std::string_view sv(line_batch[j]);
+        if (!sv.empty() && sv.back() == '\r') {
+          sv.remove_suffix(1);
+        }
+        const size_t comma_pos = sv.find(',');
+        if (comma_pos == std::string_view::npos) {
+          out.valid = 0;
+          continue;
+        }
 
-    if (feature_mode == FeatureMode::Standard ||
-        factorized_use_standard_router) {
-      FeatureExtractor::fill_input(board, standard_features);
-    }
-    if (feature_mode == FeatureMode::Factorized) {
-      FactorizedFeatureExtractor::fill_input_rich(board, factorized_features);
-      pack_factorized_input(factorized_features, packed_factorized_features);
-    }
+        const std::string_view fen = sv.substr(0, comma_pos);
+        const std::string_view eval_str = sv.substr(comma_pos + 1);
 
-    // Determine side to move
-    bool is_white = board.sideToMove() == chess::Color::WHITE;
+        chess::Board board(fen);
 
-    // Convert eval to WDL + MateDistance (Side-to-Move perspective)
-    WDLOutput wdl = WDLNormalizer::convert(eval_str, is_white);
+        ChessInput &std_target = (feature_mode == FeatureMode::Standard)
+                                     ? compute_standard_features[j]
+                                     : local_standard;
 
-    // Get raw centipawns for ExpertRouter (STM perspective)
-    float eval_cp = WDLNormalizer::to_centipawns(eval_str, is_white);
+        if (feature_mode == FeatureMode::Standard ||
+            factorized_use_standard_router) {
+          FeatureExtractor::fill_input(board, std_target);
+        }
+        if (feature_mode == FeatureMode::Factorized) {
+          FactorizedFeatureExtractor::fill_input_rich(board, local_factorized);
+          pack_factorized_input(local_factorized, out.packed_factorized);
+        }
 
-    // Compute Expert Weights (using centipawns)
-    if (feature_mode == FeatureMode::Standard ||
-        factorized_use_standard_router) {
-      ExpertRouter::compute_weights(standard_features, eval_cp, expert_weights);
-    } else {
-      ExpertRouter::compute_weights(factorized_features, eval_cp, expert_weights);
-    }
+        const bool is_white = board.sideToMove() == chess::Color::WHITE;
+        out.wdl = WDLNormalizer::convert(eval_str, is_white);
+        const float eval_cp = WDLNormalizer::to_centipawns(eval_str, is_white);
 
-    // Deterministic train/val split using Zobrist hash
-    // This is 100% stable and uses standard chess hashing
-    bool is_val = (board.zobrist() % 100 < 10);
+        if (feature_mode == FeatureMode::Standard ||
+            factorized_use_standard_router) {
+          ExpertRouter::compute_weights(std_target, eval_cp,
+                                        out.expert_weights);
+        } else {
+          ExpertRouter::compute_weights(local_factorized, eval_cp,
+                                        out.expert_weights);
+        }
 
-    auto flush_factorized_global = [&](std::vector<PackedFactorizedInput> &buffer,
-                                       const std::string &path) {
-      if (buffer.size() >= BATCH_CAPACITY) {
-        flush_factorized_buffer(path, buffer);
+        out.is_val = (board.zobrist() % 100 < 10) ? 1 : 0;
+        out.valid = 1;
       }
     };
 
-    auto add_factorized_expert_index_entry =
-      [&](std::array<std::vector<uint32_t>, ExpertRouter::NUM_EXPERTS>
-                &expert_index_buffers,
-            std::array<size_t, ExpertRouter::NUM_EXPERTS> &expert_counts,
-            const std::array<std::string, ExpertRouter::NUM_EXPERTS>
-                &index_paths,
-            uint32_t sample_index,
-            const ExpertRouter::ExpertWeights &weights) {
-          int best_expert = 0;
-          float best_score = weights.raw_scores[0];
-          for (int i = 1; i < ExpertRouter::NUM_BASE; ++i) {
-            if (weights.raw_scores[i] > best_score) {
-              best_score = weights.raw_scores[i];
-              best_expert = i;
-            }
-          }
-
-          for (int i = 0; i < ExpertRouter::NUM_BASE; ++i) {
-            if (i == best_expert || weights.raw_scores[i] > kBaseExpertThreshold) {
-              expert_index_buffers[i].push_back(sample_index);
-              expert_counts[i]++;
-
-              if (expert_index_buffers[i].size() >= BATCH_CAPACITY) {
-                flush_index_buffer(index_paths[i], expert_index_buffers[i]);
-              }
-            }
-          }
-
-          if (weights.weights[4] > kAuxGateThreshold) {
-            expert_index_buffers[4].push_back(sample_index);
-            expert_counts[4]++;
-            if (expert_index_buffers[4].size() >= BATCH_CAPACITY) {
-              flush_index_buffer(index_paths[4], expert_index_buffers[4]);
-            }
-          }
-
-          if (weights.weights[5] > kAuxGateThreshold) {
-            expert_index_buffers[5].push_back(sample_index);
-            expert_counts[5]++;
-            if (expert_index_buffers[5].size() >= BATCH_CAPACITY) {
-              flush_index_buffer(index_paths[5], expert_index_buffers[5]);
-            }
-          }
-        };
-
-    if (is_val) {
-      const uint32_t sample_index = static_cast<uint32_t>(val_count);
-      if (feature_mode == FeatureMode::Standard) {
-        val_feature_writer->add(standard_features);
-      } else {
-        val_factorized_buffer.push_back(packed_factorized_features);
-        flush_factorized_global(val_factorized_buffer,
-                                val_dir + "/features.bin");
-      }
-
-      val_wdl_writer.add(wdl);
-      val_expert_weight_writer.add(expert_weights);
-
-      if (feature_mode == FeatureMode::Standard) {
-        val_expert_datasets->add(standard_features, wdl, expert_weights);
-      } else if (!factorized_global_only) {
-        add_factorized_expert_index_entry(val_factorized_expert_index_buffers,
-                                    val_expert_counts,
-                                    val_expert_index_paths,
-                                    sample_index,
-                                    expert_weights);
-      }
-
-      val_count++;
+    const unsigned int active_threads = std::min<unsigned int>(
+        num_threads, static_cast<unsigned int>((chunk_len + 255) / 256));
+    if (active_threads <= 1) {
+      process_slice(0, chunk_len);
     } else {
-      const uint32_t sample_index = static_cast<uint32_t>(train_count);
-      if (feature_mode == FeatureMode::Standard) {
-        train_feature_writer->add(standard_features);
-      } else {
-        train_factorized_buffer.push_back(packed_factorized_features);
-        flush_factorized_global(train_factorized_buffer,
-                                train_dir + "/features.bin");
+      std::vector<std::thread> workers;
+      workers.reserve(active_threads - 1);
+      const size_t per_thread = (chunk_len + active_threads - 1) / active_threads;
+      for (unsigned int t = 0; t < active_threads; ++t) {
+        const size_t s = t * per_thread;
+        const size_t e = std::min(chunk_len, s + per_thread);
+        if (s >= e)
+          break;
+        if (t + 1 == active_threads) {
+          process_slice(s, e);
+        } else {
+          workers.emplace_back(process_slice, s, e);
+        }
       }
-
-      train_wdl_writer.add(wdl);
-      train_expert_weight_writer.add(expert_weights);
-
-      if (feature_mode == FeatureMode::Standard) {
-        train_expert_datasets->add(standard_features, wdl, expert_weights);
-      } else if (!factorized_global_only) {
-        add_factorized_expert_index_entry(train_factorized_expert_index_buffers,
-                                    train_expert_counts,
-                                    train_expert_index_paths,
-                                    sample_index,
-                                    expert_weights);
+      for (auto &w : workers) {
+        w.join();
       }
-
-      train_count++;
     }
 
-    processed++;
-    pbar.update(processed);
+    for (size_t j = 0; j < chunk_len; ++j) {
+      if (compute_results[j].valid) {
+        if (limit > 0 && total_valid_queued >= limit) {
+          compute_results[j].valid = 0;
+        } else {
+          total_valid_queued++;
+        }
+      }
+    }
+
+    // Hand off computed batch to background writer thread (non-blocking for next chunk)
+    {
+      std::unique_lock<std::mutex> lock(writer_mtx);
+      writer_cv.wait(lock, [&]() { return !writer_has_work; });
+      pbar.update(processed);
+      std::swap(compute_results, write_results);
+      if (feature_mode == FeatureMode::Standard) {
+        std::swap(compute_standard_features, write_standard_features);
+      }
+      write_chunk_len = chunk_len;
+      writer_has_work = true;
+    }
+    writer_cv.notify_one();
+
+    if (limit > 0 && total_valid_queued >= limit) {
+      break;
+    }
   }
+
+  // Wait for final background write to finish
+  {
+    std::unique_lock<std::mutex> lock(writer_mtx);
+    writer_cv.wait(lock, [&]() { return !writer_has_work; });
+    writer_stop = true;
+  }
+  writer_cv.notify_one();
+  writer_thread.join();
+
+  pbar.update(processed);
   pbar.complete();
 
   if (feature_mode == FeatureMode::Factorized) {
-    flush_factorized_buffer(train_dir + "/features.bin", train_factorized_buffer);
-    flush_factorized_buffer(val_dir + "/features.bin", val_factorized_buffer);
+    flush_factorized_buffer(train_factorized_file, train_factorized_buffer);
+    flush_factorized_buffer(val_factorized_file, val_factorized_buffer);
 
     if (!factorized_global_only) {
       for (int i = 0; i < ExpertRouter::NUM_EXPERTS; ++i) {
-        flush_index_buffer(train_expert_index_paths[i],
+        flush_index_buffer(train_expert_index_files[i],
                            train_factorized_expert_index_buffers[i]);
-        flush_index_buffer(val_expert_index_paths[i],
+        flush_index_buffer(val_expert_index_files[i],
                            val_factorized_expert_index_buffers[i]);
       }
     }

@@ -13,10 +13,12 @@ Usage:
     --nvme-out <output_dir_on_nvme> \
     --usb-out <output_dir_on_usb> \
     [--binary <path_to_board_to_features> (default: ../preprocessing/bin/board_to_features)] \
+    [--threads <worker_threads> (default: all cores)] \
     [--samples <total_samples_excluding_header>] \
     [--reserve-gb-nvme <gb_to_leave_free_on_nvme> (default: 4)] \
     [--reserve-gb-usb <gb_to_leave_free_on_usb> (default: 1)] \
     [--estimate-samples <pilot_samples_for_size_estimation> (default: 200000)] \
+    [--skip-nvme (reuse already processed --nvme-out and only run Pass 2 on USB)] \
     [--yes (default: off)] \
     [--standard] \
     [--factorized-global-only (default: off)] \
@@ -46,12 +48,14 @@ NVME_OUT=""
 USB_OUT=""
 BINARY="../preprocessing/bin/board_to_features"
 TOTAL_SAMPLES=""
+THREADS=""
 RESERVE_GB_NVME=4
 RESERVE_GB_USB=1
 MODE_FLAG="--factorized"
 GLOBAL_ONLY=0
 STANDARD_ROUTER=0
 ESTIMATE_SAMPLES=200000
+SKIP_NVME=0
 AUTO_YES=0
 EXTRA_ARGS=()
 
@@ -77,6 +81,10 @@ while [[ $# -gt 0 ]]; do
       TOTAL_SAMPLES="$2"
       shift 2
       ;;
+    --threads|-t)
+      THREADS="$2"
+      shift 2
+      ;;
     --reserve-gb-nvme)
       RESERVE_GB_NVME="$2"
       shift 2
@@ -88,6 +96,10 @@ while [[ $# -gt 0 ]]; do
     --estimate-samples)
       ESTIMATE_SAMPLES="$2"
       shift 2
+      ;;
+    --skip-nvme)
+      SKIP_NVME=1
+      shift
       ;;
     --yes)
       AUTO_YES=1
@@ -151,7 +163,14 @@ ensure_empty_dir() {
   mkdir -p "$dir"
 }
 
-ensure_empty_dir "$NVME_OUT"
+if [[ "$SKIP_NVME" -ne 1 ]]; then
+  ensure_empty_dir "$NVME_OUT"
+else
+  if [[ ! -f "$NVME_OUT/train/labels.bin" || ! -f "$NVME_OUT/val/labels.bin" ]]; then
+    echo "--skip-nvme specified, but $NVME_OUT/train/labels.bin or $NVME_OUT/val/labels.bin not found." >&2
+    exit 1
+  fi
+fi
 ensure_empty_dir "$USB_OUT"
 
 # Resolve existing paths for df probing.
@@ -260,6 +279,9 @@ if [[ "$TOTAL_BUDGET" -le 0 ]]; then
 fi
 
 COMMON_FLAGS=("$MODE_FLAG")
+if [[ -n "$THREADS" ]]; then
+  COMMON_FLAGS+=("--threads" "$THREADS")
+fi
 if [[ "$GLOBAL_ONLY" -eq 1 ]]; then
   COMMON_FLAGS+=("--factorized-global-only")
 fi
@@ -291,46 +313,70 @@ fi
 REQ_NUM=105
 REQ_DEN=100
 
-# Convert usable bytes into per-device sample capacities under safety margin.
-# bytes_per_sample_with_margin ~= EST_BPS * REQ_NUM / REQ_DEN
-NVME_CAPACITY_SAMPLES=$((NVME_BUDGET * REQ_DEN / (EST_BPS * REQ_NUM)))
-USB_CAPACITY_SAMPLES=$((USB_BUDGET * REQ_DEN / (EST_BPS * REQ_NUM)))
-TOTAL_CAPACITY_SAMPLES=$((NVME_CAPACITY_SAMPLES + USB_CAPACITY_SAMPLES))
+if [[ "$SKIP_NVME" -eq 1 ]]; then
+  TRAIN_LABEL_BYTES=$(wc -c < "$NVME_OUT/train/labels.bin" | tr -d ' ')
+  VAL_LABEL_BYTES=$(wc -c < "$NVME_OUT/val/labels.bin" | tr -d ' ')
+  NVME_SAMPLES=$(( (TRAIN_LABEL_BYTES + VAL_LABEL_BYTES) / 12 ))
+  if [[ "$NVME_SAMPLES" -le 0 ]]; then
+    echo "Existing NVMe directory has 0 samples in labels.bin: $NVME_OUT" >&2
+    exit 1
+  fi
+  NVME_CAPACITY_SAMPLES="$NVME_SAMPLES"
+  USB_CAPACITY_SAMPLES=$((USB_BUDGET * REQ_DEN / (EST_BPS * REQ_NUM)))
+  TOTAL_CAPACITY_SAMPLES=$((NVME_CAPACITY_SAMPLES + USB_CAPACITY_SAMPLES))
 
-if [[ "$TOTAL_CAPACITY_SAMPLES" -le 0 ]]; then
-  echo "Estimated storage capacity is 0 samples with current free space and safety margin." >&2
-  exit 1
+  REMAINING_SAMPLES=$((TOTAL_SAMPLES - NVME_SAMPLES))
+  if [[ "$REMAINING_SAMPLES" -lt 0 ]]; then REMAINING_SAMPLES=0; fi
+  USB_SAMPLES="$REMAINING_SAMPLES"
+  if [[ "$USB_SAMPLES" -gt "$USB_CAPACITY_SAMPLES" ]]; then
+    USB_SAMPLES="$USB_CAPACITY_SAMPLES"
+  fi
+  TARGET_SAMPLES=$((NVME_SAMPLES + USB_SAMPLES))
+  DROPPED_SAMPLES=$((TOTAL_SAMPLES - TARGET_SAMPLES))
+  NVME_REQUIRED=0
+else
+  # Convert usable bytes into per-device sample capacities under safety margin.
+  # bytes_per_sample_with_margin ~= EST_BPS * REQ_NUM / REQ_DEN
+  NVME_CAPACITY_SAMPLES=$((NVME_BUDGET * REQ_DEN / (EST_BPS * REQ_NUM)))
+  USB_CAPACITY_SAMPLES=$((USB_BUDGET * REQ_DEN / (EST_BPS * REQ_NUM)))
+  TOTAL_CAPACITY_SAMPLES=$((NVME_CAPACITY_SAMPLES + USB_CAPACITY_SAMPLES))
+
+  if [[ "$TOTAL_CAPACITY_SAMPLES" -le 0 ]]; then
+    echo "Estimated storage capacity is 0 samples with current free space and safety margin." >&2
+    exit 1
+  fi
+
+  TARGET_SAMPLES="$TOTAL_SAMPLES"
+  if [[ "$TARGET_SAMPLES" -gt "$TOTAL_CAPACITY_SAMPLES" ]]; then
+    TARGET_SAMPLES="$TOTAL_CAPACITY_SAMPLES"
+  fi
+  DROPPED_SAMPLES=$((TOTAL_SAMPLES - TARGET_SAMPLES))
+
+  # Compute proportional split without integer overflow.
+  NVME_SAMPLES=$(awk -v t="$TARGET_SAMPLES" -v n="$NVME_BUDGET" -v d="$TOTAL_BUDGET" 'BEGIN { printf "%.0f", int((t*n)/d) }')
+  if [[ "$NVME_SAMPLES" -lt 0 ]]; then NVME_SAMPLES=0; fi
+  if [[ "$NVME_SAMPLES" -gt "$NVME_CAPACITY_SAMPLES" ]]; then NVME_SAMPLES="$NVME_CAPACITY_SAMPLES"; fi
+
+  USB_SAMPLES=$((TARGET_SAMPLES - NVME_SAMPLES))
+  if [[ "$USB_SAMPLES" -gt "$USB_CAPACITY_SAMPLES" ]]; then
+    OVERFLOW=$((USB_SAMPLES - USB_CAPACITY_SAMPLES))
+    USB_SAMPLES="$USB_CAPACITY_SAMPLES"
+    NVME_SAMPLES=$((NVME_SAMPLES + OVERFLOW))
+  fi
+  if [[ "$NVME_SAMPLES" -gt "$NVME_CAPACITY_SAMPLES" ]]; then
+    OVERFLOW=$((NVME_SAMPLES - NVME_CAPACITY_SAMPLES))
+    NVME_SAMPLES="$NVME_CAPACITY_SAMPLES"
+    USB_SAMPLES=$((USB_SAMPLES + OVERFLOW))
+  fi
+
+  if [[ $((NVME_SAMPLES + USB_SAMPLES)) -ne "$TARGET_SAMPLES" ]]; then
+    echo "Internal split error: planned samples do not match target samples." >&2
+    exit 1
+  fi
+
+  NVME_REQUIRED=$((NVME_SAMPLES * EST_BPS * REQ_NUM / REQ_DEN))
 fi
 
-TARGET_SAMPLES="$TOTAL_SAMPLES"
-if [[ "$TARGET_SAMPLES" -gt "$TOTAL_CAPACITY_SAMPLES" ]]; then
-  TARGET_SAMPLES="$TOTAL_CAPACITY_SAMPLES"
-fi
-DROPPED_SAMPLES=$((TOTAL_SAMPLES - TARGET_SAMPLES))
-
-# Compute proportional split without integer overflow.
-NVME_SAMPLES=$(awk -v t="$TARGET_SAMPLES" -v n="$NVME_BUDGET" -v d="$TOTAL_BUDGET" 'BEGIN { printf "%.0f", int((t*n)/d) }')
-if [[ "$NVME_SAMPLES" -lt 0 ]]; then NVME_SAMPLES=0; fi
-if [[ "$NVME_SAMPLES" -gt "$NVME_CAPACITY_SAMPLES" ]]; then NVME_SAMPLES="$NVME_CAPACITY_SAMPLES"; fi
-
-USB_SAMPLES=$((TARGET_SAMPLES - NVME_SAMPLES))
-if [[ "$USB_SAMPLES" -gt "$USB_CAPACITY_SAMPLES" ]]; then
-  OVERFLOW=$((USB_SAMPLES - USB_CAPACITY_SAMPLES))
-  USB_SAMPLES="$USB_CAPACITY_SAMPLES"
-  NVME_SAMPLES=$((NVME_SAMPLES + OVERFLOW))
-fi
-if [[ "$NVME_SAMPLES" -gt "$NVME_CAPACITY_SAMPLES" ]]; then
-  OVERFLOW=$((NVME_SAMPLES - NVME_CAPACITY_SAMPLES))
-  NVME_SAMPLES="$NVME_CAPACITY_SAMPLES"
-  USB_SAMPLES=$((USB_SAMPLES + OVERFLOW))
-fi
-
-if [[ $((NVME_SAMPLES + USB_SAMPLES)) -ne "$TARGET_SAMPLES" ]]; then
-  echo "Internal split error: planned samples do not match target samples." >&2
-  exit 1
-fi
-
-NVME_REQUIRED=$((NVME_SAMPLES * EST_BPS * REQ_NUM / REQ_DEN))
 USB_REQUIRED=$((USB_SAMPLES * EST_BPS * REQ_NUM / REQ_DEN))
 TOTAL_REQUIRED=$((NVME_REQUIRED + USB_REQUIRED))
 TOTAL_REQUIRED_FOR_ALL=$((TOTAL_SAMPLES * EST_BPS * REQ_NUM / REQ_DEN))
@@ -362,6 +408,7 @@ Split plan:
   nvme capacity : $NVME_CAPACITY_SAMPLES samples
   usb capacity  : $USB_CAPACITY_SAMPLES samples
   total capacity: $TOTAL_CAPACITY_SAMPLES samples
+  threads       : ${THREADS:-all available cores}
   binary        : $BINARY
 EOF
 
@@ -393,7 +440,9 @@ if [[ "$AUTO_YES" -ne 1 ]]; then
 fi
 
 echo
-if [[ "$NVME_SAMPLES" -gt 0 ]]; then
+if [[ "$SKIP_NVME" -eq 1 ]]; then
+  echo "Pass 1/2: NVMe skipped (--skip-nvme: reusing $NVME_SAMPLES existing samples in $NVME_OUT)"
+elif [[ "$NVME_SAMPLES" -gt 0 ]]; then
   echo "Pass 1/2: NVMe (first $NVME_SAMPLES samples)"
   "$BINARY" "$INPUT" "$NVME_OUT" "${COMMON_FLAGS[@]}" "${EXTRA_ARGS[@]}" --limit "$NVME_SAMPLES"
 else

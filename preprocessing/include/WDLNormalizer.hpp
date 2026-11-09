@@ -5,7 +5,9 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <string>
+#include <string_view>
 
 /**
  * WDL (Win/Draw/Loss) output structure.
@@ -45,15 +47,13 @@ public:
    * @param is_white_to_move True if White is the side to move
    * @return WDLOutput with probabilities summing to 1.0 (from STM perspective)
    */
-  static WDLOutput convert(const std::string &eval_str, bool is_white_to_move) {
-    if (eval_str.find('#') != std::string::npos) {
+  static WDLOutput convert(std::string_view eval_str, bool is_white_to_move) {
+    if (eval_str.find('#') != std::string_view::npos) {
       return handle_mate(eval_str, is_white_to_move);
     }
 
     float cp_white = 0.0f;
-    try {
-      cp_white = std::stof(eval_str);
-    } catch (...) {
+    if (!parse_float(eval_str, cp_white)) {
       // Fallback to equal position (0 cp => s = 0.5 => {0.25, 0.50, 0.25})
       return {0.25f, 0.50f, 0.25f};
     }
@@ -70,15 +70,11 @@ public:
    * @param is_white_to_move True if White is to move
    * @return Centipawn value (positive = side to move is winning)
    */
-  static float to_centipawns(const std::string &eval_str,
+  static float to_centipawns(std::string_view eval_str,
                              bool is_white_to_move) {
-    if (eval_str.find('#') != std::string::npos) {
-      std::string s = eval_str;
-      s.erase(std::remove(s.begin(), s.end(), '#'), s.end());
+    if (eval_str.find('#') != std::string_view::npos) {
       int moves = 0;
-      try {
-        moves = std::stoi(s);
-      } catch (...) {
+      if (!parse_mate_int(eval_str, moves)) {
         return 0.0f;
       }
       // Mate in 0 means side to move has already been checkmated.
@@ -91,15 +87,43 @@ public:
     }
 
     float cp_white = 0.0f;
-    try {
-      cp_white = std::stof(eval_str);
-    } catch (...) {
+    if (!parse_float(eval_str, cp_white)) {
       return 0.0f;
     }
     return is_white_to_move ? cp_white : -cp_white;
   }
 
 private:
+  static bool parse_float(std::string_view sv, float &out) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t'))
+      sv.remove_prefix(1);
+    if (sv.empty())
+      return false;
+    char buf[64];
+    const size_t n = std::min(sv.size(), sizeof(buf) - 1);
+    std::copy_n(sv.data(), n, buf);
+    buf[n] = '\0';
+    char *endptr = nullptr;
+    out = std::strtof(buf, &endptr);
+    return endptr != buf;
+  }
+
+  static bool parse_mate_int(std::string_view sv, int &out) {
+    char buf[64];
+    size_t idx = 0;
+    for (char c : sv) {
+      if (c != '#' && c != ' ' && c != '\t' && c != '\r') {
+        if (idx + 1 < sizeof(buf))
+          buf[idx++] = c;
+      }
+    }
+    if (idx == 0)
+      return false;
+    buf[idx] = '\0';
+    char *endptr = nullptr;
+    out = static_cast<int>(std::strtol(buf, &endptr, 10));
+    return endptr != buf;
+  }
   /**
    * Convert Side-to-Move centipawn score to smooth, symmetric WDL probabilities.
    *
@@ -128,12 +152,9 @@ private:
    * Convert CSV mate score (White's perspective) to Side-to-Move WDL.
    * "#5" = White mates in 5, "#-3" = Black mates in 3, "#0" = STM checkmated.
    */
-  static WDLOutput handle_mate(std::string s, bool is_white_to_move) {
-    s.erase(std::remove(s.begin(), s.end(), '#'), s.end());
+  static WDLOutput handle_mate(std::string_view s, bool is_white_to_move) {
     int moves = 0;
-    try {
-      moves = std::stoi(s);
-    } catch (...) {
+    if (!parse_mate_int(s, moves)) {
       return {0.25f, 0.50f, 0.25f};
     }
 

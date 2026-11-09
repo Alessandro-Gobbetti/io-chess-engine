@@ -218,6 +218,9 @@ training/wandb/
 
 # --- Engine Generated & Data Files ---
 engine/build*/
+engine/src/tools/
+engine/onnxruntime-*/
+engine/download_onnxruntime.sh
 engine/src/tablebases/syzygy/*.rtbz
 engine/src/tablebases/syzygy/*.rtbw
 *.pgn
@@ -243,3 +246,5 @@ test_defaults.*
 # --- Generated Doxygen Output ---
 html/
 latex/
+
+.DS_Store

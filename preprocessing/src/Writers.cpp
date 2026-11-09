@@ -8,10 +8,8 @@
 // --- DatasetWriter Implementation ---
 
 DatasetWriter::DatasetWriter(const std::string &fname, size_t batch_capacity)
-    : filename(fname), batch_size(batch_capacity) {
-
-  // Open in binary mode, truncate existing file
-  std::ofstream file(filename, std::ios::binary);
+    : filename(fname), file(filename, std::ios::binary | std::ios::trunc),
+      batch_size(batch_capacity) {
 
   // Reserve memory to prevent reallocations
   buffer.reserve(batch_size);
@@ -52,7 +50,6 @@ void DatasetWriter::flush() {
   if (buffer.empty())
     return;
 
-  std::ofstream file(filename, std::ios::binary | std::ios::app);
   if (file.is_open()) {
     // Write the raw memory of the vector directly
     // size in bytes = number of elements * size of one struct
@@ -65,8 +62,8 @@ void DatasetWriter::flush() {
 // --- LabelWriter Implementation ---
 
 LabelWriter::LabelWriter(const std::string &fname, size_t batch_capacity)
-    : filename(fname), batch_size(batch_capacity) {
-  std::ofstream file(filename, std::ios::binary);
+    : filename(fname), file(filename, std::ios::binary | std::ios::trunc),
+      batch_size(batch_capacity) {
   buffer.reserve(batch_size);
 }
 
@@ -82,7 +79,6 @@ void LabelWriter::add(float label) {
 void LabelWriter::flush() {
   if (buffer.empty())
     return;
-  std::ofstream file(filename, std::ios::binary | std::ios::app);
   if (file.is_open()) {
     file.write(reinterpret_cast<const char *>(buffer.data()),
                buffer.size() * sizeof(float));
@@ -93,9 +89,8 @@ void LabelWriter::flush() {
 // --- WDLWriter Implementation ---
 
 WDLWriter::WDLWriter(const std::string &fname, size_t batch_capacity)
-    : filename(fname), batch_size(batch_capacity * 3) { // 3 floats per sample
-  // Create/truncate file
-  std::ofstream file(filename, std::ios::binary);
+    : filename(fname), file(filename, std::ios::binary | std::ios::trunc),
+      batch_size(batch_capacity * 3) { // 3 floats per sample
   buffer.reserve(batch_size);
 }
 
@@ -114,7 +109,6 @@ void WDLWriter::add(const WDLOutput &wdl) {
 void WDLWriter::flush() {
   if (buffer.empty())
     return;
-  std::ofstream file(filename, std::ios::binary | std::ios::app);
   if (file.is_open()) {
     file.write(reinterpret_cast<const char *>(buffer.data()),
                buffer.size() * sizeof(float));
@@ -126,9 +120,8 @@ void WDLWriter::flush() {
 
 ExpertWeightsWriter::ExpertWeightsWriter(const std::string &fname,
                                          size_t batch_capacity)
-    : filename(fname), batch_size(batch_capacity * NUM_EXPERTS) {
-  // Create/truncate file
-  std::ofstream file(filename, std::ios::binary);
+    : filename(fname), file(filename, std::ios::binary | std::ios::trunc),
+      batch_size(batch_capacity * NUM_EXPERTS) {
   // Reserve buffer for batch_capacity positions * NUM_EXPERTS weights per
   // position
   buffer.reserve(batch_size);
@@ -154,7 +147,6 @@ void ExpertWeightsWriter::add(const float *weights) {
 void ExpertWeightsWriter::flush() {
   if (buffer.empty())
     return;
-  std::ofstream file(filename, std::ios::binary | std::ios::app);
   if (file.is_open()) {
     file.write(reinterpret_cast<const char *>(buffer.data()),
                buffer.size() * sizeof(float));

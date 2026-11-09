@@ -32,6 +32,7 @@ struct alignas(64) PackedChessInput {
 class DatasetWriter {
 private:
   std::string filename;
+  std::ofstream file;
   size_t batch_size;
 
   // Buffer stores the packed structs to save memory
@@ -47,6 +48,7 @@ public:
 class LabelWriter {
 private:
   std::string filename;
+  std::ofstream file;
   std::vector<float> buffer;
   size_t batch_size;
 
@@ -66,6 +68,7 @@ public:
 class WDLWriter {
 private:
   std::string filename;
+  std::ofstream file;
   std::vector<float> buffer; // Flattened [w, d, l, m, w, d, l, m, ...]
   size_t batch_size;
 
@@ -91,6 +94,7 @@ public:
 class ExpertWeightsWriter {
 private:
   std::string filename;
+  std::ofstream file;
   std::vector<float> buffer; // Flat buffer of all weights
   size_t batch_size;
   static constexpr int NUM_EXPERTS = ExpertRouter::NUM_EXPERTS;
