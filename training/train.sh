@@ -21,6 +21,10 @@ CHECKPOINT_DIR="checkpoints"
 RUN_TAG="${RUN_TAG:-updated_loss}"
 RUN_TAG_SAFE="${RUN_TAG// /_}"
 
+# Resume settings (e.g. START_PHASE=2 RESUME_CHECKPOINT=checkpoints/.../model_...phase1.pt)
+START_PHASE="${START_PHASE:-1}"
+RESUME_CHECKPOINT="${RESUME_CHECKPOINT:-}"
+
 # Model architecture
 N_GLOBALS=21
 BRANCH_DIM=16
@@ -64,8 +68,13 @@ PARITY_OUT_DIR="moe_cache"
 
 ARCH="bd${BRANCH_DIM}_m${MIXER_OUT}_eb${EXPERT_BOTTLENECK}_eh${EXPERT_HIDDEN}_${EXPERT_POOL}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-RUN_ID="${RUN_TAG_SAFE}_${TIMESTAMP}"
-RUN_CHECKPOINT_DIR="${CHECKPOINT_DIR}/${RUN_ID}"
+if [ -n "$RESUME_CHECKPOINT" ]; then
+    RUN_CHECKPOINT_DIR="$(dirname "$RESUME_CHECKPOINT")"
+    RUN_ID="$(basename "$RUN_CHECKPOINT_DIR")"
+else
+    RUN_ID="${RUN_TAG_SAFE}_${TIMESTAMP}"
+    RUN_CHECKPOINT_DIR="${CHECKPOINT_DIR}/${RUN_ID}"
+fi
 RUN_PARITY_OUT_DIR="${PARITY_OUT_DIR}/${RUN_ID}"
 LOG_DIR="logs/model_${RUN_ID}"
 
@@ -141,50 +150,61 @@ done
 # PHASE 1
 # =============================================================================
 
-echo ""
-echo "============================================================"
-echo "  PHASE 1: Single-Expert Pretrain (No Routing)"
-echo "============================================================"
-echo "  Epochs:            ${PHASE1_EPOCHS}"
-echo "  Learning rate:     ${PHASE1_LR}"
-echo "  Warmup steps:      ${PHASE1_WARMUP_STEPS}"
-echo "  Val splits/epoch:  ${VAL_SPLITS}"
-echo "  Active expert:     expert0 only"
-echo "============================================================"
-echo ""
+PHASE1_CHECKPOINT="${RESUME_CHECKPOINT:-${RUN_CHECKPOINT_DIR}/model_${ARCH}_phase1_${RUN_TAG_SAFE}.pt}"
 
-python train.py \
-    --phase 1 \
-    --data_dirs "$DATA_DIRS" \
-    --epochs "$PHASE1_EPOCHS" \
-    --batch_size "$BATCH_SIZE_PHASE1" \
-    --lr "$PHASE1_LR" \
-    --warmup_steps "$PHASE1_WARMUP_STEPS" \
-    --val_splits "$VAL_SPLITS" \
-    --workers "$WORKERS" \
-    --checkpoint_dir "$RUN_CHECKPOINT_DIR" \
-    --n_globals "$N_GLOBALS" \
-    --branch_dim "$BRANCH_DIM" \
-    --mixer_out "$MIXER_OUT" \
-    --n_bypass "$N_BYPASS" \
-    --n_experts "$N_EXPERTS" \
-    --expert_bottleneck "$EXPERT_BOTTLENECK" \
-    --expert_hidden "$EXPERT_HIDDEN" \
-    --expert_pool "$EXPERT_POOL" \
-    $WANDB_FLAG \
-    2>&1
+if [ "$START_PHASE" -le 1 ]; then
+    echo ""
+    echo "============================================================"
+    echo "  PHASE 1: Single-Expert Pretrain (No Routing)"
+    echo "============================================================"
+    echo "  Epochs:            ${PHASE1_EPOCHS}"
+    echo "  Learning rate:     ${PHASE1_LR}"
+    echo "  Warmup steps:      ${PHASE1_WARMUP_STEPS}"
+    echo "  Val splits/epoch:  ${VAL_SPLITS}"
+    echo "  Active expert:     expert0 only"
+    echo "============================================================"
+    echo ""
 
-PHASE1_CHECKPOINT_RAW="${RUN_CHECKPOINT_DIR}/model_${ARCH}_phase1.pt"
-PHASE1_CHECKPOINT="${RUN_CHECKPOINT_DIR}/model_${ARCH}_phase1_${RUN_TAG_SAFE}.pt"
+    python train.py \
+        --phase 1 \
+        --data_dirs "$DATA_DIRS" \
+        --epochs "$PHASE1_EPOCHS" \
+        --batch_size "$BATCH_SIZE_PHASE1" \
+        --lr "$PHASE1_LR" \
+        --warmup_steps "$PHASE1_WARMUP_STEPS" \
+        --val_splits "$VAL_SPLITS" \
+        --workers "$WORKERS" \
+        --checkpoint_dir "$RUN_CHECKPOINT_DIR" \
+        --n_globals "$N_GLOBALS" \
+        --branch_dim "$BRANCH_DIM" \
+        --mixer_out "$MIXER_OUT" \
+        --n_bypass "$N_BYPASS" \
+        --n_experts "$N_EXPERTS" \
+        --expert_bottleneck "$EXPERT_BOTTLENECK" \
+        --expert_hidden "$EXPERT_HIDDEN" \
+        --expert_pool "$EXPERT_POOL" \
+        $WANDB_FLAG \
+        2>&1
 
-if [ ! -f "$PHASE1_CHECKPOINT_RAW" ]; then
-    echo "ERROR: Phase 1 checkpoint not created!"
-    exit 1
+    PHASE1_CHECKPOINT_RAW="${RUN_CHECKPOINT_DIR}/model_${ARCH}_phase1.pt"
+    PHASE1_CHECKPOINT="${RUN_CHECKPOINT_DIR}/model_${ARCH}_phase1_${RUN_TAG_SAFE}.pt"
+
+    if [ ! -f "$PHASE1_CHECKPOINT_RAW" ]; then
+        echo "ERROR: Phase 1 checkpoint not created!"
+        exit 1
+    fi
+
+    mv "$PHASE1_CHECKPOINT_RAW" "$PHASE1_CHECKPOINT"
+
+    echo "Phase 1 complete! Checkpoint: $PHASE1_CHECKPOINT"
+else
+    echo "Skipping Phase 1 (START_PHASE=${START_PHASE})"
+    echo "Using checkpoint: $PHASE1_CHECKPOINT"
+    if [ ! -f "$PHASE1_CHECKPOINT" ]; then
+        echo "ERROR: Checkpoint not found: $PHASE1_CHECKPOINT"
+        exit 1
+    fi
 fi
-
-mv "$PHASE1_CHECKPOINT_RAW" "$PHASE1_CHECKPOINT"
-
-echo "Phase 1 complete! Checkpoint: $PHASE1_CHECKPOINT"
 
 # =============================================================================
 # PHASE 2

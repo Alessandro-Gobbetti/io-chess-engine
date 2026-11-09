@@ -182,6 +182,17 @@ class ChessMoEFactorizedDataset(Dataset):
     def __len__(self):
         return self.n_samples
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        # Avoid serializing massive file mappings/arrays across DataLoader workers
+        state["features"] = None
+        state["labels"] = None
+        state["weights"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
     def __getitem__(self, idx):
         self._lazy_load()
 
@@ -416,8 +427,29 @@ class ChessExpertFactorizedDataset(Dataset):
                     self.legacy_labels_path, dtype=np.float32, mode="r", shape=(self.n_samples, 3)
                 )
 
+    def load_indices(self):
+        if self.mode == "indices" and self.indices is None:
+            self.indices = np.memmap(
+                self.indices_path,
+                dtype=np.uint32,
+                mode="r",
+                shape=(self.n_samples,),
+            )
+        return self.indices
+
     def __len__(self):
         return self.n_samples
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        # Avoid serializing massive file mappings/arrays across DataLoader workers
+        state["features"] = None
+        state["labels"] = None
+        state["indices"] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
 
     def __getitem__(self, idx):
         self._lazy_load()

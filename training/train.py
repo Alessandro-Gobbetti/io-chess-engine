@@ -847,7 +847,7 @@ def run_phase2(model, args, wandb_run=None):
         val_ds = val_parts[0] if len(val_parts) == 1 else ConcatDataset(val_parts)
 
         if len(train_parts) == 1:
-            train_parts[0]._lazy_load()
+            train_parts[0].load_indices()
             if train_parts[0].mode == "indices":
                 expert_sampler = ExpertChunkedSampler(
                     train_parts[0].indices,
@@ -865,7 +865,7 @@ def run_phase2(model, args, wandb_run=None):
         else:
             all_index_mode = True
             for part in train_parts:
-                part._lazy_load()
+                part.load_indices()
                 if part.mode != "indices":
                     all_index_mode = False
 
