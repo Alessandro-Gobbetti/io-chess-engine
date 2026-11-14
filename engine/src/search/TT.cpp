@@ -141,6 +141,7 @@ bool TranspositionTable::probe(uint64_t key, int depth, int &score,
   const Cluster &cluster = table_[index(key)];
   int maxMoveDepth = -1000;
   int maxScorePriority = -1000;
+  int maxCutoffPriority = -1000;
   bool foundCutoff = false;
 
   // Check all 3 slots in the cluster
@@ -158,13 +159,6 @@ bool TranspositionTable::probe(uint64_t key, int depth, int &score,
       int16_t eScore = TTEntry::getScore(d);
       int priority = static_cast<int>(eDepth) - ageDiff(eAge);
 
-      if (priority > maxScorePriority) {
-        maxScorePriority = priority;
-        score = eScore;
-        entryDepth = static_cast<int>(eDepth);
-        entryBound = bound;
-      }
-
       if (move != 0 && priority > maxMoveDepth) {
         maxMoveDepth = priority;
         bestMove = Move(move);
@@ -172,10 +166,18 @@ bool TranspositionTable::probe(uint64_t key, int depth, int &score,
 
       // Depth check for score cutoff
       if (static_cast<int>(eDepth) >= depth) {
+        if (!foundCutoff || priority > maxCutoffPriority) {
+          maxCutoffPriority = priority;
+          score = eScore;
+          entryDepth = static_cast<int>(eDepth);
+          entryBound = bound;
+          foundCutoff = true;
+        }
+      } else if (!foundCutoff && priority > maxScorePriority) {
+        maxScorePriority = priority;
         score = eScore;
         entryDepth = static_cast<int>(eDepth);
         entryBound = bound;
-        foundCutoff = true;
       }
     }
   }

@@ -132,11 +132,23 @@ void Negamax::clearState() {
   }
   pvLength_.fill(0);
 
-  // Decay history and capture history instead of clearing to preserve move
-  // ordering across searches
+  for (auto &row : h_->countermove_) {
+    row.fill(Move(0));
+  }
+
+  // Decay history, continuation history, and capture history instead of
+  // clearing to preserve move ordering across searches
   for (auto &row : h_->history_) {
     for (auto &v : row)
       v /= 2;
+  }
+  for (auto &d1 : h_->contHist_) {
+    for (auto &d2 : d1) {
+      for (auto &d3 : d2) {
+        for (auto &v : d3)
+          v /= 2;
+      }
+    }
   }
   for (auto &row : h_->captureHist_) {
     for (auto &v : row)
@@ -1034,6 +1046,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   // Compute improving: is our eval better than 2 plies ago (or 4 if 2
   // unavailable)?
   bool improving = false;
+  bool worsening = false;
   if (!inCheck && ply >= 2) {
     int pastEval = evalHistory_[ply - 2];
     if (pastEval == SearchConstants::INVALID_EVAL && ply >= 4) {
@@ -1041,6 +1054,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     }
     if (pastEval != SearchConstants::INVALID_EVAL) {
       improving = eval > pastEval;
+      worsening = eval <= pastEval;
     }
   }
 
@@ -1195,12 +1209,13 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   // =========================================================================
   // LAZY SMP FIX #4: Improved thread diversity
   // =========================================================================
-  if (!isMainThread_ && threadId_ > 0 && ttMove != Move(0)) {
+  if (!isMainThread_ && threadId_ > 0 && ttMove != Move(0) &&
+      rootMoveHint_ == Move(0)) {
     if (ply == 0 && depth >= 6) {
       int rootMoveCount = static_cast<int>(moves.size());
       if (rootMoveCount > 1) {
         int skipFrequency = std::max(2, shared_->numThreads);
-        if ((threadId_ % skipFrequency) == 0) {
+        if (((depth + threadId_) % skipFrequency) == 0) {
           ttMove = Move(0); // Force exploration of other root moves
         }
       }
@@ -1407,15 +1422,14 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       int depthIdx = std::min(depth, SearchConstants::MAX_PLY);
       int reduction = static_cast<int>(LMRTable[depthIdx][movesIdx]);
 
-      if (isCapt || isPromotion) {
-        reduction /= 2;
-      } else {
+      if (!isCapt && !isPromotion) {
         int historyScore = h_->history_[move.from().index()][move.to().index()];
         reduction -= historyScore / 9818;
       }
 
+      reduction -= pvNode ? 1 : 0;
       reduction -= (ttHit && ttDepth >= depth) ? 1 : 0;
-      reduction += !improving ? 1 : 0;
+      reduction += worsening ? 1 : 0;
       reduction += cutnode ? 1 : 0;
 
       // Increase reduction if this branch is a tactical minefield
@@ -1430,6 +1444,10 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       if (threadId_ > 0) {
         int lmrVariation = (threadId_ % 3) - 1; // -1, 0, or +1
         reduction += lmrVariation;
+      }
+
+      if (isCapt || isPromotion) {
+        reduction /= 2;
       }
 
       // Ensure reduction is reasonable (safe clamp logic when newDepth == 0)
@@ -1507,9 +1525,9 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
 
     if (score > bestScore) {
       bestScore = score;
-      bestMove = move;
 
       if (score > alpha) {
+        bestMove = move;
         alpha = score;
         ttFlag = Bound::EXACT;
 
