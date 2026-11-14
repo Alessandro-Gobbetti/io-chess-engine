@@ -318,6 +318,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
 
   // Parse search parameters early (needed for ponder handling)
   SearchParams params;
+  params.multiPV = std::max(1, options_.multiPV);
   std::string token;
   bool hasBufferedToken = false;
   std::string bufferedToken;
@@ -355,8 +356,10 @@ void UciProtocol::handleGo(std::istringstream &is) {
       is >> params.movetime;
     else if (token == "infinite")
       params.infinite = true;
-    else if (token == "multipv")
+    else if (token == "multipv") {
       is >> params.multiPV;
+      params.multiPV = std::clamp(params.multiPV, 1, 256);
+    }
     else if (token == "searchmoves") {
       std::string moveToken;
       while (nextToken(moveToken)) {
@@ -437,7 +440,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
 
       if (bookMove != chess::Move::NULL_MOVE) {
         consecutiveBookMisses_ = 0; // Reset on hit
-        if (!options_.analyseMode) {
+        if (!options_.analyseMode && params.multiPV <= 1) {
           // Normal play: return the book move immediately
           sendBestMove(bookMove, Move(Move::NO_MOVE));
           std::cout << "info string Book move found in " << bookSource << ": "
@@ -496,13 +499,16 @@ void UciProtocol::handleGo(std::istringstream &is) {
     // Capture board BY VALUE at search start to avoid race condition
     Board searchBoard = currentBoard_;
     mcts->setInfoCallback([this, searchBoard](int d, int s, int n, int nps,
-                                              const std::vector<Move> &pv) {
-      sendInfo(d, s, n, nps, pv, searchBoard);
+                                              const std::vector<Move> &pv,
+                                              int multiPVIndex) {
+      sendInfo(d, s, n, nps, pv, searchBoard, multiPVIndex);
       // Store the ponder move (2nd move in PV) for later
-      if (pv.size() >= 2) {
-        ponderMoveRaw_.store(pv[1].move(), std::memory_order_relaxed);
-      } else {
-        ponderMoveRaw_.store(Move::NO_MOVE, std::memory_order_relaxed);
+      if (multiPVIndex <= 1) {
+        if (pv.size() >= 2) {
+          ponderMoveRaw_.store(pv[1].move(), std::memory_order_relaxed);
+        } else {
+          ponderMoveRaw_.store(Move::NO_MOVE, std::memory_order_relaxed);
+        }
       }
     });
     searcher_ = std::move(mcts);
@@ -592,13 +598,15 @@ void UciProtocol::handleGo(std::istringstream &is) {
     Board searchBoard = currentBoard_;
     mainSearcher_->setInfoCallback(
         [this, searchBoard](int d, int s, int n, int nps,
-                            const std::vector<Move> &pv) {
-          sendInfo(d, s, n, nps, pv, searchBoard);
+                            const std::vector<Move> &pv, int multiPVIndex) {
+          sendInfo(d, s, n, nps, pv, searchBoard, multiPVIndex);
           // Store the ponder move (2nd move in PV) for later
-          if (pv.size() >= 2) {
-            ponderMoveRaw_.store(pv[1].move(), std::memory_order_relaxed);
-          } else {
-            ponderMoveRaw_.store(Move::NO_MOVE, std::memory_order_relaxed);
+          if (multiPVIndex <= 1) {
+            if (pv.size() >= 2) {
+              ponderMoveRaw_.store(pv[1].move(), std::memory_order_relaxed);
+            } else {
+              ponderMoveRaw_.store(Move::NO_MOVE, std::memory_order_relaxed);
+            }
           }
         });
 
@@ -942,7 +950,8 @@ std::string UciProtocol::formatScore(int score) {
 }
 
 void UciProtocol::sendInfo(int depth, int score, int nodes, int nps,
-                           const std::vector<Move> &pv, const Board &board) {
+                           const std::vector<Move> &pv, const Board &board,
+                           int multiPVIndex) {
   (void)board;
 
   int seldepth = 0;
@@ -976,8 +985,11 @@ void UciProtocol::sendInfo(int depth, int score, int nodes, int nps,
           ? fullRebuildsTotal - searchBaseFullRebuilds_
           : 0;
 
-  std::cout << "info depth " << depth << " seldepth " << seldepth
-            << " score " << formatScore(score) << " nodes " << nodes
+  std::cout << "info depth " << depth << " seldepth " << seldepth;
+  if (multiPVIndex >= 1) {
+    std::cout << " multipv " << multiPVIndex;
+  }
+  std::cout << " score " << formatScore(score) << " nodes " << nodes
             << " nps " << nps << " tbhits " << tbHits << " time "
             << elapsedMs;
 

@@ -209,6 +209,9 @@ void Negamax::flushLocalSearchStats() {
 Move Negamax::startSearch(Board &root, const SearchParams &params) {
   rootNodeCounts_.fill(0);
   searchNodes_ = 0;
+  searchMoves_ = params.searchMoves;
+  excludedRootMoves_.clear();
+  rootMoveHint_ = Move(Move::NO_MOVE);
 
   // Only Main Thread handles initialization of shared state and time
   if (isMainThread_) {
@@ -222,9 +225,6 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
             .count();
     shared_->startTimeNs.store(startTimeNs, std::memory_order_relaxed);
     localNodes_ = 0; // Reset local counter
-
-    // Store searchMoves for root filtering
-    searchMoves_ = params.searchMoves;
 
     // Calculate Time Limits using TimeManager
     // Get game phase from FeatureExtractor (need to extract features)
@@ -274,7 +274,7 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
       // Report result
       if (infoCallback_) {
         // Send depth 0 info with precise score
-        infoCallback_(0, score, 0, 0, {});
+        infoCallback_(0, score, 0, 0, {}, 0);
       }
 
       // Ensure we stop
@@ -292,7 +292,7 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
   // --- Tablebase Probe (Main Thread Only, Skip During Ponder) ---
   // Don't probe TB during ponder - we can't use opponent's TB move anyway,
   // and the output can leak into the next search causing wrong moves.
-  if (isMainThread_ && !params.ponder) {
+  if (isMainThread_ && !params.ponder && params.multiPV <= 1) {
     auto tbMoveOpt =
         TablebaseFallback::probeRoot(root, evalCtx_, shared_, infoCallback_);
     if (tbMoveOpt.has_value()) {
@@ -336,293 +336,395 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
   uint64_t startHash = root.hash();
   chess::Color startStm = root.sideToMove();
 
-  for (int depth = 1; depth <= (isMainThread_ ? maxDepth : helperMaxDepth);
-       ++depth) {
+  if (params.multiPV <= 1) {
+    for (int depth = 1; depth <= (isMainThread_ ? maxDepth : helperMaxDepth);
+         ++depth) {
 
-    // VERIFICATION: Check board state at start of iteration
-    if (root.hash() != startHash || root.sideToMove() != startStm) {
-      std::cout << "info string CRITICAL: Board state corrupted after depth "
-                << (depth - 1) << "! StartHash: " << std::hex << startHash
-                << " Now: " << root.hash() << " StartStm: " << (int)startStm
-                << " Now: " << (int)root.sideToMove() << std::dec << std::endl;
-      // Force recovery if possible, but search is likely compromised
-    }
-    currentIter_ = depth; // Ensure Singular Extensions activate correctly
+      // VERIFICATION: Check board state at start of iteration
+      if (root.hash() != startHash || root.sideToMove() != startStm) {
+        std::cout << "info string CRITICAL: Board state corrupted after depth "
+                  << (depth - 1) << "! StartHash: " << std::hex << startHash
+                  << " Now: " << root.hash() << " StartStm: " << (int)startStm
+                  << " Now: " << (int)root.sideToMove() << std::dec << std::endl;
+        // Force recovery if possible, but search is likely compromised
+      }
+      currentIter_ = depth; // Ensure Singular Extensions activate correctly
 
-    // Clear tree at start of each iteration (keeps only final depth data)
-    if (isMainThread_ && shared_->exportTree) {
-      shared_->vizTree.clear();
-    }
-
-    // =========================================================================
-    // LAZY SMP FIX #3: Helper threads stop when main finishes target depth
-    // =========================================================================
-    if (!isMainThread_) {
-      int mainDepth = shared_->mainThreadDepth.load(std::memory_order_relaxed);
-      int targetDepth = shared_->targetDepth.load(std::memory_order_relaxed);
-
-      // Stop if main thread has completed target depth
-      if (mainDepth >= targetDepth && targetDepth > 0) {
-        break;
+      // Clear tree at start of each iteration (keeps only final depth data)
+      if (isMainThread_ && shared_->exportTree) {
+        shared_->vizTree.clear();
       }
 
-      // Also check stop flag
-      if (shared_->stop.load(std::memory_order_relaxed)) {
-        break;
+      // =========================================================================
+      // LAZY SMP FIX #3: Helper threads stop when main finishes target depth
+      // =========================================================================
+      if (!isMainThread_) {
+        int mainDepth = shared_->mainThreadDepth.load(std::memory_order_relaxed);
+        int targetDepth = shared_->targetDepth.load(std::memory_order_relaxed);
+
+        // Stop if main thread has completed target depth
+        if (mainDepth >= targetDepth && targetDepth > 0) {
+          break;
+        }
+
+        // Also check stop flag
+        if (shared_->stop.load(std::memory_order_relaxed)) {
+          break;
+        }
       }
-    }
 
-    // =========================================================================
-    // LAZY SMP FIX #2: Aspiration windows for helper threads
-    // =========================================================================
-    if (isMainThread_ && depth >= 4 && std::abs(bestScore) < MATE_IN_MAX) {
-      // Main thread: use own previous score
-      alpha = bestScore - ASPIRATION_WINDOW;
-      beta = bestScore + ASPIRATION_WINDOW;
-    } else if (!isMainThread_ && depth >= 3) {
-      // Helper thread: use main thread's score with wider window
-      int mainScore = shared_->mainThreadScore.load(std::memory_order_relaxed);
-      int mainDepth = shared_->mainThreadDepth.load(std::memory_order_relaxed);
+      // =========================================================================
+      // LAZY SMP FIX #2: Aspiration windows for helper threads
+      // =========================================================================
+      if (isMainThread_ && depth >= 4 && std::abs(bestScore) < MATE_IN_MAX) {
+        // Main thread: use own previous score
+        alpha = bestScore - ASPIRATION_WINDOW;
+        beta = bestScore + ASPIRATION_WINDOW;
+      } else if (!isMainThread_ && depth >= 3) {
+        // Helper thread: use main thread's score with wider window
+        int mainScore = shared_->mainThreadScore.load(std::memory_order_relaxed);
+        int mainDepth = shared_->mainThreadDepth.load(std::memory_order_relaxed);
 
-      // Use main thread's score if it's recent enough (within 2 depths)
-      if (mainDepth >= depth - 2 && mainDepth > 0 &&
-          std::abs(mainScore) < MATE_IN_MAX) {
-        // Use wider aspiration window for helpers (50cp instead of 25cp)
-        // This allows some exploration while still benefiting from bounds
-        int windowSize = HELPER_ASPIRATION_WINDOW + (depth - mainDepth) * 20;
-        alpha = mainScore - windowSize;
-        beta = mainScore + windowSize;
+        // Use main thread's score if it's recent enough (within 2 depths)
+        if (mainDepth >= depth - 2 && mainDepth > 0 &&
+            std::abs(mainScore) < MATE_IN_MAX) {
+          // Use wider aspiration window for helpers (50cp instead of 25cp)
+          // This allows some exploration while still benefiting from bounds
+          int windowSize = HELPER_ASPIRATION_WINDOW + (depth - mainDepth) * 20;
+          alpha = mainScore - windowSize;
+          beta = mainScore + windowSize;
+        } else {
+          // Main thread too far behind - use full window
+          alpha = -INFINITE;
+          beta = INFINITE;
+        }
       } else {
-        // Main thread too far behind - use full window
         alpha = -INFINITE;
         beta = INFINITE;
       }
-    } else {
-      alpha = -INFINITE;
-      beta = INFINITE;
-    }
 
-    int score;
-    int failCount = 0;
+      int score;
+      int failCount = 0;
 
-    // Aspiration window search with re-search on fail
-    while (true) {
-      score = alphaBeta(root, depth, alpha, beta, 0, true, 0, false);
+      // Aspiration window search with re-search on fail
+      while (true) {
+        score = alphaBeta(root, depth, alpha, beta, 0, true, 0, false);
 
+        if (shared_->stop)
+          break;
+
+        // Fail low - widen alpha
+        if (score <= alpha) {
+          // Prevent infinite loop: if already at minimum, accept the score
+          if (alpha <= -INFINITE + 1)
+            break;
+          alpha = std::max(alpha - (ASPIRATION_WINDOW << ++failCount), -INFINITE);
+        }
+        // Fail high - widen beta
+        else if (score >= beta) {
+          // Prevent infinite loop: if already at maximum, accept the score
+          if (beta >= INFINITE - 1)
+            break;
+          beta = std::min(beta + (ASPIRATION_WINDOW << ++failCount), INFINITE);
+        }
+        // Score within window
+        else {
+          break;
+        }
+
+        // Fallback to full window after too many failures
+        if (failCount >= 3) {
+          alpha = -INFINITE;
+          beta = INFINITE;
+        }
+      }
+
+      // Check for stop signal
       if (shared_->stop)
         break;
 
-      // Fail low - widen alpha
-      if (score <= alpha) {
-        // Prevent infinite loop: if already at minimum, accept the score
-        if (alpha <= -INFINITE + 1)
-          break;
-        alpha = std::max(alpha - (ASPIRATION_WINDOW << ++failCount), -INFINITE);
-      }
-      // Fail high - widen beta
-      else if (score >= beta) {
-        // Prevent infinite loop: if already at maximum, accept the score
-        if (beta >= INFINITE - 1)
-          break;
-        beta = std::min(beta + (ASPIRATION_WINDOW << ++failCount), INFINITE);
-      }
-      // Score within window
-      else {
-        break;
-      }
+      // Update best move from PV
+      if (pvLength_[0] > 0) {
+        Move newBestMove = h_->pvTable_[0][0];
 
-      // Fallback to full window after too many failures
-      if (failCount >= 3) {
-        alpha = -INFINITE;
-        beta = INFINITE;
-      }
-    }
+        // Track best move changes for time management
+        if (depth > 1 && lastBestMove_ != Move(0) &&
+            newBestMove != lastBestMove_) {
+          bestMoveChanges_++;
+        }
 
-    // Check for stop signal
-    if (shared_->stop)
-      break;
+        // Track significant score drops (> 30cp)
+        if (depth > 1 && score < lastScore_ - 30) {
+          scoreDrops_++;
+        }
 
-    // Update best move from PV
-    if (pvLength_[0] > 0) {
-      Move newBestMove = h_->pvTable_[0][0];
+        lastBestMove_ = newBestMove;
+        lastScore_ = score;
+        bestMove = newBestMove;
+        bestScore = score;
 
-      // Track best move changes for time management
-      if (depth > 1 && lastBestMove_ != Move(0) &&
-          newBestMove != lastBestMove_) {
-        bestMoveChanges_++;
+        // =========================================================================
+        // LAZY SMP: Main thread publishes score and depth for helper threads
+        // =========================================================================
+        if (isMainThread_) {
+          shared_->mainThreadScore.store(bestScore, std::memory_order_relaxed);
+          shared_->mainThreadDepth.store(depth, std::memory_order_relaxed);
+        }
       }
 
-      // Track significant score drops (> 30cp)
-      if (depth > 1 && score < lastScore_ - 30) {
-        scoreDrops_++;
-      }
-
-      lastBestMove_ = newBestMove;
-      lastScore_ = score;
-      bestMove = newBestMove;
-      bestScore = score;
-
-      // =========================================================================
-      // LAZY SMP: Main thread publishes score and depth for helper threads
-      // =========================================================================
+      // Only Main Thread reports info and checks soft time limits
       if (isMainThread_) {
-        shared_->mainThreadScore.store(bestScore, std::memory_order_relaxed);
-        shared_->mainThreadDepth.store(depth, std::memory_order_relaxed);
-      }
-    }
+        // Flush local counters before reporting (for accurate display)
+        flushLocalSearchStats();
 
-    // Only Main Thread reports info and checks soft time limits
-    if (isMainThread_) {
-      // Flush local counters before reporting (for accurate display)
-      flushLocalSearchStats();
+        reachedDepth = depth;
+        if (std::abs(bestScore) < MATE_IN_MAX) {
+          lastEvalCp_ = static_cast<float>(bestScore);
+        }
 
-      reachedDepth = depth;
-      if (std::abs(bestScore) < MATE_IN_MAX) {
-        lastEvalCp_ = static_cast<float>(bestScore);
-      }
+        if (infoCallback_) {
+          std::vector<Move> pv(h_->pvTable_[0].begin(),
+                               h_->pvTable_[0].begin() + pvLength_[0]);
+          int64_t elapsed = elapsedMs();
+          uint64_t totalNodes =
+              shared_->totalNodes.load(std::memory_order_relaxed);
+          int nps =
+              elapsed > 0 ? static_cast<int>((totalNodes * 1000) / elapsed) : 0;
+          infoCallback_(depth, bestScore, totalNodes, nps, pv, 0);
+        }
 
-      if (infoCallback_) {
-        std::vector<Move> pv(h_->pvTable_[0].begin(),
-                             h_->pvTable_[0].begin() + pvLength_[0]);
-        int64_t elapsed = elapsedMs();
-        uint64_t totalNodes =
-            shared_->totalNodes.load(std::memory_order_relaxed);
-        int nps =
-            elapsed > 0 ? static_cast<int>((totalNodes * 1000) / elapsed) : 0;
-        infoCallback_(depth, bestScore, totalNodes, nps, pv);
-      }
-
-      // Dynamic time management decision
-      // SAFETY: Never stop before minimum depth to avoid tactical blunders
-      // Depth 3 is fast and catches most 1-move blunders like hanging pieces
-      constexpr int MIN_SEARCH_DEPTH = 3;
-      if (depth >= MIN_SEARCH_DEPTH &&
-          shouldStopIteration(depth, bestScore, bestMove)) {
-        break;
-      }
-
-      // If we found a forced winning mate and searched deep enough to prove no
-      // shorter mate exists, stop early (do not stop early when being mated so
-      // we keep searching for defenses).
-      if (bestScore > MATE_IN_MAX) {
-        int matePlies = MATE_SCORE - bestScore;
-        if (depth >= std::max(MIN_SEARCH_DEPTH, matePlies)) {
+        // Dynamic time management decision
+        // SAFETY: Never stop before minimum depth to avoid tactical blunders
+        // Depth 3 is fast and catches most 1-move blunders like hanging pieces
+        constexpr int MIN_SEARCH_DEPTH = 3;
+        if (depth >= MIN_SEARCH_DEPTH &&
+            shouldStopIteration(depth, bestScore, bestMove)) {
           break;
         }
-      }
-      // Tablebase win (in TB score range, below mate score range)
-      if (bestScore >= TB_WIN_IN_MAX && bestScore <= MATE_IN_MAX &&
-          depth >= MIN_SEARCH_DEPTH) {
-        break;
-      }
-    }
-  }
 
-  // MultiPV is only supported for Main Thread to avoid complexity
-  // MultiPV mode: search for additional best moves
-  if (isMainThread_ && params.multiPV > 1 && bestMove != Move(0) &&
-      !shared_->stop) {
-    auto formatMultiPvScore = [](int s) -> std::string {
-      if (s > MATE_IN_MAX) {
-        return "mate " + std::to_string((MATE_SCORE - s + 1) / 2);
-      } else if (s < -MATE_IN_MAX) {
-        return "mate -" + std::to_string((MATE_SCORE + s + 1) / 2);
-      } else if (s >= TB_WIN_IN_MAX) {
-        return "mate " + std::to_string((TB_WIN_SCORE - s + 1) / 2);
-      } else if (s <= -TB_WIN_IN_MAX) {
-        return "mate -" + std::to_string((TB_WIN_SCORE + s + 1) / 2);
-      }
-      return "cp " + std::to_string(s);
-    };
-
-    // Output PV 1 (already found)
-    if (pvLength_[0] > 0) {
-      std::string pvStr;
-      for (int j = 0; j < pvLength_[0]; ++j) {
-        if (!pvStr.empty())
-          pvStr += " ";
-        pvStr += chess::uci::moveToUci(h_->pvTable_[0][j]);
-      }
-      std::cout << "info depth " << reachedDepth << " multipv 1 score "
-                << formatMultiPvScore(bestScore) << " pv " << pvStr
-                << std::endl;
-    }
-
-    // Search for additional PVs by excluding already-found moves
-    std::vector<Move> excludedMoves;
-    excludedMoves.push_back(bestMove);
-    std::vector<Move> originalSearchMoves = params.searchMoves;
-    int targetMultiPvDepth = std::max(1, reachedDepth);
-
-    for (int pvNum = 2; pvNum <= params.multiPV && !shared_->stop; ++pvNum) {
-      // Generate moves and filter out excluded ones
-      Movelist allMoves;
-      MoveGen::generateLegalMoves(allMoves, root);
-
-      searchMoves_.clear();
-      for (const Move &m : allMoves) {
-        if (!originalSearchMoves.empty()) {
-          bool inOrig = false;
-          for (const Move &om : originalSearchMoves) {
-            if (m == om) {
-              inOrig = true;
-              break;
-            }
-          }
-          if (!inOrig)
-            continue;
-        }
-        bool excluded = false;
-        for (const Move &ex : excludedMoves) {
-          if (m == ex) {
-            excluded = true;
+        // If we found a forced winning mate and searched deep enough to prove no
+        // shorter mate exists, stop early (do not stop early when being mated so
+        // we keep searching for defenses).
+        if (bestScore > MATE_IN_MAX) {
+          int matePlies = MATE_SCORE - bestScore;
+          if (depth >= std::max(MIN_SEARCH_DEPTH, matePlies)) {
             break;
           }
         }
-        if (!excluded) {
-          searchMoves_.push_back(m);
-        }
-      }
-
-      if (searchMoves_.empty())
-        break;
-
-      Move subBestMove = Move(0);
-      int subScore = -INFINITE;
-      std::vector<Move> subPv;
-
-      for (int d = 1; d <= targetMultiPvDepth && !shared_->stop; ++d) {
-        currentIter_ = d;
-        int s = alphaBeta(root, d, -INFINITE, INFINITE, 0, true, 0, false);
-        if (shared_->stop)
+        // Tablebase win (in TB score range, below mate score range)
+        if (bestScore >= TB_WIN_IN_MAX && bestScore <= MATE_IN_MAX &&
+            depth >= MIN_SEARCH_DEPTH) {
           break;
-        if (pvLength_[0] > 0) {
-          subBestMove = h_->pvTable_[0][0];
-          subScore = s;
-          subPv.assign(h_->pvTable_[0].begin(),
-                       h_->pvTable_[0].begin() + pvLength_[0]);
         }
-      }
-
-      if (subBestMove != Move(0) && !subPv.empty()) {
-        std::string pvStr;
-        for (const Move &m : subPv) {
-          if (!pvStr.empty())
-            pvStr += " ";
-          pvStr += chess::uci::moveToUci(m);
-        }
-        std::cout << "info depth " << targetMultiPvDepth << " multipv "
-                  << pvNum << " score " << formatMultiPvScore(subScore)
-                  << " pv " << pvStr << std::endl;
-
-        excludedMoves.push_back(subBestMove);
-      } else {
-        break;
       }
     }
+  } else {
+    Movelist eligibleRootMoves;
+    MoveGen::generateLegalMoves(eligibleRootMoves, root);
+    if (!searchMoves_.empty()) {
+      Movelist filteredMoves;
+      for (const Move &m : eligibleRootMoves) {
+        for (const Move &sm : searchMoves_) {
+          if (m == sm) {
+            filteredMoves.add(m);
+            break;
+          }
+        }
+      }
+      eligibleRootMoves = filteredMoves;
+    }
 
-    // Restore searchMoves after MultiPV
-    searchMoves_ = originalSearchMoves;
+    const int multiPVCount = std::clamp(
+        params.multiPV, 1,
+        std::max(1, static_cast<int>(eligibleRootMoves.size())));
+
+    struct RootPVLine {
+      Move move = Move(Move::NO_MOVE);
+      int score = -INFINITE;
+      int depth = 0;
+      std::vector<Move> pv;
+    };
+    std::vector<RootPVLine> pvLines(multiPVCount);
+    std::vector<RootPVLine> prevPvLines;
+
+    for (int depth = 1; depth <= (isMainThread_ ? maxDepth : helperMaxDepth);
+         ++depth) {
+      if (root.hash() != startHash || root.sideToMove() != startStm) {
+        std::cout << "info string CRITICAL: Board state corrupted after depth "
+                  << (depth - 1) << "! StartHash: " << std::hex << startHash
+                  << " Now: " << root.hash() << " StartStm: " << (int)startStm
+                  << " Now: " << (int)root.sideToMove() << std::dec << std::endl;
+      }
+      currentIter_ = depth;
+
+      if (isMainThread_ && shared_->exportTree) {
+        shared_->vizTree.clear();
+      }
+
+      if (!isMainThread_) {
+        int mainDepth = shared_->mainThreadDepth.load(std::memory_order_relaxed);
+        int targetDepth = shared_->targetDepth.load(std::memory_order_relaxed);
+        if (mainDepth >= targetDepth && targetDepth > 0) {
+          break;
+        }
+        if (shared_->stop.load(std::memory_order_relaxed)) {
+          break;
+        }
+      }
+
+      excludedRootMoves_.clear();
+      int completedPVs = 0;
+
+      for (int pvIdx = 0; pvIdx < multiPVCount; ++pvIdx) {
+        const RootPVLine *prevEntry = nullptr;
+        for (const auto &entry : prevPvLines) {
+          if (entry.move == Move(Move::NO_MOVE))
+            continue;
+          bool alreadyExcluded = false;
+          for (const Move &ex : excludedRootMoves_) {
+            if (entry.move == ex) {
+              alreadyExcluded = true;
+              break;
+            }
+          }
+          if (!alreadyExcluded) {
+            prevEntry = &entry;
+            break;
+          }
+        }
+
+        rootMoveHint_ = prevEntry ? prevEntry->move : Move(Move::NO_MOVE);
+
+        if (depth >= 4 && prevEntry && std::abs(prevEntry->score) < MATE_IN_MAX) {
+          const int win =
+              isMainThread_ ? ASPIRATION_WINDOW : HELPER_ASPIRATION_WINDOW;
+          alpha = prevEntry->score - win;
+          beta = prevEntry->score + win;
+        } else {
+          alpha = -INFINITE;
+          beta = INFINITE;
+        }
+
+        int score = -INFINITE;
+        int failCount = 0;
+        while (true) {
+          score = alphaBeta(root, depth, alpha, beta, 0, true, 0, false);
+
+          if (shared_->stop.load(std::memory_order_relaxed))
+            break;
+
+          if (pvLength_[0] > 0 && h_->pvTable_[0][0] != Move(0)) {
+            rootMoveHint_ = h_->pvTable_[0][0];
+          }
+
+          if (score <= alpha) {
+            if (alpha <= -INFINITE + 1)
+              break;
+            alpha = std::max(alpha - (ASPIRATION_WINDOW << ++failCount),
+                             -INFINITE);
+          } else if (score >= beta) {
+            if (beta >= INFINITE - 1)
+              break;
+            beta =
+                std::min(beta + (ASPIRATION_WINDOW << ++failCount), INFINITE);
+          } else {
+            break;
+          }
+
+          if (failCount >= 3) {
+            alpha = -INFINITE;
+            beta = INFINITE;
+          }
+        }
+
+        if (shared_->stop.load(std::memory_order_relaxed))
+          break;
+
+        if (pvLength_[0] == 0 || h_->pvTable_[0][0] == Move(0))
+          break;
+
+        pvLines[pvIdx].move = h_->pvTable_[0][0];
+        pvLines[pvIdx].score = score;
+        pvLines[pvIdx].depth = depth;
+        pvLines[pvIdx].pv.assign(h_->pvTable_[0].begin(),
+                                 h_->pvTable_[0].begin() + pvLength_[0]);
+        excludedRootMoves_.push_back(pvLines[pvIdx].move);
+        completedPVs = pvIdx + 1;
+
+        std::stable_sort(pvLines.begin(), pvLines.begin() + completedPVs,
+                         [](const RootPVLine &a, const RootPVLine &b) {
+                           if (a.depth != b.depth)
+                             return a.depth > b.depth;
+                           return a.score > b.score;
+                         });
+
+        bestMove = pvLines[0].move;
+        bestScore = pvLines[0].score;
+        if (isMainThread_) {
+          shared_->mainThreadScore.store(bestScore, std::memory_order_relaxed);
+        }
+      }
+
+      excludedRootMoves_.clear();
+      rootMoveHint_ = Move(Move::NO_MOVE);
+
+      if (completedPVs == multiPVCount) {
+        if (depth > 1 && lastBestMove_ != Move(0) &&
+            pvLines[0].move != lastBestMove_) {
+          bestMoveChanges_++;
+        }
+        if (depth > 1 && pvLines[0].score < lastScore_ - 30) {
+          scoreDrops_++;
+        }
+        lastBestMove_ = pvLines[0].move;
+        lastScore_ = pvLines[0].score;
+        prevPvLines = pvLines;
+      }
+
+      if (shared_->stop.load(std::memory_order_relaxed))
+        break;
+
+      if (isMainThread_ && completedPVs > 0) {
+        shared_->mainThreadScore.store(bestScore, std::memory_order_relaxed);
+        shared_->mainThreadDepth.store(depth, std::memory_order_relaxed);
+        flushLocalSearchStats();
+
+        reachedDepth = depth;
+        if (std::abs(bestScore) < MATE_IN_MAX) {
+          lastEvalCp_ = static_cast<float>(bestScore);
+        }
+
+        if (infoCallback_) {
+          const int64_t elapsed = elapsedMs();
+          const uint64_t totalNodes =
+              shared_->totalNodes.load(std::memory_order_relaxed);
+          const int nps =
+              elapsed > 0 ? static_cast<int>((totalNodes * 1000) / elapsed) : 0;
+          for (int i = 0; i < completedPVs; ++i) {
+            infoCallback_(depth, pvLines[i].score, totalNodes, nps,
+                          pvLines[i].pv, i + 1);
+          }
+        }
+
+        constexpr int MIN_SEARCH_DEPTH = 3;
+        if (depth >= MIN_SEARCH_DEPTH &&
+            shouldStopIteration(depth, bestScore, bestMove)) {
+          break;
+        }
+
+        const int worstPvScore = pvLines[completedPVs - 1].score;
+        if (worstPvScore > MATE_IN_MAX) {
+          int matePlies = MATE_SCORE - worstPvScore;
+          if (depth >= std::max(MIN_SEARCH_DEPTH, matePlies)) {
+            break;
+          }
+        }
+        if (worstPvScore >= TB_WIN_IN_MAX && worstPvScore <= MATE_IN_MAX &&
+            depth >= MIN_SEARCH_DEPTH) {
+          break;
+        }
+      }
+    }
   }
 
   flushLocalSearchStats();
@@ -852,6 +954,10 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     ttScore = value_from_tt(ttScore, ply);
   }
 
+  if (ply == 0 && rootMoveHint_ != Move(0)) {
+    ttMove = rootMoveHint_;
+  }
+
   if (ttHit && !pvNode) {
     if (foundBound == Bound::EXACT ||
         (foundBound == Bound::UPPER && ttScore <= alpha) ||
@@ -1033,19 +1139,36 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   Movelist moves;
   MoveGen::generateLegalMoves(moves, board);
 
-  // Filter root moves if searchMoves is specified (for MultiPV and UCI
-  // searchmoves)
-  if (ply == 0 && !searchMoves_.empty()) {
-    Movelist filteredMoves;
-    for (const Move &m : moves) {
-      for (const Move &sm : searchMoves_) {
-        if (m == sm) {
-          filteredMoves.add(m);
-          break;
+  // Filter root moves if searchMoves or MultiPV exclusions are active.
+  if (ply == 0) {
+    if (!searchMoves_.empty()) {
+      Movelist filteredMoves;
+      for (const Move &m : moves) {
+        for (const Move &sm : searchMoves_) {
+          if (m == sm) {
+            filteredMoves.add(m);
+            break;
+          }
         }
       }
+      moves = filteredMoves;
     }
-    moves = filteredMoves;
+    if (!excludedRootMoves_.empty()) {
+      Movelist filteredMoves;
+      for (const Move &m : moves) {
+        bool excluded = false;
+        for (const Move &ex : excludedRootMoves_) {
+          if (m == ex) {
+            excluded = true;
+            break;
+          }
+        }
+        if (!excluded) {
+          filteredMoves.add(m);
+        }
+      }
+      moves = filteredMoves;
+    }
   }
 
   // Checkmate or stalemate
@@ -1459,7 +1582,8 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   }
 
   // --- Eval Correction History Update ---
-  if (std::abs(eval) < SearchConstants::TB_WIN_IN_MAX &&
+  if ((ply > 0 || excludedRootMoves_.empty()) &&
+      std::abs(eval) < SearchConstants::TB_WIN_IN_MAX &&
       shared_->config.enableCorrHist && !inCheck &&
       (bestMove == Move(0) || !isCapture(board, bestMove)) &&
       !(bestScore >= betaOriginal && bestScore <= eval) &&
@@ -1502,7 +1626,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     staticEvalToStore = cachedScore;
   }
 
-  if (!singularSearch) {
+  if (!singularSearch && (ply > 0 || excludedRootMoves_.empty())) {
     tt_.store(posKey, depth, value_to_tt(bestScore, ply), ttFlag, bestMove,
               staticEvalToStore);
   }

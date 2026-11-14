@@ -104,7 +104,7 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
 
         std::vector<Move> pv;
         pv.push_back(bestChild->move);
-        infoCallback_(1, score, nodes_, nps, pv);
+        infoCallback_(1, score, nodes_, nps, pv, 0);
       }
     }
   }

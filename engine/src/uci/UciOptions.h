@@ -53,6 +53,7 @@ struct UciOptions {
   // TT snapshot/debug workflow
   bool autoSaveTTSnapshots = false;    ///< True to automatically save TT.
   std::string ttSnapshotDir = "tt_snapshots"; ///< Directory for TT snapshots.
+  int multiPV = 1;               ///< Number of principal variations to output.
 
   /**
    * @brief Prints all standard options to standard output.

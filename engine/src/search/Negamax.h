@@ -98,6 +98,8 @@ private:
   int currentIter_ = 0; ///< The current depth iteration in Iterative Deepening.
 
   std::vector<Move> searchMoves_; ///< Restricts the search to only these root moves (used for 'searchmoves' command).
+  std::vector<Move> excludedRootMoves_; ///< Root moves already searched for higher-ranked PVs at current depth.
+  Move rootMoveHint_ = Move(Move::NO_MOVE); ///< Best move hint from previous depth/fail-high for active PV at root.
 
   InfoCallback infoCallback_; ///< Callback function to output search progress to the UCI protocol.
 

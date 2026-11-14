@@ -168,7 +168,8 @@ private:
   
   /** @brief Sends search progress information via 'info' UCI strings. */
   void sendInfo(int depth, int score, int nodes, int nps,
-                const std::vector<Move> &pv, const Board &board);
+                const std::vector<Move> &pv, const Board &board,
+                int multiPVIndex = 0);
                 
   /** @brief Sends the 'bestmove' UCI string to conclude a search. */
   void sendBestMove(Move move, Move ponderMove = Move(Move::NO_MOVE));

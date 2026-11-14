@@ -111,7 +111,7 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         } else {
           tbScore = SearchConstants::DRAW_SCORE;
         }
-        infoCallback(0, tbScore, 0, 0, pv);
+        infoCallback(0, tbScore, 0, 0, pv, 0);
       }
 
       // Stop other threads immediately
@@ -242,7 +242,7 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
             int tbScore = Tablebase::wdlToScore(*wdl, 0);
             if (infoCallback) {
               std::vector<Move> pv = {chosenTbMove};
-              infoCallback(0, tbScore, 0, 0, pv);
+              infoCallback(0, tbScore, 0, 0, pv, 0);
             }
 
             if (shared) shared->stop = true;

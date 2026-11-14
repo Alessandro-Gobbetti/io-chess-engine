@@ -145,7 +145,8 @@ struct SearchParams {
  * @brief Callback function type for sending UCI 'info' updates during search.
  */
 using InfoCallback = std::function<void(int depth, int score, int nodes,
-                                        int nps, const std::vector<Move> &pv)>;
+                                        int nps, const std::vector<Move> &pv,
+                                        int multiPVIndex)>;
 
 /**
  * @class ISearch

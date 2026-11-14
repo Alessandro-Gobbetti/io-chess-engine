@@ -14,6 +14,7 @@
 void UciOptions::printOptions() const {
   std::cout << "option name Hash type spin default 128 min 1 max 4096\n";
   std::cout << "option name Threads type spin default 1 min 1 max 128\n";
+  std::cout << "option name MultiPV type spin default 1 min 1 max 256\n";
   std::cout << "option name EvalThreads type spin default 0 min 0 max 128\n";
   std::cout << "option name ModelPath type string default " << modelPath << "\n";
   std::cout << "option name SearchType type combo default Negamax var Negamax var MCTS\n";
@@ -177,5 +178,7 @@ void UciOptions::setOption(const std::string& optionName, const std::string& val
     ttSnapshotDir = value;
   } else if (optionName == "TTLoadFile") {
     if (uci) uci->setPendingTTLoadFile(value);
+  } else if (optionName == "MultiPV" || optionName == "multipv") {
+    multiPV = std::clamp(std::stoi(value), 1, 256);
   }
 }
