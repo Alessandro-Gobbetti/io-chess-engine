@@ -212,6 +212,7 @@ preprocessing/build/
 training/models/
 training/wandb/
 *.bin
+!training/latest/exported/native_weights.bin
 *.pt
 *.pth
 
