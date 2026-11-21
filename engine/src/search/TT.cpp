@@ -22,7 +22,7 @@
 namespace {
 constexpr std::array<char, 8> kTTFileMagic = {'I', 'O', 'T', 'T', 'F', 'U',
                                                'L', 'L'};
-constexpr uint32_t kTTFileVersion = 1;
+constexpr uint32_t kTTFileVersion = 2;
 
 struct TTFileHeader {
   char magic[8];
@@ -35,8 +35,7 @@ struct TTFileHeader {
 struct TTDiskCluster {
   uint64_t entryData[3];
   uint64_t entrySignature[3];
-  uint64_t evalPayload;
-  uint64_t evalSignature;
+  uint64_t evalSlots[2];
 };
 static_assert(sizeof(TTDiskCluster) == 64,
               "TTDiskCluster must stay 64 bytes");
@@ -123,7 +122,7 @@ void TranspositionTable::clear() {
   if (!table_)
     return;
   std::memset(table_, 0, clusterCount_ * sizeof(Cluster));
-  currentAge_ = 0;
+  currentAge_.store(0, std::memory_order_relaxed);
 }
 
 void TranspositionTable::prefetch(uint64_t key) const {
@@ -135,7 +134,7 @@ void TranspositionTable::prefetch(uint64_t key) const {
 bool TranspositionTable::probe(uint64_t key, int depth, int &score,
                                Move &bestMove, int &entryDepth,
                                Bound &entryBound) const {
-  if (disableTT_ || !table_)
+  if (disableTT_.load(std::memory_order_relaxed) || !table_)
     return false;
 
   const Cluster &cluster = table_[index(key)];
@@ -186,7 +185,7 @@ bool TranspositionTable::probe(uint64_t key, int depth, int &score,
 }
 
 Move TranspositionTable::probeMove(uint64_t key) const {
-  if (disableTT_ || !table_)
+  if (disableTT_.load(std::memory_order_relaxed) || !table_)
     return Move(Move::NO_MOVE);
 
   const Cluster &cluster = table_[index(key)];
@@ -214,7 +213,7 @@ Move TranspositionTable::probeMove(uint64_t key) const {
 }
 
 std::optional<int> TranspositionTable::probeScore(uint64_t key) const {
-  if (disableTT_ || !table_)
+  if (disableTT_.load(std::memory_order_relaxed) || !table_)
     return std::nullopt;
 
   const Cluster &cluster = table_[index(key)];
@@ -239,7 +238,7 @@ std::optional<int> TranspositionTable::probeScore(uint64_t key) const {
 
 // --- Dedicated Eval Cache ---
 bool TranspositionTable::probeEval(uint64_t key, int16_t &score) const {
-  if (!table_)
+  if (disableTT_.load(std::memory_order_relaxed) || !table_)
     return false;
 
   const Cluster &cluster = table_[index(key)];
@@ -276,7 +275,7 @@ bool TranspositionTable::probeEval(uint64_t key, int16_t &score) const {
 }
 
 void TranspositionTable::storeEval(uint64_t key, int16_t score) {
-  if (!table_)
+  if (disableTT_.load(std::memory_order_relaxed) || !table_)
     return;
   table_[index(key)].eval.store(key, score);
 }
@@ -284,7 +283,7 @@ void TranspositionTable::storeEval(uint64_t key, int16_t score) {
 // --- Smart Replacement Store ---
 void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
                                Move bestMove, int staticEval) {
-  if (!table_)
+  if (disableTT_.load(std::memory_order_relaxed) || !table_)
     return;
 
   Cluster &cluster = table_[index(key)];
@@ -354,7 +353,8 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
   replaceTarget->save(key, clampedScore,
                       clampedEval,
                       static_cast<uint8_t>(std::max(0, depth)), bound,
-                      static_cast<uint16_t>(bestMove.move()), currentAge_);
+                      static_cast<uint16_t>(bestMove.move()),
+                      currentAge_.load(std::memory_order_relaxed));
 }
 
 int TranspositionTable::hashfull() const {
@@ -363,12 +363,13 @@ int TranspositionTable::hashfull() const {
 
   int used = 0;
   size_t samplesToCheck = std::min<size_t>(1000, clusterCount_);
+  const uint8_t age = currentAge_.load(std::memory_order_relaxed);
 
   for (size_t i = 0; i < samplesToCheck; ++i) {
     const Cluster &cluster = table_[i];
     for (int j = 0; j < 3; ++j) {
       uint64_t d = __atomic_load_n(&cluster.entries[j].data, __ATOMIC_RELAXED);
-      if (d != 0 && TTEntry::getAge(d) == currentAge_) {
+      if (d != 0 && TTEntry::getAge(d) == age) {
         used++;
       }
     }
@@ -386,9 +387,10 @@ void TranspositionTable::dumpToFile(const std::string &filename) const {
     return;
 
   // Header
+  const uint8_t age = currentAge_.load(std::memory_order_relaxed);
   out.write(reinterpret_cast<const char *>(&clusterCount_),
             sizeof(clusterCount_));
-  out.write(reinterpret_cast<const char *>(&currentAge_), sizeof(currentAge_));
+  out.write(reinterpret_cast<const char *>(&age), sizeof(age));
 
   // Write non-empty entries
   for (size_t i = 0; i < clusterCount_; ++i) {
@@ -419,7 +421,7 @@ bool TranspositionTable::saveFullToFile(const std::string &filename) const {
   std::memcpy(header.magic, kTTFileMagic.data(), kTTFileMagic.size());
   header.version = kTTFileVersion;
   header.clusterCount = static_cast<uint64_t>(clusterCount_);
-  header.currentAge = currentAge_;
+  header.currentAge = currentAge_.load(std::memory_order_relaxed);
 
   out.write(reinterpret_cast<const char *>(&header), sizeof(header));
   if (!out)
@@ -436,8 +438,9 @@ bool TranspositionTable::saveFullToFile(const std::string &filename) const {
           __atomic_load_n(&cluster.entries[j].signature, __ATOMIC_RELAXED);
     }
 
-    dc.evalPayload = cluster.eval.payload.load(std::memory_order_relaxed);
-    dc.evalSignature = cluster.eval.signature.load(std::memory_order_relaxed);
+    for (int j = 0; j < 2; ++j) {
+      dc.evalSlots[j] = cluster.eval.slots[j].load(std::memory_order_relaxed);
+    }
 
     out.write(reinterpret_cast<const char *>(&dc), sizeof(dc));
     if (!out)
@@ -491,10 +494,11 @@ bool TranspositionTable::loadFullFromFile(const std::string &filename) {
                        __ATOMIC_RELAXED);
     }
 
-    cluster.eval.signature.store(dc.evalSignature, std::memory_order_relaxed);
-    cluster.eval.payload.store(dc.evalPayload, std::memory_order_relaxed);
+    for (int j = 0; j < 2; ++j) {
+      cluster.eval.slots[j].store(dc.evalSlots[j], std::memory_order_relaxed);
+    }
   }
 
-  currentAge_ = header.currentAge & 0x1F;
+  currentAge_.store(header.currentAge & 0x1F, std::memory_order_relaxed);
   return true;
 }

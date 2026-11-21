@@ -96,28 +96,56 @@ struct TTEntry {
  * valuable search trees. Uses the same XOR checksum mechanism.
  */
 struct alignas(16) EvalEntry {
-  std::atomic<uint64_t> payload;   ///< Packed static evaluation score.
-  std::atomic<uint64_t> signature; ///< Checksum signature.
+  std::atomic<uint64_t> slots[2]; ///< Packed (tag48 << 16 | uint16_t(score))
 
-  /**
-   * @brief Stores the static evaluation atomically.
-   */
-  void store(uint64_t key, int16_t score) {
-    uint64_t p = static_cast<uint64_t>(static_cast<uint16_t>(score));
-    uint64_t s = key ^ p;
-    signature.store(s, std::memory_order_relaxed);
-    payload.store(p, std::memory_order_relaxed);
+  static inline uint64_t makeTag(uint64_t key) {
+    const uint64_t tag = key >> 16;
+    return tag == 0ULL ? 1ULL : tag;
   }
 
   /**
-   * @brief Probes for a cached static evaluation.
+   * @brief Stores the static evaluation atomically into a 2-slot set.
+   */
+  void store(uint64_t key, int16_t score) {
+    const uint64_t tag = makeTag(key);
+    const uint64_t packed =
+        (tag << 16) | static_cast<uint64_t>(static_cast<uint16_t>(score));
+
+    const uint64_t s0 = slots[0].load(std::memory_order_relaxed);
+    if (s0 != 0ULL && (s0 >> 16) == tag) {
+      slots[0].store(packed, std::memory_order_relaxed);
+      return;
+    }
+    const uint64_t s1 = slots[1].load(std::memory_order_relaxed);
+    if (s1 != 0ULL && (s1 >> 16) == tag) {
+      slots[1].store(packed, std::memory_order_relaxed);
+      return;
+    }
+    if (s0 == 0ULL) {
+      slots[0].store(packed, std::memory_order_relaxed);
+      return;
+    }
+    if (s1 == 0ULL) {
+      slots[1].store(packed, std::memory_order_relaxed);
+      return;
+    }
+
+    const int dst =
+        static_cast<int>(((s0 >> 16) ^ (s1 >> 16) ^ (key >> 20)) & 1ULL);
+    slots[dst].store(packed, std::memory_order_relaxed);
+  }
+
+  /**
+   * @brief Probes the 2-slot set for a cached static evaluation.
    */
   bool probe(uint64_t key, int16_t &score) const {
-    uint64_t p = payload.load(std::memory_order_relaxed);
-    uint64_t s = signature.load(std::memory_order_relaxed);
-    if ((s ^ p) == key) {
-      score = static_cast<int16_t>(p & 0xFFFF);
-      return true;
+    const uint64_t tag = makeTag(key);
+    for (int i = 0; i < 2; ++i) {
+      const uint64_t cur = slots[i].load(std::memory_order_relaxed);
+      if (cur != 0ULL && (cur >> 16) == tag) {
+        score = static_cast<int16_t>(static_cast<uint16_t>(cur & 0xFFFFULL));
+        return true;
+      }
     }
     return false;
   }
@@ -147,8 +175,8 @@ private:
   Cluster *table_ = nullptr; ///< Pointer to the heap-allocated clusters.
   size_t clusterCount_ = 0;  ///< Number of available clusters.
   size_t indexMask_ = 0;     ///< Bitmask for fast modulo addressing.
-  uint8_t currentAge_ = 0;   ///< Current generation age (used to age out old entries).
-  bool disableTT_ = false;   ///< Flag to disable the TT entirely.
+  std::atomic<uint8_t> currentAge_{0};   ///< Current generation age (used to age out old entries).
+  std::atomic<bool> disableTT_{false};   ///< Flag to disable the TT entirely.
   int numThreads_ = 1;       ///< Number of threads sharing the table.
   bool usingHugePages_ = false; ///< True if the memory was allocated via HugePages.
 
@@ -169,9 +197,14 @@ public:
   /**
    * @brief Increments the internal age generation to age out older entries.
    */
-  void newSearch() { currentAge_ = (currentAge_ + 1) & 0x1F; }
+  void newSearch() {
+    currentAge_.store((currentAge_.load(std::memory_order_relaxed) + 1) & 0x1F,
+                      std::memory_order_relaxed);
+  }
 
-  void setDisabled(bool disabled) { disableTT_ = disabled; }
+  void setDisabled(bool disabled) {
+    disableTT_.store(disabled, std::memory_order_relaxed);
+  }
   void setNumThreads(int n) { numThreads_ = n; }
 
   /**
@@ -228,7 +261,7 @@ public:
 private:
   size_t index(uint64_t key) const { return key & indexMask_; }
   int ageDiff(uint8_t entryAge) const {
-    return (currentAge_ >= entryAge) ? (currentAge_ - entryAge)
-                                     : (32 - entryAge + currentAge_);
+    const uint8_t age = currentAge_.load(std::memory_order_relaxed);
+    return (age >= entryAge) ? (age - entryAge) : (32 - entryAge + age);
   }
 };
