@@ -9,8 +9,10 @@
  */
 
 #include "../Types.h"
-#include <string>
 #include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
 
 namespace Tablebase {
 
@@ -24,6 +26,16 @@ enum class WDL {
     DRAW = 0,           ///< Forced draw.
     BLESSED_LOSS = -1,  ///< Loss, but saved by the 50-move rule (draw).
     LOSS = -2           ///< Forced loss.
+};
+
+/**
+ * @struct RootMoveResult
+ * @brief WDL/DTZ information for a single candidate root move from Fathom.
+ */
+struct RootMoveResult {
+    Move move;
+    WDL wdl;
+    int dtz;
 };
 
 /**
@@ -56,7 +68,8 @@ std::optional<WDL> probeWDL(const Board& board);
  * @param board The chess board to probe.
  * @return Tuple of best move, WDL value, and DTZ value, or std::nullopt on failure.
  */
-std::optional<std::tuple<Move, WDL, int>> probeRoot(const Board& board);
+std::optional<std::tuple<Move, WDL, int>> probeRoot(
+    const Board& board, std::vector<RootMoveResult>* allMoves = nullptr);
 
 /**
  * @brief Converts a WDL result to a centipawn score for search evaluation.

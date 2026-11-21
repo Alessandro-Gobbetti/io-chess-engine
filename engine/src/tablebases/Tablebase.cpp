@@ -44,8 +44,75 @@ bool init(const std::string &path) {
   return success;
 }
 
+static WDL fathomWdlToEnum(unsigned wdl_raw) {
+  switch (wdl_raw) {
+  case TB_WIN:
+    return WDL::WIN;
+  case TB_CURSED_WIN:
+    return WDL::CURSED_WIN;
+  case TB_DRAW:
+    return WDL::DRAW;
+  case TB_BLESSED_LOSS:
+    return WDL::BLESSED_LOSS;
+  case TB_LOSS:
+    return WDL::LOSS;
+  default:
+    return WDL::DRAW;
+  }
+}
+
+static Move fathomResultToMove(unsigned res, const Board &board) {
+  unsigned from = TB_GET_FROM(res);
+  unsigned to = TB_GET_TO(res);
+  unsigned promotes = TB_GET_PROMOTES(res);
+  unsigned ep = TB_GET_EP(res);
+
+  Square fromSq = Square(static_cast<Square::underlying>(from));
+  Square toSq = Square(static_cast<Square::underlying>(to));
+
+  if (promotes) {
+    PieceType promoteTo;
+    switch (promotes) {
+    case TB_PROMOTES_QUEEN:
+      promoteTo = PieceType::QUEEN;
+      break;
+    case TB_PROMOTES_ROOK:
+      promoteTo = PieceType::ROOK;
+      break;
+    case TB_PROMOTES_BISHOP:
+      promoteTo = PieceType::BISHOP;
+      break;
+    case TB_PROMOTES_KNIGHT:
+      promoteTo = PieceType::KNIGHT;
+      break;
+    default:
+      promoteTo = PieceType::QUEEN;
+      break;
+    }
+    return Move::make<Move::PROMOTION>(fromSq, toSq, promoteTo);
+  }
+
+  Piece movingPiece = board.at(fromSq);
+  if (ep != 0 || (movingPiece.type() == PieceType::PAWN &&
+                  board.enpassantSq() != Square::underlying::NO_SQ &&
+                  toSq == board.enpassantSq())) {
+    return Move::make<Move::ENPASSANT>(fromSq, toSq);
+  }
+
+  if (movingPiece.type() == PieceType::KING &&
+      std::abs(static_cast<int>(fromSq.file()) -
+               static_cast<int>(toSq.file())) > 1) {
+    return Move::make<Move::CASTLING>(fromSq, toSq);
+  }
+
+  return Move::make(fromSq, toSq);
+}
+
 bool available(const Board &board) {
   if (!initialized_ || maxPieces_ == 0)
+    return false;
+
+  if (!board.castlingRights().isEmpty())
     return false;
 
   int pieceCount = board.occ().count();
@@ -101,7 +168,11 @@ std::optional<WDL> probeWDL(const Board &board) {
   }
 }
 
-std::optional<std::tuple<Move, WDL, int>> probeRoot(const Board &board) {
+std::optional<std::tuple<Move, WDL, int>> probeRoot(
+    const Board &board, std::vector<RootMoveResult> *allMoves) {
+  if (allMoves)
+    allMoves->clear();
+
   if (!available(board))
     return std::nullopt;
 
@@ -144,75 +215,20 @@ std::optional<std::tuple<Move, WDL, int>> probeRoot(const Board &board) {
     return std::nullopt;
   }
 
-  // Extract move, WDL, and DTZ
-  unsigned from = TB_GET_FROM(result);
-  unsigned to = TB_GET_TO(result);
-  unsigned promotes = TB_GET_PROMOTES(result);
-  unsigned dtz = TB_GET_DTZ(result);
-  unsigned wdl_raw = TB_GET_WDL(result);
+  Move bestMove = fathomResultToMove(result, board);
+  WDL wdl_result = fathomWdlToEnum(TB_GET_WDL(result));
+  int dtz = static_cast<int>(TB_GET_DTZ(result));
 
-  // Convert to chess.hpp Move
-  Square fromSq = Square(static_cast<Square::underlying>(from));
-  Square toSq = Square(static_cast<Square::underlying>(to));
-
-  Move bestMove;
-  if (promotes) {
-    // Promotion move
-    PieceType promoteTo;
-    switch (promotes) {
-    case TB_PROMOTES_QUEEN:
-      promoteTo = PieceType::QUEEN;
-      break;
-    case TB_PROMOTES_ROOK:
-      promoteTo = PieceType::ROOK;
-      break;
-    case TB_PROMOTES_BISHOP:
-      promoteTo = PieceType::BISHOP;
-      break;
-    case TB_PROMOTES_KNIGHT:
-      promoteTo = PieceType::KNIGHT;
-      break;
-    default:
-      promoteTo = PieceType::QUEEN;
-    }
-    bestMove = Move::make<Move::PROMOTION>(fromSq, toSq, promoteTo);
-  } else {
-    // Check for castling
-    Piece movingPiece = board.at(fromSq);
-    if (movingPiece.type() == PieceType::KING &&
-        std::abs(static_cast<int>(fromSq.file()) -
-                 static_cast<int>(toSq.file())) > 1) {
-      // Castling move
-      bestMove = Move::make<Move::CASTLING>(fromSq, toSq);
-    } else {
-      // Normal or en passant
-      bestMove = Move::make(fromSq, toSq);
+  if (allMoves) {
+    for (unsigned i = 0; i < TB_MAX_MOVES && results[i] != TB_RESULT_FAILED;
+         ++i) {
+      allMoves->push_back({fathomResultToMove(results[i], board),
+                           fathomWdlToEnum(TB_GET_WDL(results[i])),
+                           static_cast<int>(TB_GET_DTZ(results[i]))});
     }
   }
 
-  // Convert WDL to our enum
-  WDL wdl_result;
-  switch (wdl_raw) {
-  case TB_WIN:
-    wdl_result = WDL::WIN;
-    break;
-  case TB_CURSED_WIN:
-    wdl_result = WDL::CURSED_WIN;
-    break;
-  case TB_DRAW:
-    wdl_result = WDL::DRAW;
-    break;
-  case TB_BLESSED_LOSS:
-    wdl_result = WDL::BLESSED_LOSS;
-    break;
-  case TB_LOSS:
-    wdl_result = WDL::LOSS;
-    break;
-  default:
-    wdl_result = WDL::DRAW;
-  }
-
-  return std::make_tuple(bestMove, wdl_result, static_cast<int>(dtz));
+  return std::make_tuple(bestMove, wdl_result, dtz);
 }
 
 int wdlToScore(WDL wdl, int mate_ply) {

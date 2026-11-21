@@ -22,7 +22,8 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
     return std::nullopt;
   }
 
-  auto tbResult = Tablebase::probeRoot(root);
+  std::vector<Tablebase::RootMoveResult> allRootMoves;
+  auto tbResult = Tablebase::probeRoot(root, &allRootMoves);
   if (tbResult) {
     Move tbMove = std::get<0>(*tbResult);
     Tablebase::WDL wdl = std::get<1>(*tbResult);
@@ -41,9 +42,18 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         Move promo =
             Move::make<Move::PROMOTION>(tbMove.from(), tbMove.to(), pt);
 
-        // Check if this promotion is winning in TB
         Board testBoard = root;
         testBoard.makeMove(promo);
+        if (testBoard.inCheck()) {
+          Movelist oppMoves;
+          MoveGen::generateLegalMoves(oppMoves, testBoard);
+          if (oppMoves.empty()) {
+            winningPromos.push_back({promo, SearchConstants::MATE_SCORE});
+            continue;
+          }
+        }
+
+        // Check if this promotion is winning in TB
         auto promoWdl = Tablebase::probeWDL(testBoard);
 
         // If winning (opponent's view = LOSS), add to candidates
@@ -84,11 +94,45 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
     bool acceptTbMove = true;
     if (cxRepetition) {
       if (wdl == Tablebase::WDL::WIN || wdl == Tablebase::WDL::CURSED_WIN) {
-        std::cout << "info string TB: Root move "
-                  << chess::uci::moveToUci(tbMove)
-                  << " leads to repetition. Rejecting to preserve WIN."
-                  << std::endl;
-        acceptTbMove = false;
+        bool foundAlternative = false;
+        Tablebase::RootMoveResult bestAlt{};
+        for (const auto &cand : allRootMoves) {
+          if (cand.move == tbMove)
+            continue;
+          bool wdlOk = (cand.wdl == Tablebase::WDL::WIN) ||
+                       (wdl == Tablebase::WDL::CURSED_WIN &&
+                        cand.wdl == Tablebase::WDL::CURSED_WIN);
+          if (!wdlOk)
+            continue;
+
+          Board testBoard = root;
+          testBoard.makeMove(cand.move);
+          if (testBoard.isRepetition(1))
+            continue;
+
+          if (!foundAlternative ||
+              static_cast<int>(cand.wdl) > static_cast<int>(bestAlt.wdl) ||
+              (cand.wdl == bestAlt.wdl && cand.dtz < bestAlt.dtz)) {
+            bestAlt = cand;
+            foundAlternative = true;
+          }
+        }
+
+        if (foundAlternative) {
+          std::cout << "info string TB: Root move "
+                    << chess::uci::moveToUci(tbMove)
+                    << " repeats; using non-repeating TB move "
+                    << chess::uci::moveToUci(bestAlt.move) << std::endl;
+          tbMove = bestAlt.move;
+          wdl = bestAlt.wdl;
+          dtz = bestAlt.dtz;
+        } else {
+          std::cout << "info string TB: Root move "
+                    << chess::uci::moveToUci(tbMove)
+                    << " leads to repetition. Rejecting to preserve WIN."
+                    << std::endl;
+          acceptTbMove = false;
+        }
       }
     }
 
@@ -161,8 +205,7 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         const Piece movingPiece = root.at(move.from());
         const bool isPawnMove = (movingPiece.type() == PieceType::PAWN) ||
                                 (move.typeOf() == Move::PROMOTION);
-        const bool isCapture = (root.at(move.to()) != Piece::NONE) ||
-                               (move.typeOf() == Move::ENPASSANT);
+        const bool isCapture = root.isCapture(move);
         const bool isZeroingMove = isPawnMove || isCapture;
 
         if (!childWdl) {
