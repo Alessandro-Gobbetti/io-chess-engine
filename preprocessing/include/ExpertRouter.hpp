@@ -231,6 +231,61 @@ public:
   }
 
   /**
+   * Compute expert weights directly from compact bitboard-backed features.
+   * Produces bit-exact results to the FactorizedInput overload without
+   * scanning float planes.
+   */
+  static void compute_weights(const CompactFactorizedInput &input,
+                              float eval_cp, ExpertWeights &out) {
+    float phase = compute_phase(input);
+    float cct = compute_cct(input);
+    float major_ratio = compute_major_ratio(input);
+
+    float raw_base[NUM_BASE] = {0.0f};
+
+    float endgame_factor = sigmoid((phase - PHASE_ENDGAME_THRESHOLD) * 8.0f);
+    float middlegame_factor = 1.0f - endgame_factor;
+
+    float tactical_strength =
+        sigmoid((cct - CCT_STRATEGIC_THRESHOLD) /
+                    (CCT_TACTICAL_THRESHOLD - CCT_STRATEGIC_THRESHOLD) *
+                    4.0f -
+                2.0f);
+
+    raw_base[TACTICAL] = middlegame_factor * tactical_strength * SCORE_MAX;
+    raw_base[STRATEGIC] =
+        middlegame_factor * (1.0f - tactical_strength) * SCORE_MAX;
+    raw_base[MAJOR_END] = endgame_factor * major_ratio * SCORE_MAX;
+    raw_base[MINOR_END] = endgame_factor * (1.0f - major_ratio) * SCORE_MAX;
+
+    for (int i = 0; i < NUM_BASE; ++i) {
+      raw_base[i] = std::max(raw_base[i], SCORE_MIN);
+    }
+
+    softmax(raw_base, out.weights, NUM_BASE);
+
+    for (int i = 0; i < NUM_BASE; ++i) {
+      out.raw_scores[i] = raw_base[i];
+    }
+
+    if (eval_cp < -SURVIVOR_CP_THRESHOLD) {
+      float deficit = std::abs(eval_cp) - SURVIVOR_CP_THRESHOLD;
+      out.weights[SURVIVOR] = std::clamp(deficit / AUX_RAMP_RANGE, 0.0f, 1.0f);
+    } else {
+      out.weights[SURVIVOR] = 0.0f;
+    }
+    out.raw_scores[SURVIVOR] = out.weights[SURVIVOR];
+
+    if (eval_cp > KILLER_CP_THRESHOLD) {
+      float bonus = eval_cp - KILLER_CP_THRESHOLD;
+      out.weights[KILLER] = std::clamp(bonus / AUX_RAMP_RANGE, 0.0f, 1.0f);
+    } else {
+      out.weights[KILLER] = 0.0f;
+    }
+    out.raw_scores[KILLER] = out.weights[KILLER];
+  }
+
+  /**
    * Get top-k expert indices and their weights.
    *
    * @param weights  The computed expert weights
@@ -281,6 +336,10 @@ private:
   }
 
   static float compute_phase(const FactorizedInput &input) {
+    return input.global[FactorizedFeatureExtractor::GlobalIndices::PHASE];
+  }
+
+  static float compute_phase(const CompactFactorizedInput &input) {
     return input.global[FactorizedFeatureExtractor::GlobalIndices::PHASE];
   }
 
@@ -426,6 +485,74 @@ private:
     return cct;
   }
 
+  static float compute_cct(const CompactFactorizedInput &input) {
+    using FE = FactorizedFeatureExtractor;
+
+    float cct = 0.0f;
+
+    const uint64_t us_attacks =
+        input.branchBits[FE::US_PAWN][FE::ATTACKS] |
+        input.branchBits[FE::US_KNIGHT][FE::ATTACKS] |
+        input.branchBits[FE::US_BISHOP][FE::ATTACKS] |
+        input.branchBits[FE::US_ROOK][FE::ATTACKS] |
+        input.branchBits[FE::US_QUEEN][FE::ATTACKS] |
+        input.branchBits[FE::US_KING][FE::ATTACKS];
+
+    const uint64_t them_attacks =
+        input.branchBits[FE::THEM_PAWN][FE::ATTACKS] |
+        input.branchBits[FE::THEM_KNIGHT][FE::ATTACKS] |
+        input.branchBits[FE::THEM_BISHOP][FE::ATTACKS] |
+        input.branchBits[FE::THEM_ROOK][FE::ATTACKS] |
+        input.branchBits[FE::THEM_QUEEN][FE::ATTACKS] |
+        input.branchBits[FE::THEM_KING][FE::ATTACKS];
+
+    const bool us_in_check =
+        (them_attacks & input.branchBits[FE::US_KING][FE::PRESENCE]) != 0ULL;
+    const bool them_in_check =
+        (us_attacks & input.branchBits[FE::THEM_KING][FE::PRESENCE]) != 0ULL;
+    cct += (us_in_check ? CCT_WEIGHT_CHECK : 0.0f);
+    cct += (them_in_check ? CCT_WEIGHT_CHECK : 0.0f);
+
+    if ((us_attacks & input.branchBits[FE::THEM_PAWN][FE::PRESENCE]) != 0ULL)
+      cct += PIECE_VALUE_PAWN;
+    if ((us_attacks & input.branchBits[FE::THEM_KNIGHT][FE::PRESENCE]) != 0ULL)
+      cct += PIECE_VALUE_KNIGHT;
+    if ((us_attacks & input.branchBits[FE::THEM_BISHOP][FE::PRESENCE]) != 0ULL)
+      cct += PIECE_VALUE_BISHOP;
+    const bool them_rook_threatened =
+        (us_attacks & input.branchBits[FE::THEM_ROOK][FE::PRESENCE]) != 0ULL;
+    const bool them_queen_threatened =
+        (us_attacks & input.branchBits[FE::THEM_QUEEN][FE::PRESENCE]) != 0ULL;
+    if (them_rook_threatened)
+      cct += PIECE_VALUE_ROOK;
+    if (them_queen_threatened)
+      cct += PIECE_VALUE_QUEEN;
+
+    if ((them_attacks & input.branchBits[FE::US_PAWN][FE::PRESENCE]) != 0ULL)
+      cct += PIECE_VALUE_PAWN;
+    if ((them_attacks & input.branchBits[FE::US_KNIGHT][FE::PRESENCE]) != 0ULL)
+      cct += PIECE_VALUE_KNIGHT;
+    if ((them_attacks & input.branchBits[FE::US_BISHOP][FE::PRESENCE]) != 0ULL)
+      cct += PIECE_VALUE_BISHOP;
+    const bool us_rook_threatened =
+        (them_attacks & input.branchBits[FE::US_ROOK][FE::PRESENCE]) != 0ULL;
+    const bool us_queen_threatened =
+        (them_attacks & input.branchBits[FE::US_QUEEN][FE::PRESENCE]) != 0ULL;
+    if (us_rook_threatened)
+      cct += PIECE_VALUE_ROOK;
+    if (us_queen_threatened)
+      cct += PIECE_VALUE_QUEEN;
+
+    const bool us_major_threatened = us_rook_threatened || us_queen_threatened;
+    const bool them_major_threatened =
+        them_rook_threatened || them_queen_threatened;
+
+    cct += (us_major_threatened ? CCT_WEIGHT_MAJOR_THREAT : 0.0f);
+    cct += (them_major_threatened ? CCT_WEIGHT_MAJOR_THREAT : 0.0f);
+
+    return cct;
+  }
+
   /**
    * Check if position has major pieces (rooks or queens)
    */
@@ -476,6 +603,33 @@ private:
   }
 
   static float compute_major_ratio(const FactorizedInput &input) {
+    using G = FactorizedFeatureExtractor::GlobalIndices;
+
+    float major_mat = 0.0f;
+    major_mat +=
+        (input.global[G::US_MAT_ROOK] + input.global[G::THEM_MAT_ROOK]) * 2.0f *
+        PIECE_VALUE_ROOK;
+    major_mat +=
+        (input.global[G::US_MAT_QUEEN] + input.global[G::THEM_MAT_QUEEN]) *
+        1.0f * PIECE_VALUE_QUEEN;
+
+    float minor_mat = 0.0f;
+    minor_mat +=
+        (input.global[G::US_MAT_KNIGHT] + input.global[G::THEM_MAT_KNIGHT]) *
+        2.0f * PIECE_VALUE_KNIGHT;
+    minor_mat +=
+        (input.global[G::US_MAT_BISHOP] + input.global[G::THEM_MAT_BISHOP]) *
+        2.0f * PIECE_VALUE_BISHOP;
+
+    float total = major_mat + minor_mat;
+    if (total < 1e-6f) {
+      return 0.5f;
+    }
+
+    return major_mat / total;
+  }
+
+  static float compute_major_ratio(const CompactFactorizedInput &input) {
     using G = FactorizedFeatureExtractor::GlobalIndices;
 
     float major_mat = 0.0f;

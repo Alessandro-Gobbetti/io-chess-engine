@@ -106,4 +106,9 @@ public:
    * @return A scalar score from the perspective of the side to move.
    */
   float evaluate(const Board &board, int ply = 0) override;
+
+  /**
+   * @brief Converts the classical centipawn evaluation to WDL probabilities.
+   */
+  WDLConverter::WDL evaluateWDL(const Board &board, int ply = 0) override;
 };

@@ -89,4 +89,44 @@ inline void route_top2_base_experts(const FactorizedInput &inp, int &e0,
   }
 }
 
+/**
+ * @brief Bitboard-native overload identifying top 2 experts from CompactFactorizedInput.
+ */
+inline void route_top2_base_experts(const CompactFactorizedInput &inp, int &e0,
+                                    int &e1, float &w0, float &w1) {
+  ExpertRouter::ExpertWeights weights{};
+  ExpertRouter::compute_weights(inp, 0.0f, weights);
+
+  e0 = 0;
+  e1 = 1;
+  float s0 = weights.weights[0];
+  float s1 = weights.weights[1];
+  if (s1 > s0) {
+    std::swap(e0, e1);
+    std::swap(s0, s1);
+  }
+
+  for (int e = 2; e < ExpertRouter::NUM_BASE; ++e) {
+    const float s = weights.weights[e];
+    if (s > s0) {
+      s1 = s0;
+      e1 = e0;
+      s0 = s;
+      e0 = e;
+    } else if (s > s1) {
+      s1 = s;
+      e1 = e;
+    }
+  }
+
+  const float z = s0 + s1;
+  if (z > 1e-20f) {
+    w0 = s0 / z;
+    w1 = s1 / z;
+  } else {
+    w0 = 0.5f;
+    w1 = 0.5f;
+  }
+}
+
 } // namespace MoERouting

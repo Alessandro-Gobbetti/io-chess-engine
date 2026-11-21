@@ -74,6 +74,14 @@ public:
   virtual void setAggression(float aggression) { (void)aggression; }
 
   /**
+   * @brief Sets the root side-to-move color for root-perspective features
+   * such as asymmetric aggression/contempt.
+   *
+   * @param rootColor The color of the side to move at the search root.
+   */
+  virtual void setRootColor(Color rootColor) { (void)rootColor; }
+
+  /**
    * @brief Sets the scaling parameters for the evaluation score.
    *
    * @param base The base scaling divisor.

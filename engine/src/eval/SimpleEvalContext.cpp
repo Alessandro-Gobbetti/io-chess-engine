@@ -196,7 +196,7 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
         Bitboard p = myPawns;
         while (p) {
             int sq = p.pop();
-            int psqtIdx = isWhite ? sq : mirror(sq);
+            int psqtIdx = isWhite ? mirror(sq) : sq;
             s += PIECE_VALUES[0] + PSQT[0][psqtIdx];
             
             // Passed Pawn Recognition
@@ -211,7 +211,8 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
                 forwardSpan &= ~((1ULL << (sq + 1)) - 1); // clears 0..sq
                 forwardSpan &= ~RANK_MASKS[rank]; 
             } else {
-                forwardSpan &= ((1ULL << sq) - 1); 
+                forwardSpan &= ((1ULL << sq) - 1);
+                forwardSpan &= ~RANK_MASKS[rank];
             }
 
             if (!(forwardSpan & enemyPawns)) {
@@ -238,7 +239,7 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
         Bitboard n = board.pieces(PieceType::KNIGHT, side);
         while (n) {
             int sq = n.pop();
-            int psqtIdx = isWhite ? sq : mirror(sq);
+            int psqtIdx = isWhite ? mirror(sq) : sq;
             s += PIECE_VALUES[1] + PSQT[1][psqtIdx];
             phaseCount += 1;
 
@@ -261,8 +262,8 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
                     if (sq % 8 != 7) pawnSupport |= (1ULL << (sq + 9));
                 }
                 if ((pawnSupport & myPawns)) {
-                     // Check if safe from enemy pawns (single square check)
-                     Bitboard enemyPawnAttacks = chess::attacks::pawn(enemy, Square(sq)); 
+                     // Check if safe from enemy pawns (enemy pawns advancing from ahead)
+                     Bitboard enemyPawnAttacks = chess::attacks::pawn(side, Square(sq)); 
                      if (!(enemyPawnAttacks & enemyPawns)) {
                          s += OUTPOST_BONUS;
                      }
@@ -275,7 +276,7 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
         if (b.count() >= 2) s += BISHOP_PAIR;
         while (b) {
             int sq = b.pop();
-            int psqtIdx = isWhite ? sq : mirror(sq);
+            int psqtIdx = isWhite ? mirror(sq) : sq;
             s += PIECE_VALUES[2] + PSQT[2][psqtIdx];
             phaseCount += 1;
 
@@ -289,7 +290,7 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
         Bitboard r = board.pieces(PieceType::ROOK, side);
         while (r) {
             int sq = r.pop();
-            int psqtIdx = isWhite ? sq : mirror(sq);
+            int psqtIdx = isWhite ? mirror(sq) : sq;
             s += PIECE_VALUES[3] + PSQT[3][psqtIdx];
             phaseCount += 2;
 
@@ -311,7 +312,7 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
         Bitboard q = board.pieces(PieceType::QUEEN, side);
         while (q) {
             int sq = q.pop();
-            int psqtIdx = isWhite ? sq : mirror(sq);
+            int psqtIdx = isWhite ? mirror(sq) : sq;
             s += PIECE_VALUES[4] + PSQT[4][psqtIdx];
             phaseCount += 4;
 
@@ -322,7 +323,7 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
         
         // --- 6. KING SAFETY ---
         int kSq = board.kingSq(side).index();
-        s += PIECE_VALUES[5] + PSQT[5][isWhite ? kSq : mirror(kSq)];
+        s += PIECE_VALUES[5] + PSQT[5][isWhite ? mirror(kSq) : kSq];
 
         int kRank = kSq / 8;
         int kFile = kSq % 8;
@@ -441,11 +442,18 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
         }
     }
 
+    // Add Tempo before phase interpolation so mg/eg blend smoothly
+    score += TEMPO_SCORE;
+
     // Interpolate: 24 = Full Middlegame, 0 = Full Endgame
     int finalScore = (score.mg * p + score.eg * (PHASE_TOTAL - p)) / PHASE_TOTAL;
 
-    // Add Tempo
-    finalScore += TEMPO_SCORE.mg; 
-
     return static_cast<float>(finalScore);
+}
+
+WDLConverter::WDL SimpleEvalContext::evaluateWDL(const Board &board, int ply) {
+    float cp = evaluate(board, ply);
+    float x = std::clamp(cp / WDLConverter::WDL_SCALE, -80.0f, 80.0f);
+    float s = 1.0f / (1.0f + std::exp(-x));
+    return {s * s, 2.0f * s * (1.0f - s), (1.0f - s) * (1.0f - s)};
 }

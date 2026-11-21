@@ -52,6 +52,19 @@ struct alignas(64) FactorizedInput {
   float global[32];          // 32 scalars
 };
 
+// Compact bitboard-backed equivalent of FactorizedInput (~664 bytes vs 33,920 bytes).
+// All branch planes and bypass planes 2..11 are purely binary (0.0f / 1.0f) and are
+// stored as already-oriented (STM rank-flipped when White to move) 64-bit masks.
+struct alignas(64) CompactFactorizedInput {
+  uint64_t branchBits[12][5]; // Oriented bitboards (plane 4 is 0 for P/N/K)
+  uint64_t bypassBits[12];    // Indices 2..11 oriented binary bitboards; 0..1 unused
+  float global[32];           // 32 scalars (0..20 populated)
+  uint8_t usKingSq;           // 0..63, or 64 if NO_SQ
+  uint8_t themKingSq;         // 0..63, or 64 if NO_SQ
+  uint8_t chebIdx;            // 1 if White to move else 0
+  uint8_t pad_;
+};
+
 class FactorizedFeatureExtractor {
 public:
   // --- Branch group indices ---
@@ -150,4 +163,9 @@ public:
   // --- Main entry points ---
   static void fill_input(const chess::Board &board, FactorizedInput &out);
   static void fill_input_rich(const chess::Board &board, FactorizedInput &out);
+  static void fill_compact_rich(const chess::Board &board,
+                                CompactFactorizedInput &out);
+  static const float *king_dist_plane(uint8_t chebIdx, uint8_t kingSq);
+  static void compact_to_factorized(const CompactFactorizedInput &c,
+                                    FactorizedInput &out);
 };

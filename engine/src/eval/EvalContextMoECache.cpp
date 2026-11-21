@@ -185,6 +185,7 @@ std::shared_ptr<const EvalContextMoECacheSharedModel>
 EvalContextMoECache::loadSharedModel(const std::string &weightsPath) {
   auto shared = std::make_shared<EvalContextMoECacheSharedModel>();
   load_weights_into_target(weightsPath, shared->cfg, shared->weights);
+  shared->packedWeights.build(shared->weights);
   return shared;
 }
 
@@ -197,28 +198,173 @@ void EvalContextMoECache::init_from_shared_model(
   cfg_ = sharedModel_->cfg;
   models_[0].init(&sharedModel_->weights, cfg_);
   models_[1].init(&sharedModel_->weights, cfg_);
-  hasPrevByStm_[0] = false;
-  hasPrevByStm_[1] = false;
-  evalsSinceFullByStm_[0] = 0;
-  evalsSinceFullByStm_[1] = 0;
+  if (!compactSlots_) {
+    compactSlots_ =
+        std::make_unique<std::array<std::array<MoECompactState, kPlySlots>, 2>>();
+  }
+  if (!compactScratch_) {
+    compactScratch_ = std::make_unique<MoECompactScratch>();
+  }
+  if (!branchOutputCache_) {
+    branchOutputCache_ = std::make_unique<BranchOutputCache>();
+  }
+  reset();
 }
 
 EvalContextMoECache::EvalContextMoECache(const std::string &weightsPath) {
   load_weights_into_model(weightsPath);
-  models_[0].initialized = false;
-  models_[1].initialized = false;
+  reset();
 }
 
 EvalContextMoECache::EvalContextMoECache(
     std::shared_ptr<const EvalContextMoECacheSharedModel> sharedModel) {
   init_from_shared_model(std::move(sharedModel));
-  models_[0].initialized = false;
-  models_[1].initialized = false;
+  reset();
 }
+
+namespace {
+inline bool compact_branch_changed(const CompactFactorizedInput &a,
+                                   const CompactFactorizedInput &b,
+                                   int branchIdx) {
+  const uint64_t *pa = a.branchBits[branchIdx];
+  const uint64_t *pb = b.branchBits[branchIdx];
+  if ((pa[0] ^ pb[0]) | (pa[1] ^ pb[1]) | (pa[2] ^ pb[2]) | (pa[3] ^ pb[3]))
+    return true;
+  return is_slider_branch_rich(branchIdx) && (pa[4] ^ pb[4]) != 0ULL;
+}
+} // namespace
 
 WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
                                                    int ply) {
-  (void)ply;
+  if (cfg_.expertPoolMode == ExpertPoolMode::Flat &&
+      cfg_.branchConvLayers == 3 && compactSlots_ && compactScratch_) {
+    CompactFactorizedInput cur;
+    FactorizedFeatureExtractor::fill_compact_rich(board, cur);
+
+    int active_e0 = 0;
+    int active_e1 = 1;
+    float active_w0 = 0.5f;
+    float active_w1 = 0.5f;
+    MoERouting::route_top2_base_experts(cur, active_e0, active_e1, active_w0,
+                                        active_w1);
+    const int activeExpertCount =
+        MoERouting::collapse_top2_if_dominant(active_w0, active_w1);
+    const bool useDominantExpertOnly = (activeExpertCount == 1);
+    const int active_experts[2] = {active_e0, active_e1};
+
+    const int stm = (board.sideToMove() == Color::WHITE) ? 1 : 0;
+    auto &stmSlots = (*compactSlots_)[(size_t)stm];
+    const int dstIdx = std::clamp(ply >> 1, 0, kPlySlots - 1);
+    MoECompactState &dst = stmSlots[(size_t)dstIdx];
+
+    auto isEligible = [&](const MoECompactState &s) {
+      return s.valid &&
+             (rebuildEveryNEvals_ == 0 ||
+              s.evalsSinceFull < static_cast<uint32_t>(rebuildEveryNEvals_));
+    };
+
+    auto countDirty = [&](const MoECompactState &s) {
+      int cnt = 0;
+      for (int b = 0; b < 12; ++b) {
+        if (compact_branch_changed(cur, s.prevInput, b))
+          ++cnt;
+      }
+      return cnt;
+    };
+
+    const bool dstEligible = isEligible(dst);
+    const int dstDirty = dstEligible ? countDirty(dst) : 99;
+
+    int bestSrc = dstEligible ? dstIdx : -1;
+    int bestDirty = dstDirty;
+    uint32_t bestAge = dstEligible ? dst.evalsSinceFull : UINT32_MAX;
+
+    for (int sIdx = 0; sIdx < kPlySlots; ++sIdx) {
+      if (sIdx == dstIdx)
+        continue;
+      const MoECompactState &cand = stmSlots[(size_t)sIdx];
+      if (!isEligible(cand))
+        continue;
+      const int d = countDirty(cand);
+      if (d < bestDirty || (d == bestDirty && cand.evalsSinceFull < bestAge)) {
+        bestDirty = d;
+        bestSrc = sIdx;
+        bestAge = cand.evalsSinceFull;
+      }
+    }
+
+    auto collectDirty = [&](const MoECompactState &src,
+                            std::array<int, 12> &dirty) -> int {
+      int cnt = 0;
+      for (int b = 0; b < 12; ++b) {
+        if (compact_branch_changed(cur, src.prevInput, b))
+          dirty[(size_t)cnt++] = b;
+      }
+      return cnt;
+    };
+
+    if (dstEligible && dstDirty <= bestDirty + 1 && dstDirty <= 8) {
+      std::array<int, 12> dirty{};
+      const int dirtyCount = collectDirty(dst, dirty);
+      update_incremental_compact(
+          sharedModel_->weights, sharedModel_->packedWeights, dst,
+          *compactScratch_, cur, dirty.data(), dirtyCount, active_experts,
+          activeExpertCount, branchOutputCache_.get());
+      ++dst.evalsSinceFull;
+    } else if (bestSrc >= 0 && bestDirty <= 7) {
+      const MoECompactState &src = stmSlots[(size_t)bestSrc];
+      std::array<int, 12> dirty{};
+      const int dirtyCount = collectDirty(src, dirty);
+
+      std::memcpy(dst.branchCache.data(), src.branchCache.data(),
+                  dst.branchCache.size() * sizeof(float));
+      std::memcpy(dst.mixerLinearAccum.data(), src.mixerLinearAccum.data(),
+                  dst.mixerLinearAccum.size() * sizeof(float));
+      std::memcpy(dst.mixerReluCache.data(), src.mixerReluCache.data(),
+                  dst.mixerReluCache.size() * sizeof(float));
+      std::memcpy(dst.oldGlobalV.data(), src.oldGlobalV.data(),
+                  sizeof(float) * NET_GLOBALS);
+      std::memcpy(dst.oldGproj.data(), src.oldGproj.data(),
+                  sizeof(float) * NET_MIXER_OUT);
+      dst.prevInput = src.prevInput;
+      dst.exValid.fill(0);
+      for (int k = 0; k < activeExpertCount; ++k) {
+        const int e = active_experts[k];
+        if (!dst.exValid[(size_t)e] && src.exValid[(size_t)e]) {
+          std::memcpy(dst.exPreAccum[(size_t)e].data(),
+                      src.exPreAccum[(size_t)e].data(),
+                      dst.exPreAccum[(size_t)e].size() * sizeof(float));
+          std::memcpy(dst.hiddenAcc[(size_t)e].data(),
+                      src.hiddenAcc[(size_t)e].data(),
+                      sizeof(float) * NET_EXPERT_HIDDEN);
+          dst.exValid[(size_t)e] = 1;
+        }
+      }
+      dst.valid = true;
+
+      update_incremental_compact(
+          sharedModel_->weights, sharedModel_->packedWeights, dst,
+          *compactScratch_, cur, dirty.data(), dirtyCount, active_experts,
+          activeExpertCount, branchOutputCache_.get());
+      dst.evalsSinceFull = src.evalsSinceFull + 1;
+    } else {
+      full_rebuild_compact(sharedModel_->weights, sharedModel_->packedWeights,
+                           dst, *compactScratch_, cur, active_experts,
+                           activeExpertCount, branchOutputCache_.get());
+      dst.evalsSinceFull = 0;
+      totalRebuilds_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    float wdl[3] = {0.0f, 0.0f, 0.0f};
+    if (useDominantExpertOnly) {
+      run_active_expert_compact(sharedModel_->weights, dst, active_e0, wdl);
+    } else {
+      run_top2_experts_compact(sharedModel_->weights, dst, active_e0, active_e1,
+                               active_w0, active_w1, wdl);
+    }
+    return {wdl[0], wdl[1], wdl[2]};
+  }
+
   FactorizedInput &cur = scratchInput_;
   FactorizedFeatureExtractor::fill_input_rich(board, cur);
 
@@ -285,7 +431,9 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 
 float EvalContextMoECache::evaluate(const Board &board, int ply) {
   const WDLConverter::WDL wdl = evaluateWDL(board, ply);
-  const float raw_eval = wdlConverter_.convert(wdl.win, wdl.draw, wdl.loss);
+  const float aggSign = (board.sideToMove() == rootColor_) ? 1.0f : -1.0f;
+  const float raw_eval =
+      wdlConverter_.convert(wdl.win, wdl.draw, wdl.loss, aggSign);
 
   int total_mat = 0;
   total_mat += board.pieces(PieceType::PAWN).count() * 100;
@@ -307,7 +455,7 @@ float EvalContextMoECache::evaluate(const Board &board, int ply) {
   const bool theyHaveNoPawns = board.pieces(PieceType::PAWN, ~us).empty();
   const bool weHaveNoPawns = board.pieces(PieceType::PAWN, us).empty();
 
-  if ((weAreWinning && theyHaveNoPawns) || (!weAreWinning && weHaveNoPawns) ||
+  if ((weAreWinning && weHaveNoPawns) || (!weAreWinning && theyHaveNoPawns) ||
       (total_mat < 4000)) {
     multiplier -= 0.1f;
   }

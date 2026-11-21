@@ -53,8 +53,8 @@ public:
    * @param loss      Loss probability [0, 1]
    * @return Centipawn score (positive = STM is winning)
    */
-  int convert(float win, float draw, float loss) const {
-    return convertWDL(win, draw, loss);
+  int convert(float win, float draw, float loss, float aggressionSign = 1.0f) const {
+    return convertWDL(win, draw, loss, aggressionSign);
   }
 
 private:
@@ -67,13 +67,15 @@ private:
    *   win_ratio = win_adj / (win_adj + loss_adj) = s
    *   cp = lround(SCALE * ln(win_ratio / (1 - win_ratio)))
    *
-   * Aggression adjusts draw credit before computing the expected-score ratio.
+   * Aggression adjusts draw credit from the root side's perspective
+   * (aggressionSign = +1 when STM == root, -1 when STM != root) before
+   * computing the expected-score ratio.
    */
-  int convertWDL(float win, float draw, float loss) const {
-    // Aggression adjusts how draws affect win/loss perception
-    // Positive aggression: draws feel like partial losses (fight for wins)
-    // Negative aggression: draws feel like partial wins (play safe)
-    float draw_to_win = 0.5f - aggression * 0.3f;
+  int convertWDL(float win, float draw, float loss,
+                 float aggressionSign = 1.0f) const {
+    // Aggression adjusts how draws affect win/loss perception from the root
+    // player's perspective so scores do not oscillate between odd/even plies.
+    float draw_to_win = 0.5f - (aggression * aggressionSign) * 0.3f;
     draw_to_win = std::clamp(draw_to_win, 0.0f, 1.0f);
 
     // Adjust win/loss with draw allocation

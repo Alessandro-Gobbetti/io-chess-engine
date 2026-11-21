@@ -891,6 +891,475 @@ void FactorizedFeatureExtractor::fill_input_rich(const chess::Board &board,
   fill_factorized_rich_impl(board, out);
 }
 
+static inline uint64_t orient_bb(uint64_t bb, bool is_white) {
+  if (!is_white)
+    return bb;
+#if defined(__clang__) || defined(__GNUC__)
+  return __builtin_bswap64(bb);
+#else
+  return ((bb & 0x00000000000000FFULL) << 56) |
+         ((bb & 0x000000000000FF00ULL) << 40) |
+         ((bb & 0x0000000000FF0000ULL) << 24) |
+         ((bb & 0x00000000FF000000ULL) << 8) |
+         ((bb & 0x000000FF00000000ULL) >> 8) |
+         ((bb & 0x0000FF0000000000ULL) >> 24) |
+         ((bb & 0x00FF000000000000ULL) >> 40) |
+         ((bb & 0xFF00000000000000ULL) >> 56);
+#endif
+}
+
+const float *FactorizedFeatureExtractor::king_dist_plane(uint8_t chebIdx,
+                                                         uint8_t kingSq) {
+  alignas(64) static constexpr float kZeroPlane[64]{};
+  if (kingSq >= 64)
+    return kZeroPlane;
+  return CHEBYSHEV_F.data[chebIdx & 1][kingSq];
+}
+
+static void fill_compact_rich_impl(const chess::Board &board,
+                                   CompactFactorizedInput &out) {
+  using FE = FactorizedFeatureExtractor;
+
+  const chess::Color us_color = board.sideToMove();
+  const chess::Color them_color = ~us_color;
+  const bool is_white = (us_color == chess::Color::WHITE);
+  const uint8_t cheb_idx = is_white ? 1 : 0;
+
+  std::memset(&out, 0, sizeof(out));
+  out.chebIdx = cheb_idx;
+
+  auto us_pieces = board.us(us_color);
+  auto them_pieces = board.us(them_color);
+  auto occupied = board.occ();
+  auto us_pawns = board.pieces(chess::PieceType::PAWN, us_color);
+  auto them_pawns = board.pieces(chess::PieceType::PAWN, them_color);
+  int total_moves = 0;
+
+  chess::Bitboard pinned_us = 0;
+  chess::Bitboard pinned_them = 0;
+  chess::Bitboard safe_mobility_map = 0;
+  chess::Bitboard king_ring_map = 0;
+  chess::Bitboard passed_pawn_map = 0;
+  chess::Bitboard outpost_map = 0;
+  chess::Bitboard open_lines_map = 0;
+
+  auto pawn_attacks = [&](chess::Color side, chess::Bitboard pawns) {
+    if (!pawns) {
+      return chess::Bitboard(0);
+    }
+    if (side == chess::Color::WHITE) {
+      return ((pawns & ~chess::Bitboard(chess::File::FILE_A)) << 7) |
+             ((pawns & ~chess::Bitboard(chess::File::FILE_H)) << 9);
+    }
+    return ((pawns & ~chess::Bitboard(chess::File::FILE_H)) >> 7) |
+           ((pawns & ~chess::Bitboard(chess::File::FILE_A)) >> 9);
+  };
+
+  chess::Bitboard us_pawn_attacks = pawn_attacks(us_color, us_pawns);
+  chess::Bitboard them_pawn_attacks = pawn_attacks(them_color, them_pawns);
+
+  chess::Bitboard ep_mask = 0;
+  if (board.enpassantSq() != chess::Square::NO_SQ) {
+    ep_mask = (1ULL << board.enpassantSq().index());
+  }
+
+  chess::Bitboard us_king_ring = 0;
+  chess::Bitboard them_king_ring = 0;
+  chess::Square us_king = board.kingSq(us_color);
+  chess::Square them_king = board.kingSq(them_color);
+  if (us_king != chess::Square::NO_SQ) {
+    us_king_ring = chess::attacks::king(us_king);
+    out.usKingSq = static_cast<uint8_t>(us_king.index());
+  } else {
+    out.usKingSq = 64;
+  }
+  if (them_king != chess::Square::NO_SQ) {
+    them_king_ring = chess::attacks::king(them_king);
+    out.themKingSq = static_cast<uint8_t>(them_king.index());
+  } else {
+    out.themKingSq = 64;
+  }
+
+  // Absolute pins: BETWEEN_EXCLUSIVE[asq][ksq] is only non-empty when asq lies on
+  // QUEEN_XRAY_RAYS[ksq], so pre-masking preserves exact semantics.
+  auto calculate_pins = [&](chess::Color side, chess::Bitboard &pinned_bb) {
+    chess::Square ksq = board.kingSq(side);
+    if (ksq == chess::Square::NO_SQ)
+      return;
+    chess::Color enemy_side = ~side;
+    chess::Bitboard attackers =
+        (board.pieces(chess::PieceType::BISHOP, enemy_side) |
+         board.pieces(chess::PieceType::ROOK, enemy_side) |
+         board.pieces(chess::PieceType::QUEEN, enemy_side)) &
+        QUEEN_XRAY_RAYS.data[ksq.index()];
+    const chess::Bitboard friendly = board.us(side);
+    while (attackers) {
+      int asq = attackers.pop();
+      chess::Bitboard b = BETWEEN_EXCLUSIVE[(size_t)asq][(size_t)ksq.index()];
+      chess::Bitboard blockers = b & occupied;
+      if (blockers && blockers.count() == 1) {
+        pinned_bb |= (blockers & friendly);
+      }
+    }
+  };
+  calculate_pins(us_color, pinned_us);
+  calculate_pins(them_color, pinned_them);
+
+  auto accumulate_passed = [&](chess::Color side, chess::Bitboard pawns,
+                               chess::Bitboard enemy_pawns) {
+    const int side_idx = (side == chess::Color::WHITE) ? 0 : 1;
+    chess::Bitboard pcopy = pawns;
+    while (pcopy) {
+      const int sq = pcopy.pop();
+      if (FRONT_SPAN.data[side_idx][sq] & enemy_pawns)
+        continue;
+      passed_pawn_map.set(sq);
+
+      const int r = sq / 8;
+      const int f = sq % 8;
+      if (side == chess::Color::WHITE && r < 7)
+        passed_pawn_map.set((r + 1) * 8 + f);
+      else if (side == chess::Color::BLACK && r > 0)
+        passed_pawn_map.set((r - 1) * 8 + f);
+    }
+  };
+  accumulate_passed(us_color, us_pawns, them_pawns);
+  accumulate_passed(them_color, them_pawns, us_pawns);
+
+  outpost_map = (us_pawn_attacks & ~them_pawn_attacks) |
+                (them_pawn_attacks & ~us_pawn_attacks);
+
+  for (int f = 0; f < 8; ++f) {
+    const chess::Bitboard file_mask = chess::attacks::MASK_FILE[f];
+    const bool us_on_file = static_cast<bool>(us_pawns & file_mask);
+    const bool them_on_file = static_cast<bool>(them_pawns & file_mask);
+    if (!(us_on_file && them_on_file))
+      open_lines_map |= file_mask;
+  }
+
+  auto set_branch_bb = [&](int group, int plane, chess::Bitboard bb) {
+    out.branchBits[group][plane] = orient_bb(bb.getBits(), is_white);
+  };
+
+  auto generate_side = [&](chess::Color side, bool is_us) {
+    int base = is_us ? FE::US_PAWN : FE::THEM_PAWN;
+    chess::Bitboard friendly = is_us ? us_pieces : them_pieces;
+    chess::Bitboard enemies = is_us ? them_pieces : us_pieces;
+    chess::Bitboard opponent_pawn_attacks =
+        is_us ? them_pawn_attacks : us_pawn_attacks;
+
+    // A. Pawns
+    {
+      int g = base + 0;
+      chess::Bitboard pawns = is_us ? us_pawns : them_pawns;
+      set_branch_bb(g, FE::PRESENCE, pawns);
+
+      chess::Bitboard push1, push2, attacks;
+      if (side == chess::Color::WHITE) {
+        push1 = (pawns << 8) & ~occupied;
+        push2 =
+            (push1 & chess::Bitboard(0x0000000000FF0000ULL)) << 8 & ~occupied;
+        attacks = ((pawns & ~chess::Bitboard(chess::File::FILE_A)) << 7) |
+                  ((pawns & ~chess::Bitboard(chess::File::FILE_H)) << 9);
+      } else {
+        push1 = (pawns >> 8) & ~occupied;
+        push2 =
+            (push1 & chess::Bitboard(0x0000FF0000000000ULL)) >> 8 & ~occupied;
+        attacks = ((pawns & ~chess::Bitboard(chess::File::FILE_H)) >> 7) |
+                  ((pawns & ~chess::Bitboard(chess::File::FILE_A)) >> 9);
+      }
+
+      chess::Bitboard ep_eff =
+          (side == board.sideToMove()) ? ep_mask : chess::Bitboard(0);
+      chess::Bitboard mobility =
+          push1 | push2 | (attacks & (enemies | ep_eff));
+      set_branch_bb(g, FE::MOBILITY, mobility);
+      set_branch_bb(g, FE::ATTACKS, attacks & enemies);
+      set_branch_bb(g, FE::DEFENDS, attacks & friendly);
+      safe_mobility_map |= (mobility & ~opponent_pawn_attacks);
+      king_ring_map |= (attacks & (is_us ? them_king_ring : us_king_ring));
+      total_moves += mobility.count();
+    }
+
+    // B. Knights
+    {
+      int g = base + 1;
+      chess::Bitboard knights = board.pieces(chess::PieceType::KNIGHT, side);
+      set_branch_bb(g, FE::PRESENCE, knights);
+
+      chess::Bitboard mobility_all = 0;
+      chess::Bitboard attacks_all = 0;
+      chess::Bitboard defends_all = 0;
+
+      while (knights) {
+        int sq = knights.pop();
+        chess::Bitboard moves = chess::attacks::knight(sq);
+        mobility_all |= moves;
+        attacks_all |= (moves & enemies);
+        defends_all |= (moves & friendly);
+        total_moves += moves.count();
+      }
+
+      set_branch_bb(g, FE::MOBILITY, mobility_all);
+      set_branch_bb(g, FE::ATTACKS, attacks_all);
+      set_branch_bb(g, FE::DEFENDS, defends_all);
+      safe_mobility_map |= (mobility_all & ~opponent_pawn_attacks);
+      king_ring_map |= (attacks_all & (is_us ? them_king_ring : us_king_ring));
+    }
+
+    // C. Bishops
+    {
+      int g = base + 2;
+      chess::Bitboard bishops = board.pieces(chess::PieceType::BISHOP, side);
+      set_branch_bb(g, FE::PRESENCE, bishops);
+
+      chess::Bitboard mobility_all = 0;
+      chess::Bitboard attacks_all = 0;
+      chess::Bitboard defends_all = 0;
+      chess::Bitboard xray_all = 0;
+
+      while (bishops) {
+        int sq = bishops.pop();
+        chess::Bitboard moves = chess::attacks::bishop(sq, occupied);
+        mobility_all |= moves;
+        attacks_all |= (moves & enemies);
+        defends_all |= (moves & friendly);
+        total_moves += moves.count();
+        xray_all |= BISHOP_XRAY_RAYS.data[sq];
+      }
+
+      set_branch_bb(g, FE::MOBILITY, mobility_all);
+      set_branch_bb(g, FE::ATTACKS, attacks_all);
+      set_branch_bb(g, FE::DEFENDS, defends_all);
+      set_branch_bb(g, FE::X_RAY, xray_all);
+      safe_mobility_map |= (mobility_all & ~opponent_pawn_attacks);
+      king_ring_map |= (attacks_all & (is_us ? them_king_ring : us_king_ring));
+    }
+
+    // D. Rooks
+    {
+      int g = base + 3;
+      chess::Bitboard rooks = board.pieces(chess::PieceType::ROOK, side);
+      set_branch_bb(g, FE::PRESENCE, rooks);
+
+      chess::Bitboard mobility_all = 0;
+      chess::Bitboard attacks_all = 0;
+      chess::Bitboard defends_all = 0;
+      chess::Bitboard xray_all = 0;
+
+      while (rooks) {
+        int sq = rooks.pop();
+        chess::Bitboard moves = chess::attacks::rook(sq, occupied);
+        mobility_all |= moves;
+        attacks_all |= (moves & enemies);
+        defends_all |= (moves & friendly);
+        total_moves += moves.count();
+        xray_all |= ROOK_XRAY_RAYS.data[sq];
+      }
+
+      set_branch_bb(g, FE::MOBILITY, mobility_all);
+      set_branch_bb(g, FE::ATTACKS, attacks_all);
+      set_branch_bb(g, FE::DEFENDS, defends_all);
+      set_branch_bb(g, FE::X_RAY, xray_all);
+      safe_mobility_map |= (mobility_all & ~opponent_pawn_attacks);
+      king_ring_map |= (attacks_all & (is_us ? them_king_ring : us_king_ring));
+    }
+
+    // E. Queens
+    {
+      int g = base + 4;
+      chess::Bitboard queens = board.pieces(chess::PieceType::QUEEN, side);
+      set_branch_bb(g, FE::PRESENCE, queens);
+
+      chess::Bitboard mobility_all = 0;
+      chess::Bitboard attacks_all = 0;
+      chess::Bitboard defends_all = 0;
+      chess::Bitboard xray_all = 0;
+
+      while (queens) {
+        int sq = queens.pop();
+        chess::Bitboard moves = chess::attacks::queen(sq, occupied);
+        mobility_all |= moves;
+        attacks_all |= (moves & enemies);
+        defends_all |= (moves & friendly);
+        total_moves += moves.count();
+        xray_all |= QUEEN_XRAY_RAYS.data[sq];
+      }
+
+      set_branch_bb(g, FE::MOBILITY, mobility_all);
+      set_branch_bb(g, FE::ATTACKS, attacks_all);
+      set_branch_bb(g, FE::DEFENDS, defends_all);
+      set_branch_bb(g, FE::X_RAY, xray_all);
+      safe_mobility_map |= (mobility_all & ~opponent_pawn_attacks);
+      king_ring_map |= (attacks_all & (is_us ? them_king_ring : us_king_ring));
+    }
+
+    // F. King
+    {
+      int g = base + 5;
+      chess::Square ksq = board.kingSq(side);
+      if (ksq == chess::Square::NO_SQ)
+        return;
+
+      set_branch_bb(g, FE::PRESENCE, chess::Bitboard(1ULL << ksq.index()));
+      chess::Bitboard moves = chess::attacks::king(ksq);
+      set_branch_bb(g, FE::MOBILITY, moves);
+      set_branch_bb(g, FE::ATTACKS, moves & enemies);
+      set_branch_bb(g, FE::DEFENDS, moves & friendly);
+      safe_mobility_map |= (moves & ~opponent_pawn_attacks);
+      king_ring_map |=
+          ((moves & enemies) & (is_us ? them_king_ring : us_king_ring));
+      total_moves += moves.count();
+    }
+  };
+
+  generate_side(us_color, true);
+  generate_side(them_color, false);
+
+  auto set_bypass_bb = [&](int idx, chess::Bitboard bb) {
+    out.bypassBits[idx] = orient_bb(bb.getBits(), is_white);
+  };
+
+  set_bypass_bb(FE::US_PAWN_ATTACKS, us_pawn_attacks);
+  set_bypass_bb(FE::THEM_PAWN_ATTACKS, them_pawn_attacks);
+  set_bypass_bb(FE::TOTAL_CONTROL, open_lines_map);
+  set_bypass_bb(FE::ABSOLUTE_PINS, pinned_us | pinned_them);
+
+  chess::Bitboard all_us = us_pieces;
+  chess::Bitboard all_them = them_pieces;
+  chess::Bitboard kings_mask = board.pieces(chess::PieceType::KING);
+
+  chess::Bitboard us_pawn_attacked = all_us & them_pawn_attacks;
+  chess::Bitboard them_pawn_attacked = all_them & us_pawn_attacks;
+  chess::Bitboard us_pawn_defended = all_us & us_pawn_attacks;
+  chess::Bitboard them_pawn_defended = all_them & them_pawn_attacks;
+
+  chess::Bitboard en_prise = (us_pawn_attacked & ~us_pawn_defended) |
+                             (them_pawn_attacked & ~them_pawn_defended);
+  en_prise &= ~kings_mask;
+  set_bypass_bb(FE::EN_PRISE, en_prise);
+  set_bypass_bb(FE::SAFE_MOBILITY_MAP, safe_mobility_map);
+  set_bypass_bb(FE::KING_RING_MAP, king_ring_map);
+  set_bypass_bb(FE::PASSED_PAWN_MAP, passed_pawn_map);
+  set_bypass_bb(FE::OUTPOST_MAP, outpost_map);
+  set_bypass_bb(FE::OPEN_LINES_MAP, open_lines_map);
+
+  // Global scalars (identical to fill_factorized_rich_impl)
+  auto cr = board.castlingRights();
+  using Side = chess::Board::CastlingRights::Side;
+  out.global[FE::US_OO] = cr.has(us_color, Side::KING_SIDE);
+  out.global[FE::US_OOO] = cr.has(us_color, Side::QUEEN_SIDE);
+  out.global[FE::THEM_OO] = cr.has(them_color, Side::KING_SIDE);
+  out.global[FE::THEM_OOO] = cr.has(them_color, Side::QUEEN_SIDE);
+
+  auto count = [&](chess::PieceType pt, chess::Color c) {
+    return static_cast<float>(board.pieces(pt, c).count());
+  };
+  out.global[FE::US_MAT_PAWN] = count(chess::PieceType::PAWN, us_color) / 8.0f;
+  out.global[FE::THEM_MAT_PAWN] =
+      count(chess::PieceType::PAWN, them_color) / 8.0f;
+  out.global[FE::US_MAT_KNIGHT] =
+      count(chess::PieceType::KNIGHT, us_color) / 2.0f;
+  out.global[FE::THEM_MAT_KNIGHT] =
+      count(chess::PieceType::KNIGHT, them_color) / 2.0f;
+  out.global[FE::US_MAT_BISHOP] =
+      count(chess::PieceType::BISHOP, us_color) / 2.0f;
+  out.global[FE::THEM_MAT_BISHOP] =
+      count(chess::PieceType::BISHOP, them_color) / 2.0f;
+  out.global[FE::US_MAT_ROOK] = count(chess::PieceType::ROOK, us_color) / 2.0f;
+  out.global[FE::THEM_MAT_ROOK] =
+      count(chess::PieceType::ROOK, them_color) / 2.0f;
+  out.global[FE::US_MAT_QUEEN] = count(chess::PieceType::QUEEN, us_color);
+  out.global[FE::THEM_MAT_QUEEN] = count(chess::PieceType::QUEEN, them_color);
+
+  out.global[FE::US_BISHOP_PAIR] =
+      board.pieces(chess::PieceType::BISHOP, us_color).count() >= 2;
+  out.global[FE::THEM_BISHOP_PAIR] =
+      board.pieces(chess::PieceType::BISHOP, them_color).count() >= 2;
+
+  if (board.pieces(chess::PieceType::BISHOP, us_color).count() == 1 &&
+      board.pieces(chess::PieceType::BISHOP, them_color).count() == 1) {
+    chess::Square b1 =
+        chess::Square(board.pieces(chess::PieceType::BISHOP, us_color).lsb());
+    chess::Square b2 =
+        chess::Square(board.pieces(chess::PieceType::BISHOP, them_color).lsb());
+    out.global[FE::OPPOSITE_BISHOPS] = (b1.is_light() != b2.is_light());
+  }
+
+  auto is_rook_vs_2m = [&](chess::Color side) {
+    return (board.pieces(chess::PieceType::ROOK, side).count() >= 1 &&
+            (board.pieces(chess::PieceType::KNIGHT, ~side).count() +
+             board.pieces(chess::PieceType::BISHOP, ~side).count()) >= 2);
+  };
+  out.global[FE::US_ROOK_VS_MINORS] = is_rook_vs_2m(us_color);
+  out.global[FE::THEM_ROOK_VS_MINORS] = is_rook_vs_2m(them_color);
+
+  float mat_score = 0.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_QUEEN] + out.global[FE::THEM_MAT_QUEEN]) * 1.0f *
+      4.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_ROOK] + out.global[FE::THEM_MAT_ROOK]) * 2.0f *
+      2.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_BISHOP] + out.global[FE::THEM_MAT_BISHOP]) * 2.0f *
+      1.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_KNIGHT] + out.global[FE::THEM_MAT_KNIGHT]) * 2.0f *
+      1.0f;
+  mat_score +=
+      (out.global[FE::US_MAT_PAWN] + out.global[FE::THEM_MAT_PAWN]) * 8.0f *
+      0.2f;
+
+  constexpr float MAX_MATERIAL = 27.2f;
+  constexpr float AVG_MIDGAME_MOVES = 75.0f;
+  float omega = std::clamp(static_cast<float>(total_moves) / AVG_MIDGAME_MOVES,
+                           0.5f, 1.5f);
+  out.global[FE::PHASE] =
+      1.0f - std::clamp((mat_score * omega) / MAX_MATERIAL, 0.0f, 1.0f);
+  out.global[FE::IS_WHITE_TO_MOVE] = is_white ? 1.0f : 0.0f;
+}
+
+void FactorizedFeatureExtractor::fill_compact_rich(
+    const chess::Board &board, CompactFactorizedInput &out) {
+  fill_compact_rich_impl(board, out);
+}
+
+void FactorizedFeatureExtractor::compact_to_factorized(
+    const CompactFactorizedInput &c, FactorizedInput &out) {
+  std::memset(&out, 0, sizeof(out));
+  auto unpack_bb = [](uint64_t bb, float *dst) {
+    while (bb) {
+#if defined(__clang__) || defined(__GNUC__)
+      const int sq = __builtin_ctzll(bb);
+#else
+      int sq = chess::Bitboard(bb).lsb();
+#endif
+      bb &= (bb - 1);
+      dst[sq] = 1.0f;
+    }
+  };
+  for (int b = 0; b < 12; ++b) {
+    const int pt = b % 6;
+    const int planes = PLANES_PER_TYPE[pt];
+    for (int p = 0; p < planes; ++p) {
+      unpack_bb(c.branchBits[b][p], out.branches[b][p]);
+    }
+  }
+  if (c.usKingSq < 64) {
+    std::memcpy(out.bypass[US_KING_DIST],
+                king_dist_plane(c.chebIdx, c.usKingSq), 64 * sizeof(float));
+  }
+  if (c.themKingSq < 64) {
+    std::memcpy(out.bypass[THEM_KING_DIST],
+                king_dist_plane(c.chebIdx, c.themKingSq), 64 * sizeof(float));
+  }
+  for (int bp = 2; bp < NUM_BYPASS_PLANES; ++bp) {
+    unpack_bb(c.bypassBits[bp], out.bypass[bp]);
+  }
+  std::memcpy(out.global, c.global, sizeof(out.global));
+}
+
 void FactorizedFeatureExtractor::fill_input(const chess::Board &board,
                                             FactorizedInput &out) {
   fill_factorized_impl(board, out);

@@ -26,8 +26,9 @@
  * @brief Contains the shared neural network weights.
  */
 struct EvalContextMoECacheSharedModel {
-  BenchConfig cfg;          ///< Configuration of the MoE architecture.
-  SharedMoEWeights weights; ///< Thread-safe shared weights container.
+  BenchConfig cfg;                  ///< Configuration of the MoE architecture.
+  SharedMoEWeights weights;         ///< Thread-safe shared weights container.
+  PackedCompactWeights packedWeights{}; ///< Contiguous packed weight views for SIMD.
 };
 
 /**
@@ -54,6 +55,7 @@ public:
   void setAggression(float aggression) override {
     wdlConverter_.aggression = aggression;
   }
+  void setRootColor(Color rootColor) override { rootColor_ = rootColor; }
   void setEvalScale(int base, int weight) override {
     evalScaleBase_ = base;
     evalScaleWeight_ = weight;
@@ -72,11 +74,24 @@ public:
     models_[1].initialized = false;
     hasPrevByStm_ = {false, false};
     evalsSinceFullByStm_ = {0, 0};
+    if (compactSlots_) {
+      for (auto &stmSlots : *compactSlots_) {
+        for (auto &slot : stmSlots) {
+          slot.valid = false;
+          slot.evalsSinceFull = 0;
+          slot.exValid.fill(0);
+        }
+      }
+    }
+    if (branchOutputCache_) {
+      branchOutputCache_->clear();
+    }
   }
 
 private:
   static constexpr uint32_t kMagicWeights = 0x32454F4D; // MOE2
   static constexpr uint32_t kVersion = 1;
+  static constexpr int kPlySlots = 6;
 
   /**
    * @brief Initializes the thread-local context from the pre-loaded shared
@@ -89,14 +104,19 @@ private:
   std::shared_ptr<const EvalContextMoECacheSharedModel> sharedModel_{};
   std::array<MoEDoubleAccumulator, 2> models_{};
 
-  // Large feature tensor scratch reused across calls to avoid deep-recursion
-  // stack growth in alpha-beta.
+  std::unique_ptr<std::array<std::array<MoECompactState, kPlySlots>, 2>>
+      compactSlots_{};
+  std::unique_ptr<MoECompactScratch> compactScratch_{};
+  std::unique_ptr<BranchOutputCache> branchOutputCache_{};
+
+  // Large feature tensor scratch reused across calls (non-Flat fallback).
   FactorizedInput scratchInput_{};
 
   std::array<FactorizedInput, 2> prevInputByStm_{};
   std::array<bool, 2> hasPrevByStm_{{false, false}};
 
   WDLConverter wdlConverter_;
+  Color rootColor_ = Color::WHITE;
 
   int evalScaleBase_ = 750;
   int evalScaleWeight_ = 25;
