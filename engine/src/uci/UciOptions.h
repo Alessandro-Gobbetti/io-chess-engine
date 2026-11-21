@@ -29,13 +29,14 @@ struct UciOptions {
   bool useBook = true;           ///< True to use opening books.
   bool analyseMode = false;      ///< True if analyzing (disables time management).
   bool chess960 = false;         ///< True if playing Chess960 (Fischer Random).
+  bool ponder = true;            ///< True if pondering is enabled by GUI.
   float aggression = 0.0f;       ///< Playstyle aggression modifier.
   
   // Lazy Eval options
   int lazyEvalMaxDepth = 6;      ///< Maximum depth to use lazy eval.
   int lazyEvalBaseMargin = 500;  ///< Static evaluation margin.
   int lazyEvalDepthMargin = 100; ///< Depth scaling margin.
-  bool enableLazyEval = true;    ///< True to enable lazy evaluation.
+  bool enableLazyEval = false;   ///< True to enable lazy evaluation.
 
   // Eval normalization
   int evalScaleBase = 750;       ///< Base scale for centipawn conversion.
@@ -54,6 +55,7 @@ struct UciOptions {
   bool autoSaveTTSnapshots = false;    ///< True to automatically save TT.
   std::string ttSnapshotDir = "tt_snapshots"; ///< Directory for TT snapshots.
   int multiPV = 1;               ///< Number of principal variations to output.
+  int moveOverheadMs = 150;      ///< Buffer for GUI/network latency (ms).
 
   /**
    * @brief Prints all standard options to standard output.

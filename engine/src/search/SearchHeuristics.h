@@ -22,10 +22,10 @@
  */
 struct SearchHeuristics {
   std::array<std::array<Move, 2>, SearchConstants::MAX_PLY> killers_{}; ///< Killer moves for each ply (up to 2 per ply).
-  std::array<std::array<int, 64>, 64> history_{};                       ///< Standard history heuristic [fromSq][toSq].
-  std::array<std::array<Move, 64>, 64> countermove_{};                  ///< Countermove heuristic [fromSq][toSq].
+  std::array<std::array<std::array<int, 64>, 64>, 2> history_{};        ///< Butterfly history heuristic [color][fromSq][toSq].
+  std::array<std::array<Move, 64>, 16> countermove_{};                  ///< Countermove heuristic [prevPiece][prevToSq].
   std::array<std::array<std::array<std::array<int, 64>, 16>, 64>, 16> contHist_{}; ///< Continuation history [prevPiece][prevToSq][piece][toSq].
-  std::array<std::array<int, 64>, 16> captureHist_{};                   ///< Capture history [piece][toSq].
+  std::array<std::array<std::array<int, 7>, 64>, 16> captureHist_{};    ///< Capture history [attackerPiece][toSq][capturedType].
   
   std::array<std::array<int16_t, 16384>, 2> pawnCorrHist_{};            ///< Pawn structure correction history [color][pawnHash].
   std::array<std::array<std::array<int16_t, 16384>, 2>, 2> nonPawnCorrHist_{}; ///< Non-pawn correction history [color][type][nonPawnHash].

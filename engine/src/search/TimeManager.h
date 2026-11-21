@@ -49,6 +49,7 @@ public:
     int64_t optimalTime; ///< Ideal time to use (ms).
     int64_t panicTime;   ///< Below this, enter panic mode.
     TimeControl control; ///< Detected time control type.
+    bool isFixedMoveTime = false; ///< True for fixed 'go movetime'.
   };
 
   /**
@@ -132,6 +133,9 @@ public:
 
   const Config &config() const { return config_; }
   void setConfig(const Config &cfg) { config_ = cfg; }
+  void setMoveOverheadMs(int ms) {
+    config_.moveOverheadMs = std::clamp(ms, 0, 5000);
+  }
 
 private:
   Config config_;

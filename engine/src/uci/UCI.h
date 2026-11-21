@@ -21,11 +21,13 @@
 #include "../search/TT.h"
 #include "../tablebases/Tablebase.h"
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 // Engine constant for versioning
 static constexpr const char *ENGINE_VERSION = "1.0";
@@ -49,8 +51,17 @@ private:
   TranspositionTable tt_;
   std::unique_ptr<PolyglotBook> book_;
 
-  // Threading and Search State
-  std::vector<std::thread> threadPool_;
+  // Persistent Lazy SMP Helper Thread Pool and Shared Search State
+  std::vector<std::thread> helperThreads_;
+  std::mutex helperPoolMutex_;
+  std::condition_variable helperWakeCv_;
+  std::condition_variable helperDoneCv_;
+  uint64_t helperGeneration_ = 0;
+  size_t helperActiveCount_ = 0;
+  bool helperPoolShutdown_ = false;
+  Board helperJobBoard_{};
+  SearchParams helperJobParams_{};
+  std::vector<Negamax *> helperJobWorkers_;
   std::shared_ptr<SearchSharedData> searchData_;
 
   // The active search algorithm
@@ -103,6 +114,9 @@ public:
   
   /** @brief Resizes the transposition table memory block. */
   void resizeHash(size_t mb);
+
+  /** @brief Clears the transposition table safely after stopping active search. */
+  void clearHash();
   
   /** @brief Restarts the search thread pool with the specified number of threads. */
   void updateThreads(int numThreads);
@@ -162,12 +176,18 @@ private:
   
   /** @brief Performs heavy lazy initialization of networks and threads. */
   void initializeEngine();
+
+  /** @brief Ensures the persistent Lazy SMP helper pool has `count` threads. */
+  void ensureHelperPool(size_t count);
+
+  /** @brief Shuts down and joins all persistent helper threads. */
+  void stopHelperPool();
   
   /** @brief Formats an internal centipawn/mate score into a UCI-compliant string. */
   static std::string formatScore(int score);
   
   /** @brief Sends search progress information via 'info' UCI strings. */
-  void sendInfo(int depth, int score, int nodes, int nps,
+  void sendInfo(int depth, int score, uint64_t nodes, uint64_t nps,
                 const std::vector<Move> &pv, const Board &board,
                 int multiPVIndex = 0);
                 

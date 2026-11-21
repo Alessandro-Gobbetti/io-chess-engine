@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 
 MCTS::MCTS(IEvaluator &eval) : evalCtx_(eval) {}
 
@@ -17,6 +18,7 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
   searching_ = true;
   stopFlag_ = false;
   nodes_ = 0;
+  evalCtx_.setRootColor(root.sideToMove());
 
   // Create root node
   root_ = std::make_unique<MCTSNode>();
@@ -57,7 +59,10 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
     }
   }
 
-  maxPlayouts_ = params.nodes > 0 ? params.nodes : 100000;
+  maxPlayouts_ = params.nodes > 0
+                     ? static_cast<int>(std::min<uint64_t>(
+                           params.nodes, std::numeric_limits<int>::max()))
+                     : 100000;
 
   // Main MCTS loop
   int playouts = 0;
@@ -100,11 +105,13 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - startTime)
                            .count();
-        int nps = elapsed > 0 ? static_cast<int>((nodes_ * 1000) / elapsed) : 0;
+        uint64_t nps = elapsed > 0
+                           ? (nodes_.load() * 1000ULL) / static_cast<uint64_t>(elapsed)
+                           : 0ULL;
 
         std::vector<Move> pv;
         pv.push_back(bestChild->move);
-        infoCallback_(1, score, nodes_, nps, pv, 0);
+        infoCallback_(1, score, nodes_.load(), nps, pv, 0);
       }
     }
   }
@@ -144,9 +151,9 @@ void MCTS::expansion(MCTSNode *node, Board &board) {
 }
 
 float MCTS::simulation(Board &board) {
-  // Check for terminal/draw positions first
-  if (board.halfMoveClock() >= 100 || board.isRepetition(1) ||
-      board.isInsufficientMaterial()) {
+  // Check for repetition / insufficient material first, then checkmate/stalemate
+  // before 50-move rule (checkmate takes precedence over 50-move draw).
+  if (board.isRepetition(1) || board.isInsufficientMaterial()) {
     return 0.5f;
   }
 
@@ -154,6 +161,10 @@ float MCTS::simulation(Board &board) {
   MoveGen::generateLegalMoves(moves, board);
   if (moves.empty()) {
     return board.inCheck() ? 0.0f : 0.5f;
+  }
+
+  if (board.halfMoveClock() >= 100) {
+    return 0.5f;
   }
 
   // Evaluate position (centipawns from side-to-move perspective)

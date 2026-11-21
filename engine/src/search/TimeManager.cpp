@@ -50,26 +50,19 @@ TimeManager::TimeControl TimeManager::detectTimeControl(int baseTimeMs,
 
 float TimeManager::getPhaseMultiplier(float phase) const {
   // phase: 0.0 = opening, 1.0 = endgame
-  // Smooth interpolation between phases
-
-  if (phase < 0.15f) {
-    // Opening: spend less time (rely on book/theory)
+  // Continuous piecewise-linear curve with no cliff across boundaries
+  const float p = std::clamp(phase, 0.0f, 1.0f);
+  if (p < 0.15f) {
     return config_.openingMultiplier;
-  } else if (phase < 0.55f) {
-    // Middlegame: critical phase, think hard
-    // Interpolate from opening to peak middlegame
-    float t = (phase - 0.15f) / 0.40f; // 0 to 1 over middlegame
-    float peak = config_.middlegameMultiplier;
-    float start = config_.openingMultiplier;
-    // Bell curve: peak at t=0.5
-    float bellCurve = 1.0f - 4.0f * (t - 0.5f) * (t - 0.5f);
-    return start + (peak - start) * bellCurve;
-  } else {
-    // Endgame: simpler positions
-    float t = (phase - 0.55f) / 0.45f; // 0 to 1 over endgame
-    return config_.middlegameMultiplier +
-           (config_.endgameMultiplier - config_.middlegameMultiplier) * t;
   }
+  if (p < 0.45f) {
+    const float t = (p - 0.15f) / 0.30f;
+    return config_.openingMultiplier +
+           (config_.middlegameMultiplier - config_.openingMultiplier) * t;
+  }
+  const float t = (p - 0.45f) / 0.55f;
+  return config_.middlegameMultiplier +
+         (config_.endgameMultiplier - config_.middlegameMultiplier) * t;
 }
 
 float TimeManager::getEvalMultiplier(float evalCp) const {
@@ -186,6 +179,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     result.optimalTime = available;
     result.panicTime = available / 4;
     result.control = TimeControl::RAPID;
+    result.isFixedMoveTime = true;
     return result;
   }
 
@@ -333,16 +327,14 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
                              ? 20000
                              : 10000; // 20s vs 10s
 
-  // Low time: scale down aggressively
+  // Low time: smooth taper down without a 2x threshold cliff
   if (myTime < lowTimeThreshold) {
     float timeFactor =
         static_cast<float>(myTime) / static_cast<float>(lowTimeThreshold);
-    result.softLimit =
-        static_cast<int64_t>(result.softLimit * timeFactor * 0.5f);
-    result.hardLimit =
-        static_cast<int64_t>(result.hardLimit * timeFactor * 0.5f);
-    result.optimalTime =
-        static_cast<int64_t>(result.optimalTime * timeFactor * 0.5f);
+    float scale = 0.5f + 0.5f * timeFactor;
+    result.softLimit = static_cast<int64_t>(result.softLimit * scale);
+    result.hardLimit = static_cast<int64_t>(result.hardLimit * scale);
+    result.optimalTime = static_cast<int64_t>(result.optimalTime * scale);
   }
 
   // Panic mode: < 3 seconds

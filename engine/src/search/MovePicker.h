@@ -46,8 +46,8 @@ private:
   Move countermove_; ///< Countermove heuristic response to the opponent's previous move.
   
   const std::array<std::array<Move, 2>, SearchConstants::MAX_PLY> *killers_; ///< Pointer to global killer heuristic table.
-  const std::array<std::array<int, 64>, 64> *history_;                       ///< Pointer to global history heuristic table.
-  const std::array<std::array<int, 64>, 16> *captureHist_;                   ///< Pointer to global capture history table.
+  const std::array<std::array<std::array<int, 64>, 64>, 2> *history_;        ///< Pointer to global history heuristic table [stm][from][to].
+  const std::array<std::array<std::array<int, 7>, 64>, 16> *captureHist_;    ///< Pointer to global capture history table [attacker][to][capturedType].
   
   int ply_;          ///< Current distance from root.
   int threadId_;     ///< Thread ID for diversified move ordering in Lazy SMP.
@@ -91,8 +91,8 @@ public:
   MovePicker(
       const Movelist &moves, Move ttMove,
       const std::array<std::array<Move, 2>, SearchConstants::MAX_PLY> *killers,
-      const std::array<std::array<int, 64>, 64> *history,
-      const std::array<std::array<int, 64>, 16> *captureHist,
+      const std::array<std::array<std::array<int, 64>, 64>, 2> *history,
+      const std::array<std::array<std::array<int, 7>, 64>, 16> *captureHist,
       std::array<Move, MAX_MOVES> &captures,
       std::array<int, MAX_MOVES> &captureScores,
       std::array<Move, MAX_MOVES> &quiets,

@@ -96,6 +96,7 @@ private:
   mutable std::array<std::array<uint16_t, 2>, SearchConstants::MAX_PLY> cachedNonPawnKey_{};
   
   int currentIter_ = 0; ///< The current depth iteration in Iterative Deepening.
+  bool prepared_ = false; ///< True if prepareSearch() already initialized this search.
 
   std::vector<Move> searchMoves_; ///< Restricts the search to only these root moves (used for 'searchmoves' command).
   std::vector<Move> excludedRootMoves_; ///< Root moves already searched for higher-ranked PVs at current depth.
@@ -116,6 +117,17 @@ public:
   Negamax(IEvaluator &eval, TranspositionTable &table,
           std::shared_ptr<SearchSharedData> shared, bool isMainThread,
           int threadId = 0);
+
+  /**
+   * @brief Initializes main-thread shared search state, TT generation, time
+   * allocation, and root terminal/tablebase probes prior to spawning helpers.
+   *
+   * @param root The root board position.
+   * @param params The search constraints.
+   * @param immediateMove Set to the move to play if search concludes immediately.
+   * @return True if search already concluded (immediateMove populated), false otherwise.
+   */
+  bool prepareSearch(Board &root, const SearchParams &params, Move &immediateMove);
 
   Move startSearch(Board &root, const SearchParams &params) override;
   
@@ -145,6 +157,22 @@ public:
    * @brief Completely zeroes all persistent heuristics (for ucinewgame).
    */
   void resetHeuristics();
+
+  /**
+   * @brief Static Exchange Evaluation (SEE) for a move.
+   *
+   * Evaluates the material consequence of a sequence of captures on a single square.
+   *
+   * @param board The board state.
+   * @param move The capture move to evaluate.
+   * @return The material gain/loss score.
+   */
+  int see(const Board &board, Move move) const;
+
+  /**
+   * @brief Threshold Static Exchange Evaluation (returns true iff SEE(move) >= threshold).
+   */
+  bool seeGe(const Board &board, Move move, int threshold) const;
 
 private:
   /**
@@ -196,18 +224,13 @@ private:
    */
   void updateHistory(const Board& board, Move move, int bonus, int ply);
 
-  friend class MovePicker; ///< MovePicker requires access to heuristics.
-
   /**
-   * @brief Static Exchange Evaluation (SEE) for a move.
-   * 
-   * Evaluates the material consequence of a sequence of captures on a single square.
-   * 
-   * @param board The board state.
-   * @param move The capture move to evaluate.
-   * @return The material gain/loss score.
+   * @brief Returns combined quiet history score (butterfly + 1/2/4-ply continuation).
    */
-  int see(const Board &board, Move move) const;
+  int getQuietHistory(const Board &board, Move move, Piece movingPiece,
+                      int ply) const;
+
+  friend class MovePicker; ///< MovePicker requires access to heuristics.
 
   /**
    * @brief Returns the base material value of a piece type for SEE calculations.

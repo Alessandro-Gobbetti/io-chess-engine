@@ -46,6 +46,8 @@ struct SearchSharedData {
   std::atomic<int64_t> softLimit{0};   ///< Soft time limit in milliseconds.
   std::atomic<int64_t> hardLimit{0};   ///< Hard time limit in milliseconds.
   std::atomic<bool> isPonder{false};   ///< True if currently in ponder mode (waiting for ponderhit or stop).
+  std::atomic<uint64_t> maxNodes{0};   ///< Node limit across search (0 = unlimited).
+  int moveOverheadMs = 150;            ///< Move overhead margin in milliseconds.
 
   /**
    * @struct SearchConfig
@@ -131,7 +133,8 @@ struct SearchParams {
   int binc = 0;      ///< Black increment per move in ms.
   int movestogo = 0; ///< Moves until next time control.
   int depth = SearchConstants::DEFAULT_DEPTH; ///< Target depth limit.
-  int nodes = 0;     ///< Node limit (0 = unlimited).
+  uint64_t nodes = 0; ///< Node limit (0 = unlimited).
+  int mate = 0;       ///< Search for mate in N moves (0 = disabled).
   int movetime = 0;  ///< Fixed time per move in ms.
   bool infinite = false; ///< True if search should run until explicitly stopped.
   bool ponder = false;   ///< True if thinking during the opponent's time (wait for ponderhit/stop).
@@ -144,8 +147,8 @@ struct SearchParams {
  * @typedef InfoCallback
  * @brief Callback function type for sending UCI 'info' updates during search.
  */
-using InfoCallback = std::function<void(int depth, int score, int nodes,
-                                        int nps, const std::vector<Move> &pv,
+using InfoCallback = std::function<void(int depth, int score, uint64_t nodes,
+                                        uint64_t nps, const std::vector<Move> &pv,
                                         int multiPVIndex)>;
 
 /**
