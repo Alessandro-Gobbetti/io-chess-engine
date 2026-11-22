@@ -16,7 +16,6 @@ MCTS::MCTS(IEvaluator &eval) : evalCtx_(eval) {}
 
 Move MCTS::startSearch(Board &root, const SearchParams &params) {
   searching_ = true;
-  stopFlag_ = false;
   nodes_ = 0;
   evalCtx_.setRootColor(root.sideToMove());
 
@@ -24,21 +23,37 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
   root_ = std::make_unique<MCTSNode>();
   root_->expanded = true;
 
-  // Expand root with all legal moves
+  // Expand root with legal moves (respecting searchMoves if provided)
   Movelist moves;
   MoveGen::generateLegalMoves(moves, root);
+  if (!params.searchMoves.empty()) {
+    Movelist filtered;
+    for (const Move &m : moves) {
+      for (const Move &sm : params.searchMoves) {
+        if (m == sm) {
+          filtered.add(m);
+          break;
+        }
+      }
+    }
+    if (!filtered.empty()) {
+      moves = filtered;
+    }
+  }
 
   if (moves.size() == 0) {
+    root_.reset();
     searching_ = false;
     return Move(Move::NO_MOVE); // No legal moves
   }
 
-  if (moves.size() == 1) {
+  if (moves.size() == 1 && !params.infinite && !params.ponder) {
+    root_.reset();
     searching_ = false;
     return moves[0]; // Only one move
   }
 
-  // Create children for all legal moves
+  // Create children for root candidate moves
   for (const Move &move : moves) {
     root_->children.push_back(std::make_unique<MCTSNode>(move, root_.get()));
   }
@@ -54,19 +69,21 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
       int movesToGo = params.movestogo > 0 ? params.movestogo : 25;
       timeLimit = std::max<int64_t>(10, (myTime / movesToGo) + (myInc / 2) - 20);
       timeLimit = std::min<int64_t>(timeLimit, std::max<int64_t>(10, myTime - 50));
-    } else {
-      timeLimit = 5000; // Default 5 seconds when no clock parameters provided
+    } else if (params.nodes == 0) {
+      timeLimit = 5000; // Default 5 seconds when no clock or node limit provided
     }
   }
 
-  maxPlayouts_ = params.nodes > 0
-                     ? static_cast<int>(std::min<uint64_t>(
-                           params.nodes, std::numeric_limits<int>::max()))
-                     : 100000;
+  const uint64_t playoutLimit =
+      params.nodes > 0
+          ? params.nodes
+          : ((params.infinite || params.ponder || timeLimit > 0)
+                 ? std::numeric_limits<uint64_t>::max()
+                 : static_cast<uint64_t>(maxPlayouts_));
 
   // Main MCTS loop
-  int playouts = 0;
-  while (!stopFlag_ && playouts < maxPlayouts_) {
+  uint64_t playouts = 0;
+  while (!stopFlag_ && playouts < playoutLimit) {
     // Check time
     if (timeLimit > 0) {
       auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -120,24 +137,48 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
   MCTSNode *bestChild = selectBestChild(root_.get());
   Move bestMove = bestChild ? bestChild->move : moves[0];
 
+  if (infoCallback_) {
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - startTime)
+                       .count();
+    uint64_t nps = elapsed > 0
+                       ? (nodes_.load() * 1000ULL) / static_cast<uint64_t>(elapsed)
+                       : 0ULL;
+    int score = 0;
+    if (bestChild && bestChild->visits > 0) {
+      float winProb = std::clamp(bestChild->meanValue(), 0.001f, 0.999f);
+      score = static_cast<int>(-271.58f * std::log((1.0f / winProb) - 1.0f));
+    }
+    infoCallback_(1, score, nodes_.load(), nps, {bestMove}, 0);
+  }
+
+  root_.reset();
   searching_ = false;
   return bestMove;
 }
 
 MCTSNode *MCTS::selection(MCTSNode *node, Board &board) {
-  while (node->expanded && !node->children.empty()) {
-    node = selectUCBChild(node);
+  while (node && node->expanded && !node->children.empty()) {
+    MCTSNode *next = selectUCBChild(node);
+    if (!next)
+      break;
+    node = next;
     board.makeMove(node->move);
   }
   return node;
 }
 
 void MCTS::expansion(MCTSNode *node, Board &board) {
+  if (board.isRepetition(2) || board.isInsufficientMaterial()) {
+    node->expanded = true;
+    return;
+  }
+
   Movelist moves;
   MoveGen::generateLegalMoves(moves, board);
 
-  // Terminal node (checkmate or stalemate)
-  if (moves.size() == 0) {
+  // Terminal node (checkmate, stalemate, or 50-move draw when not checkmated)
+  if (moves.size() == 0 || board.halfMoveClock() >= 100) {
     node->expanded = true;
     return;
   }
@@ -153,7 +194,7 @@ void MCTS::expansion(MCTSNode *node, Board &board) {
 float MCTS::simulation(Board &board) {
   // Check for repetition / insufficient material first, then checkmate/stalemate
   // before 50-move rule (checkmate takes precedence over 50-move draw).
-  if (board.isRepetition(1) || board.isInsufficientMaterial()) {
+  if (board.isRepetition(2) || board.isInsufficientMaterial()) {
     return 0.5f;
   }
 
@@ -171,7 +212,8 @@ float MCTS::simulation(Board &board) {
   float evalCp = evalCtx_.evaluate(board);
 
   // Convert centipawns to win probability in [0, 1] using logistic sigmoid
-  float value = 1.0f / (1.0f + std::exp(-evalCp / 271.58f));
+  const float x = std::clamp(-evalCp / 271.58f, -40.0f, 40.0f);
+  float value = 1.0f / (1.0f + std::exp(x));
   return std::clamp(value, 0.0f, 1.0f);
 }
 

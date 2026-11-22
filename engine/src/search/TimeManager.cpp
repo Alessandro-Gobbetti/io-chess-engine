@@ -17,16 +17,16 @@ using chess::Color;
 // Time Control Detection
 // =============================================================================
 
-TimeManager::TimeControl TimeManager::detectTimeControl(int baseTimeMs,
-                                                        int incrementMs) const {
+TimeManager::TimeControl TimeManager::detectTimeControl(int64_t baseTimeMs,
+                                                        int64_t incrementMs) const {
   // Correspondence: > 1 hour base with no/tiny increment
   if (baseTimeMs > 3600000 && incrementMs < 5000) {
     return TimeControl::CORRESPONDENCE;
   }
 
-  // Consider effective time per move with increment
+  // Consider effective time per move with increment (64-bit prevents overflow)
   // For a 40-move game: effectiveTime = base + 40 * increment
-  int effectiveTime = baseTimeMs + 40 * incrementMs;
+  int64_t effectiveTime = baseTimeMs + 40 * incrementMs;
 
   // Bullet: < 2 minutes effective
   if (effectiveTime < 120000) {
@@ -116,9 +116,9 @@ float TimeManager::getControlMultiplier(TimeControl control) const {
 
 int TimeManager::estimateMovesRemaining(int moveNumber, float phase,
                                         int movestogo) const {
-  // If movestogo is specified, use it (add buffer)
+  // If movestogo is specified, use it with a small buffer
   if (movestogo > 0) {
-    return movestogo + 2;
+    return movestogo + (movestogo > 4 ? 2 : 1);
   }
 
   // Estimate based on phase and move number
@@ -186,11 +186,11 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   // Get our time and increment
   // =============================================
-  int myTime = (side == Color::WHITE) ? params.wtime : params.btime;
-  int myInc = (side == Color::WHITE) ? params.winc : params.binc;
+  int64_t myTime = (side == Color::WHITE) ? params.wtime : params.btime;
+  int64_t myInc = (side == Color::WHITE) ? params.winc : params.binc;
 
-  // No time control (depth/nodes only)
-  if (myTime <= 0 && myInc <= 0) {
+  // No time control (depth/nodes/unclocked search)
+  if (!params.hasTime && myInc <= 0) {
     result.softLimit = 0;
     result.hardLimit = 0;
     result.optimalTime = 0;
@@ -199,9 +199,19 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     return result;
   }
 
-  // Only increment, no base time
+  // Clock explicitly at <= 0ms: emergency instant move
+  if (params.hasTime && myTime <= 0) {
+    result.softLimit = 1;
+    result.hardLimit = 1;
+    result.optimalTime = 1;
+    result.panicTime = 1;
+    result.control = TimeControl::BULLET;
+    return result;
+  }
+
+  // Increment-only (no clock specified)
   if (myTime <= 0) {
-    myTime = myInc * 15; // Assume ~15 moves worth
+    myTime = myInc;
   }
 
   // Detect time control
@@ -221,11 +231,9 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   }
 
   // =============================================
-  // Calculate available time
+  // Calculate available time (never exceed remaining clock minus overhead)
   // =============================================
-  int64_t availableTime =
-      std::max(static_cast<int64_t>(config_.minTimeMs),
-               static_cast<int64_t>(myTime - config_.moveOverheadMs));
+  int64_t availableTime = std::max<int64_t>(1, myTime - config_.moveOverheadMs);
 
   // =============================================
   // Estimate moves remaining
@@ -240,27 +248,19 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
 
   // =============================================
   // Increment contribution
-  // Smart increment handling:
-  // - In early game, save more increment for later
-  // - In late game, use more increment
-  // - Never rely on increment too much in bullet
   // =============================================
   float incUsage = config_.incrementUsage;
 
-  // Adjust based on time control
   if (result.control == TimeControl::BULLET) {
-    incUsage *= 0.6f; // More conservative in bullet
+    incUsage *= 0.85f;
   } else if (result.control == TimeControl::CLASSICAL) {
-    incUsage *= 1.1f; // Can use more in classical
+    incUsage *= 1.1f;
   }
 
-  // Adjust based on moves played
   if (moveNumber < config_.minMovesForIncrement) {
-    // Early game: save increment
-    incUsage *= 0.5f;
+    incUsage *= 0.7f;
   } else if (moveNumber > 40) {
-    // Late game: use more increment
-    incUsage = std::min(0.9f, incUsage * 1.3f);
+    incUsage = std::min(0.95f, incUsage * 1.25f);
   }
 
   int64_t incBonus = static_cast<int64_t>(myInc * incUsage);
@@ -270,11 +270,15 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   float phaseMultiplier = getPhaseMultiplier(phase);
   float evalMultiplier = getEvalMultiplier(evalCp);
-  float controlMultiplier = getControlMultiplier(result.control);
+  float controlMultiplier =
+      (params.movestogo > 0) ? 1.0f : getControlMultiplier(result.control);
 
-  // Combined multiplier (cap to avoid extremes)
   float totalMultiplier = phaseMultiplier * evalMultiplier * controlMultiplier;
-  totalMultiplier = std::clamp(totalMultiplier, 0.3f, 2.5f);
+  if (params.movestogo > 0 && params.movestogo <= 3) {
+    totalMultiplier = std::clamp(totalMultiplier, 0.90f, 1.50f);
+  } else {
+    totalMultiplier = std::clamp(totalMultiplier, 0.3f, 2.5f);
+  }
 
   // =============================================
   // Calculate optimal time
@@ -285,25 +289,17 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   // Calculate limits
   // =============================================
-
-  // Max time: never use more than 15% of remaining time
-  int64_t maxTime = availableTime * 15 / 100;
-
-  // In bullet, be more conservative
-  if (result.control == TimeControl::BULLET) {
-    maxTime = availableTime * 10 / 100;
-  }
-
-  // CRITICAL: Zero-increment games need extra caution
-  // No increment means no recovery - be very conservative
-  if (myInc == 0) {
-    if (result.control == TimeControl::BULLET) {
-      // 0-increment bullet: max 5% of remaining time
-      maxTime = std::min(maxTime, availableTime * 5 / 100);
-    } else {
-      // 0-increment blitz/rapid: max 7% of remaining time
-      maxTime = std::min(maxTime, availableTime * 7 / 100);
-    }
+  int64_t maxTime = availableTime;
+  if (params.movestogo > 0) {
+    maxTime = std::max<int64_t>(1, (availableTime * 80) / 100);
+  } else if (myInc > 0) {
+    const int64_t pct = (result.control == TimeControl::BULLET) ? 12 : 18;
+    maxTime = std::min<int64_t>(
+        (availableTime * 60) / 100,
+        (availableTime * pct) / 100 + static_cast<int64_t>(myInc * 0.85f));
+  } else {
+    const int64_t pct = (result.control == TimeControl::BULLET) ? 6 : 9;
+    maxTime = (availableTime * pct) / 100;
   }
 
   result.optimalTime = std::min(result.optimalTime, maxTime);
@@ -311,7 +307,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // Soft limit: 70% of optimal (normal stopping point)
   result.softLimit = (result.optimalTime * 70) / 100;
 
-  // Hard limit: 2x soft but capped at max
+  // Hard limit: 2x soft capped at maxTime
   result.hardLimit = std::min(result.softLimit * 2, maxTime);
   result.hardLimit = std::max(result.hardLimit, result.softLimit);
 
@@ -321,13 +317,10 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   // Low time adjustments
   // =============================================
-
-  // In bullet with no increment, start scaling earlier
   int lowTimeThreshold = (myInc == 0 && result.control == TimeControl::BULLET)
                              ? 20000
-                             : 10000; // 20s vs 10s
+                             : 10000;
 
-  // Low time: smooth taper down without a 2x threshold cliff
   if (myTime < lowTimeThreshold) {
     float timeFactor =
         static_cast<float>(myTime) / static_cast<float>(lowTimeThreshold);
@@ -335,26 +328,44 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     result.softLimit = static_cast<int64_t>(result.softLimit * scale);
     result.hardLimit = static_cast<int64_t>(result.hardLimit * scale);
     result.optimalTime = static_cast<int64_t>(result.optimalTime * scale);
+
+    if (myInc > 0 && availableTime > myInc) {
+      const int64_t incFloor = std::min<int64_t>(
+          availableTime / 2, static_cast<int64_t>(myInc * 0.75f));
+      result.softLimit = std::max(result.softLimit, incFloor);
+      const int64_t incHard = std::min<int64_t>(
+          (availableTime * 70) / 100,
+          std::max((result.softLimit * 3) / 2, myInc));
+      result.hardLimit = std::max(result.hardLimit, incHard);
+      result.optimalTime = std::max(result.optimalTime, result.softLimit);
+    }
   }
 
   // Panic mode: < 3 seconds
   if (myTime < config_.panicThresholdMs) {
-    result.softLimit = std::min(result.softLimit, availableTime / 25);
-    result.hardLimit = std::min(result.hardLimit, availableTime / 12);
+    const int64_t panicSoft =
+        availableTime / 25 + (myInc > 0 ? myInc / 3 : 0);
+    const int64_t panicHard =
+        availableTime / 12 + (myInc > 0 ? myInc / 2 : 0);
+    result.softLimit = std::min(result.softLimit, panicSoft);
+    result.hardLimit = std::min(result.hardLimit, panicHard);
   }
 
-  // Ultra panic: < 1 second
+  // Ultra panic: < 1 second (strictly tightening, never increasing)
   if (myTime < config_.ultraPanicMs) {
-    result.softLimit = std::max(static_cast<int64_t>(15), availableTime / 50);
-    result.hardLimit = std::max(static_cast<int64_t>(30), availableTime / 25);
+    result.softLimit =
+        std::min(result.softLimit, std::max<int64_t>(1, availableTime / 35));
+    result.hardLimit =
+        std::min(result.hardLimit, std::max<int64_t>(1, availableTime / 18));
   }
 
-  // Ensure minimums
-  result.softLimit =
-      std::max(result.softLimit, static_cast<int64_t>(config_.minTimeMs));
-  result.hardLimit =
-      std::max(result.hardLimit, result.softLimit + config_.minTimeMs);
-  result.optimalTime = std::max(result.optimalTime, result.softLimit);
+  // Enforce safe bounds: never exceed availableTime
+  const int64_t safeMin = std::min<int64_t>(config_.minTimeMs, availableTime);
+  result.softLimit = std::clamp(result.softLimit, safeMin, availableTime);
+  result.hardLimit = std::clamp(std::max(result.hardLimit, result.softLimit),
+                                safeMin, availableTime);
+  result.optimalTime = std::clamp(
+      std::max(result.optimalTime, result.softLimit), safeMin, availableTime);
 
   return result;
 }
@@ -416,14 +427,12 @@ bool TimeManager::shouldStop(int64_t elapsed, int depth, int bestMoveChanges,
     return true;
   }
 
-  // // At depth 6+, check if we have enough time for next iteration
-  // // Assume next iteration takes 2-3x current time
-  // if (depth >= 6 && elapsed > 0) {
-  //   int64_t estimatedNextIteration = elapsed * 2;
-  //   if (elapsed + estimatedNextIteration > allocation.hardLimit) {
-  //     return true;
-  //   }
-  // }
+  // Avoid starting another iteration that is likely to burn through hardLimit
+  if (!allocation.isFixedMoveTime && depth >= 6 && elapsed > 0 &&
+      elapsed >= (adjustedSoftLimit * 65) / 100 &&
+      elapsed * 3 > allocation.hardLimit) {
+    return true;
+  }
 
   return false;
 }

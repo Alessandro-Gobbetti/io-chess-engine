@@ -298,10 +298,20 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
       // shallow non-EXACT stores (e.g., qsearch transpositions).
       uint8_t oldDepth = TTEntry::getDepth(d);
       uint8_t oldAge = TTEntry::getAge(d);
+      Bound oldBoundRaw = TTEntry::getBound(d);
+      Bound oldBound =
+          static_cast<Bound>(static_cast<uint8_t>(oldBoundRaw) & 0x3);
       Bound newBound =
           static_cast<Bound>(static_cast<uint8_t>(bound) & 0x3);
-      if (depth < static_cast<int>(oldDepth) && ageDiff(oldAge) == 0 &&
-          newBound != Bound::EXACT) {
+      if ((depth < static_cast<int>(oldDepth) ||
+           (depth == static_cast<int>(oldDepth) && oldBound == Bound::EXACT)) &&
+          ageDiff(oldAge) == 0 && newBound != Bound::EXACT) {
+        if (TTEntry::getMove(d) == 0 && bestMove.move() != 0) {
+          cluster.entries[i].save(key, TTEntry::getScore(d),
+                                  TTEntry::getStaticEval(d), oldDepth,
+                                  oldBoundRaw, static_cast<uint16_t>(bestMove.move()),
+                                  oldAge);
+        }
         return;
       }
 
@@ -316,28 +326,35 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
       break;
     }
 
-    // Calculate replaceability score: prefer replacing shallow/stale entries
+    // Calculate replaceability score: prefer empty slots, then shallow/stale entries
     d = __atomic_load_n(&cluster.entries[i].data, __ATOMIC_RELAXED);
-    uint8_t entryAge = TTEntry::getAge(d);
-    uint8_t entryDepth = TTEntry::getDepth(d);
-
-    int ageDelta = ageDiff(entryAge);
-    int priority =
-        static_cast<int>(entryDepth) - (ageDelta * 4); // Stale = lower priority
-
-    // Bonus for EXACT entries (more valuable)
     Bound storedBound = TTEntry::getBound(d);
-    if (storedBound == Bound::EXACT)
-      priority += 4;
+    Bound storedBoundBase =
+        static_cast<Bound>(static_cast<uint8_t>(storedBound) & 0x3);
+    int priority;
+    if (d == 0 || storedBoundBase == Bound::NONE) {
+      priority = -100000;
+    } else {
+      uint8_t entryAge = TTEntry::getAge(d);
+      uint8_t entryDepth = TTEntry::getDepth(d);
 
-    // Penalty for LAZY entries (less valuable than real search)
-    if (static_cast<uint8_t>(storedBound) &
-        static_cast<uint8_t>(Bound::LAZY_MASK))
-      priority -= 10;
+      int ageDelta = ageDiff(entryAge);
+      priority =
+          static_cast<int>(entryDepth) - (ageDelta * 4); // Stale = lower priority
 
-    // Bonus for having a move (valuable for ordering)
-    if (TTEntry::getMove(d) != 0)
-      priority += 2;
+      // Bonus for EXACT entries (more valuable)
+      if (storedBoundBase == Bound::EXACT)
+        priority += 4;
+
+      // Penalty for LAZY entries (less valuable than real search)
+      if (static_cast<uint8_t>(storedBound) &
+          static_cast<uint8_t>(Bound::LAZY_MASK))
+        priority -= 10;
+
+      // Bonus for having a move (valuable for ordering)
+      if (TTEntry::getMove(d) != 0)
+        priority += 2;
+    }
 
     if (priority < minPriority) {
       minPriority = priority;

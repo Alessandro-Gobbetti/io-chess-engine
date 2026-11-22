@@ -31,19 +31,14 @@ struct UciOptions {
   bool chess960 = false;         ///< True if playing Chess960 (Fischer Random).
   bool ponder = true;            ///< True if pondering is enabled by GUI.
   float aggression = 0.0f;       ///< Playstyle aggression modifier.
-  
-  // Lazy Eval options
-  int lazyEvalMaxDepth = 6;      ///< Maximum depth to use lazy eval.
-  int lazyEvalBaseMargin = 500;  ///< Static evaluation margin.
-  int lazyEvalDepthMargin = 100; ///< Depth scaling margin.
-  bool enableLazyEval = false;   ///< True to enable lazy evaluation.
 
   // Eval normalization
   int evalScaleBase = 750;       ///< Base scale for centipawn conversion.
   int evalScaleWeight = 25;      ///< Weight scalar for evaluation.
   bool enableEvalNormalization = true; ///< Normalizes scores.
-  int nativeRebuildEveryNEvals = 1024; ///< Incremental MoE rebuild interval.
+  int nativeRebuildEveryNEvals = 10000; ///< Incremental MoE rebuild interval.
   int syzygyProbeDepth = 5;            ///< Minimum search depth to probe Syzygy tablebases in-tree.
+  bool useHybridFP16 = false;          ///< Use FP16 SIMD + FP32 accumulators (M2) when supported.
 
   SearchSharedData::SearchConfig searchConfig; ///< Search-specific heuristics configuration.
   

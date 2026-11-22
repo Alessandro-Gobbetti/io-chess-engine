@@ -67,8 +67,9 @@ static void fill_input_impl(const chess::Board &board, ChessInput &out) {
   using enum FeatureExtractor::GlobalIndices;
 
   // CLEAR MEMORY (Fastest way to init)
-  // We only zero the sparse/dense parts. Globals are overwritten.
+  // Zero both layers and globals so no trailing global slot (e.g. [15]) is uninitialized.
   std::memset(&out.layers, 0, sizeof(out.layers));
+  std::memset(&out.global, 0, sizeof(out.global));
 
   // Perspective Setup
   constexpr chess::Color US_COLOR = static_cast<chess::Color>(US);

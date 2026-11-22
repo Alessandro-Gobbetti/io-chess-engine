@@ -21,27 +21,42 @@ static int maxPieces_ = 0;
 static std::mutex tbRootMutex_;
 
 bool init(const std::string &path) {
-  if (path.empty()) {
-    std::cout << "info string TB: no path specified" << std::endl;
+  std::lock_guard<std::mutex> lock(tbRootMutex_);
+  if (path.empty() || path == "<empty>") {
+    tb_free();
+    initialized_ = false;
+    maxPieces_ = 0;
+    std::cout << "info string TB: disabled (empty path)" << std::endl;
     return false;
   }
 
   // Initialize Fathom
   bool success = tb_init(path.c_str());
 
-  if (success) {
+  if (success && TB_LARGEST > 0) {
     maxPieces_ = TB_LARGEST;
     initialized_ = true;
     std::cout << "info string TB: initialized with " << maxPieces_
               << " piece tables from " << path << std::endl;
+    return true;
   } else {
+    tb_free();
     std::cout << "info string TB: failed to initialize from " << path
               << std::endl;
     initialized_ = false;
     maxPieces_ = 0;
+    return false;
   }
+}
 
-  return success;
+void free() {
+  std::lock_guard<std::mutex> lock(tbRootMutex_);
+  if (initialized_) {
+    tb_free();
+    initialized_ = false;
+    maxPieces_ = 0;
+    std::cout << "info string TB: freed tablebases" << std::endl;
+  }
 }
 
 static WDL fathomWdlToEnum(unsigned wdl_raw) {
@@ -97,12 +112,6 @@ static Move fathomResultToMove(unsigned res, const Board &board) {
                   board.enpassantSq() != Square::underlying::NO_SQ &&
                   toSq == board.enpassantSq())) {
     return Move::make<Move::ENPASSANT>(fromSq, toSq);
-  }
-
-  if (movingPiece.type() == PieceType::KING &&
-      std::abs(static_cast<int>(fromSq.file()) -
-               static_cast<int>(toSq.file())) > 1) {
-    return Move::make<Move::CASTLING>(fromSq, toSq);
   }
 
   return Move::make(fromSq, toSq);

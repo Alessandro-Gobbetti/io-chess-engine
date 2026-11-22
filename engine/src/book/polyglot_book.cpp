@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <vector>
 
 // Helper for endian swap
 #if defined(_MSC_VER)
@@ -40,30 +41,24 @@ PolyglotBook::PolyglotBook(const std::string &book_path)
 PolyglotBook::~PolyglotBook() {}
 
 bool PolyglotBook::load() {
+  entry_count_ = 0;
   std::ifstream stream(book_path_, std::ios::binary | std::ios::ate);
   if (!stream) {
-    std::cerr << "info string Could not open book file: " << book_path_
+    std::cout << "info string Could not open book file: " << book_path_
               << std::endl;
     return false;
   }
 
   std::streamsize size = stream.tellg();
-  stream.seekg(0, std::ios::beg);
-
-  if (size % sizeof(PolyglotEntry) != 0) {
-    std::cerr << "info string Book file has invalid size." << std::endl;
+  if (size <= 0 ||
+      (static_cast<uint64_t>(size) % sizeof(PolyglotEntry)) != 0) {
+    std::cout << "info string Book file has invalid size." << std::endl;
     return false;
   }
 
-  entries_.resize(size / sizeof(PolyglotEntry));
-  if (!stream.read(reinterpret_cast<char *>(entries_.data()), size)) {
-    std::cerr << "info string Failed to read book file." << std::endl;
-    entries_.clear();
-    return false;
-  }
-
-  std::cout << "info string Loaded opening book with " << entries_.size()
-            << " entries." << std::endl;
+  entry_count_ = static_cast<uint64_t>(size) / sizeof(PolyglotEntry);
+  std::cout << "info string Loaded opening book with " << entry_count_
+            << " entries (disk binary search)." << std::endl;
   return true;
 }
 
@@ -157,6 +152,8 @@ chess::Move PolyglotBook::polyglot_to_move(uint16_t poly_move,
     case 4:
       prom = PieceType::QUEEN;
       break;
+    default:
+      return Move::NULL_MOVE;
     }
   }
 
@@ -183,21 +180,50 @@ chess::Move PolyglotBook::polyglot_to_move(uint16_t poly_move,
 
 chess::Move PolyglotBook::probe(const chess::Board &board,
                                 const std::string &bookName) {
-  if (entries_.empty()) {
+  if (entry_count_ == 0) {
+    return chess::Move::NULL_MOVE;
+  }
+
+  std::ifstream stream(book_path_, std::ios::binary);
+  if (!stream) {
     return chess::Move::NULL_MOVE;
   }
 
   uint64_t key = compute_polyglot_key(board);
 
-  auto it = std::lower_bound(entries_.begin(), entries_.end(), key,
-                             [](const PolyglotEntry &entry, uint64_t k) {
-                               return bswap_64(entry.key) < k;
-                             });
+  // Binary search [0, entry_count_) on disk for the first entry >= key
+  uint64_t lo = 0;
+  uint64_t hi = entry_count_;
+  PolyglotEntry entry{};
+  while (lo < hi) {
+    const uint64_t mid = lo + (hi - lo) / 2;
+    stream.seekg(static_cast<std::streamoff>(mid * sizeof(PolyglotEntry)),
+                 std::ios::beg);
+    if (!stream.read(reinterpret_cast<char *>(&entry), sizeof(PolyglotEntry))) {
+      return chess::Move::NULL_MOVE;
+    }
+    if (bswap_64(entry.key) < key) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
 
+  if (lo >= entry_count_) {
+    return chess::Move::NULL_MOVE;
+  }
+
+  stream.seekg(static_cast<std::streamoff>(lo * sizeof(PolyglotEntry)),
+               std::ios::beg);
   std::vector<PolyglotEntry> matches;
-  while (it != entries_.end() && bswap_64(it->key) == key) {
-    matches.push_back(*it);
-    it++;
+  for (uint64_t idx = lo; idx < entry_count_; ++idx) {
+    if (!stream.read(reinterpret_cast<char *>(&entry), sizeof(PolyglotEntry))) {
+      break;
+    }
+    if (bswap_64(entry.key) != key) {
+      break;
+    }
+    matches.push_back(entry);
   }
 
   if (matches.empty()) {
@@ -212,10 +238,14 @@ chess::Move PolyglotBook::probe(const chess::Board &board,
   std::vector<Candidate> candidates;
   candidates.reserve(matches.size());
   size_t invalidCount = 0;
-  for (const auto &entry : matches) {
-    const chess::Move move = polyglot_to_move(bswap_16(entry.move), board);
+  for (const auto &mEntry : matches) {
+    const uint16_t w = bswap_16(mEntry.weight);
+    if (w == 0) {
+      continue;
+    }
+    const chess::Move move = polyglot_to_move(bswap_16(mEntry.move), board);
     if (move != chess::Move::NULL_MOVE) {
-      candidates.push_back({move, bswap_16(entry.weight)});
+      candidates.push_back({move, w});
     } else {
       ++invalidCount;
     }
@@ -242,27 +272,21 @@ chess::Move PolyglotBook::probe(const chess::Board &board,
   }
   std::cout << std::endl;
 
-  // Weighted random selection
-  uint32_t total_weight = 0;
+  // Weighted random selection (weight == 0 entries already skipped above)
+  uint64_t total_weight = 0;
   for (const auto &candidate : candidates) {
     total_weight += candidate.weight;
+  }
+  if (total_weight == 0) {
+    return chess::Move::NULL_MOVE;
   }
 
   static thread_local std::mt19937 rng(std::random_device{}());
 
-  if (total_weight == 0) {
-    std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
-    chess::Move move = candidates[dist(rng)].move;
-    std::cout << "info string " << bookName
-              << " selected: " << chess::uci::moveToUci(move)
-              << " (uniform, zero weights)" << std::endl;
-    return move;
-  }
+  std::uniform_int_distribution<uint64_t> dist(0, total_weight - 1);
+  uint64_t pick = dist(rng);
 
-  std::uniform_int_distribution<uint32_t> dist(0, total_weight - 1);
-  uint32_t pick = dist(rng);
-
-  uint32_t current_sum = 0;
+  uint64_t current_sum = 0;
   for (const auto &candidate : candidates) {
     current_sum += candidate.weight;
     if (current_sum > pick) {

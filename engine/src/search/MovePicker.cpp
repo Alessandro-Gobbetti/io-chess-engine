@@ -17,10 +17,20 @@
 using namespace SearchConstants;
 using namespace MoveOrderConstants;
 
+static constexpr int MVV_LVA_VALUES[7] = {
+    100,   // PAWN
+    320,   // KNIGHT
+    330,   // BISHOP
+    500,   // ROOK
+    900,   // QUEEN
+    20000, // KING
+    0      // NONE
+};
+
 int MovePicker::scoreMove(const Move &move, const Board &board,
                           const Negamax *search, bool isCapture) {
   if (isCapture) {
-    // Promotion bonus: prioritize promotions over regular captures
+    // Promotion bonus: prioritize queen promotions and capture-promotions
     int promoBonus = 0;
     if (move.typeOf() == Move::PROMOTION) {
       PieceType pt = move.promotionType();
@@ -33,36 +43,36 @@ int MovePicker::scoreMove(const Move &move, const Board &board,
       }
     }
 
-    // MVV-LVA for captures
-    Piece captured;
-    if (move.typeOf() == Move::ENPASSANT) {
-      captured = Piece(PieceType::PAWN, board.sideToMove() == Color::WHITE
-                                            ? Color::BLACK
-                                            : Color::WHITE);
-    } else {
-      captured = board.at(move.to());
-    }
+    // MVV-LVA for captures (using piece values instead of enum indices)
     Piece attacker = board.at(move.from());
-
     int toSq = move.to().index();
-    int capturedType =
-        (move.typeOf() == Move::ENPASSANT)
-            ? static_cast<int>(PieceType::PAWN)
-            : ((captured == Piece::NONE) ? 0 : static_cast<int>(captured.type()));
+    int capturedType = 6; // NONE
+    if (move.typeOf() == Move::ENPASSANT) {
+      capturedType = static_cast<int>(PieceType::PAWN);
+    } else {
+      Piece captured = board.at(move.to());
+      if (captured != Piece::NONE) {
+        capturedType = static_cast<int>(captured.type());
+      }
+    }
     int attackerType = static_cast<int>(attacker.type());
     int attackerPiece = static_cast<int>(attacker);
 
-    // Add Capture History score keyed by (attackerPiece, toSq, capturedType)
-    int capHistory = (*captureHist_)[attackerPiece][toSq][capturedType];
+    int capHistory = 0;
+    if (capturedType < 6 && attackerPiece < 12) {
+      capHistory = (*captureHist_)[attackerPiece][toSq][capturedType];
+    }
 
-    return CAPTURE_BASE + promoBonus + (capturedType * 512) +
-           (capHistory / 64) - (attackerType * 16);
+    return CAPTURE_BASE + promoBonus + (MVV_LVA_VALUES[capturedType] * 4) +
+           (capHistory / 64) - (MVV_LVA_VALUES[attackerType] / 16);
   } else {
-    // Quiet moves: history score + continuation history
+    // Quiet moves: threat-conditioned history score + continuation history
     int fromSq = move.from().index();
     int toSq = move.to().index();
     int stm = static_cast<int>(board.sideToMove());
-    int baseScore = (*history_)[stm][fromSq][toSq];
+    int fromThreat = (enemyPawnThreats_ & (1ULL << fromSq)) ? 1 : 0;
+    int toThreat = (enemyPawnThreats_ & (1ULL << toSq)) ? 1 : 0;
+    int baseScore = (*history_)[stm][fromThreat][toThreat][fromSq][toSq];
     int piece = static_cast<int>(board.at(move.from()));
 
     if (ply_ >= 1) {
@@ -96,51 +106,35 @@ int MovePicker::scoreMove(const Move &move, const Board &board,
 
 Move MovePicker::nextMove(const Board &board, const Negamax *search,
                           bool inCheck) {
-  // Phase 0: Return TT move (highest priority, searched first)
+  (void)inCheck;
+
+  // Phase 0: Return TT move (already validated by caller against allMoves_)
   if (phase_ == 0) {
-    phase_ = 1;
-    if (ttMove_ != Move(0)) {
-      for (const auto &m : allMoves_) {
-        if (m == ttMove_)
-          return ttMove_;
-      }
-    }
-  }
-
-  // Phase 1: Queen promotions (skip TT move if already returned)
-  if (phase_ == 1) {
-    while (nextQueenPromo_ < static_cast<int>(allMoves_.size())) {
-      const auto &move = allMoves_[nextQueenPromo_++];
-      if (move.typeOf() == Move::PROMOTION &&
-          move.promotionType() == PieceType::QUEEN) {
-        if (move != ttMove_)
-          return move;
-      }
-    }
     phase_ = 2;
+    hasLastQuietScore_ = false;
+    if (ttMove_ != Move(0)) {
+      return ttMove_;
+    }
   }
 
-  // Phase 2: Good Captures
+  // Phase 2: Good Captures & Queen Promotions (subject to SEE check)
   if (phase_ == 2) {
     if (!capturesGenerated_) {
       generateAndScoreCaptures(board, search);
-      capturesGenerated_ = true;
     }
 
-    // Select captures in order, but defer bad ones using SEE
+    // Select captures in order, deferring bad ones using SEE
     while (nextCapture_ < captureCount_) {
       Move move = selectBestMove(captures_, captureScores_, nextCapture_,
                                  captureCount_);
 
-      // Skip TT move if it was already returned
       if (move == ttMove_)
         continue;
 
-      // We will use 0 here (strict no-loss).
       if (search->seeGe(board, move, 0)) {
+        hasLastQuietScore_ = false;
         return move;
       } else {
-        // Defer this capture until the very end
         badCaptures_[badCaptureCount_++] = move;
       }
     }
@@ -151,60 +145,38 @@ Move MovePicker::nextMove(const Board &board, const Negamax *search,
   if (phase_ == 3) {
     if (!killersGenerated_) {
       generateAndScoreKillers(board, search);
-      killersGenerated_ = true;
     }
     while (nextKiller_ < killerCount_) {
       Move move = killerMoves_[nextKiller_++];
-      if (move != ttMove_)
+      if (move != ttMove_) {
+        hasLastQuietScore_ = false;
         return move;
+      }
     }
     phase_ = 4;
   }
 
-  // Phase 4: Countermove
+  // Phase 4: Countermove (discovered during single pass in Phase 2)
   if (phase_ == 4 && !countermoveReturned_) {
     countermoveReturned_ = true;
-    if (countermove_ != Move(0) && countermove_ != ttMove_) {
-      Move k1 = (*killers_)[ply_][0];
-      Move k2 = (*killers_)[ply_][1];
-      if (countermove_ != k1 && countermove_ != k2) {
-        bool isCounterQueenPromo =
-            (countermove_.typeOf() == Move::PROMOTION &&
-             countermove_.promotionType() == PieceType::QUEEN);
-        if (!isCounterQueenPromo && !search->isCapture(board, countermove_)) {
-          for (const auto &m : allMoves_) {
-            if (m == countermove_)
-              return countermove_;
-          }
-        }
-      }
+    if (foundCountermove_) {
+      hasLastQuietScore_ = false;
+      return countermove_;
     }
   }
 
   // Phase 5: Quiets
   if (phase_ == 4 || phase_ == 5) {
-    phase_ = 5; // Ensure we stick to phase 5 if we fall through
+    phase_ = 5;
     if (!quietsGenerated_) {
       generateAndScoreQuiets(board, search);
-      quietsGenerated_ = true;
     }
     while (nextQuiet_ < quietCount_) {
+      const int idx = nextQuiet_;
       Move move =
           selectBestMove(quiets_, quietScores_, nextQuiet_, quietCount_);
-
-      // Skip moves already returned
-      if (move == ttMove_ || move == countermove_)
-        continue;
-      bool isKiller = false;
-      for (int i = 0; i < killerCount_; ++i) {
-        if (move == killerMoves_[i]) {
-          isKiller = true;
-          break;
-        }
-      }
-      if (isKiller)
-        continue;
-
+      hasLastQuietScore_ = true;
+      lastQuietScore_ = quietScores_[idx];
       return move;
     }
     phase_ = 6;
@@ -214,18 +186,21 @@ Move MovePicker::nextMove(const Board &board, const Negamax *search,
   if (phase_ == 6) {
     while (nextBadCapture_ < badCaptureCount_) {
       Move move = badCaptures_[nextBadCapture_++];
-      // Skip TT move (though it should have been good anyway)
-      if (move != ttMove_)
+      if (move != ttMove_) {
+        hasLastQuietScore_ = false;
         return move;
+      }
     }
   }
 
+  hasLastQuietScore_ = false;
   return Move(0);
 }
 
 void MovePicker::generateAndScoreCaptures(const Board &board,
                                           const Negamax *search) {
-  // Single pass: score captures and defer scoring of quiet moves until Phase 5
+  // Single pass over allMoves_: classify queen promotions + captures, killers,
+  // countermove, and remaining quiets without rescanning allMoves_ later.
   if (capturesGenerated_ && killersGenerated_)
     return;
 
@@ -233,19 +208,16 @@ void MovePicker::generateAndScoreCaptures(const Board &board,
   Move k2 = (*killers_)[ply_][1];
   bool foundK1 = false;
   bool foundK2 = false;
+  foundCountermove_ = false;
 
   for (const auto &move : allMoves_) {
     if (move == ttMove_)
       continue;
 
-    // Queen promotions are yielded in Phase 1; skip them here to avoid
-    // re-adding and re-searching the same move in later phases.
-    if (move.typeOf() == Move::PROMOTION &&
-        move.promotionType() == PieceType::QUEEN)
-      continue;
-
+    bool isQueenPromo = (move.typeOf() == Move::PROMOTION &&
+                         move.promotionType() == PieceType::QUEEN);
     bool isCap = search->isCapture(board, move);
-    if (isCap) {
+    if (isCap || isQueenPromo) {
       if (captureCount_ < MAX_MOVES) {
         captureScores_[captureCount_] = scoreMove(move, board, search, true);
         captures_[captureCount_] = move;
@@ -260,6 +232,10 @@ void MovePicker::generateAndScoreCaptures(const Board &board,
     }
     if (move == k2) {
       foundK2 = true;
+      continue;
+    }
+    if (countermove_ != Move(0) && move == countermove_) {
+      foundCountermove_ = true;
       continue;
     }
 
@@ -298,7 +274,7 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
 
   const int stm = static_cast<int>(board.sideToMove());
   const auto &stmHist = (*history_)[stm];
-  using ContSlice = std::array<std::array<int, 64>, 16>;
+  using ContSlice = std::array<std::array<int16_t, 64>, 12>;
   const ContSlice *ch1 = nullptr;
   const ContSlice *ch2 = nullptr;
   const ContSlice *ch4 = nullptr;
@@ -323,8 +299,10 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
     const Move m = quiets_[i];
     const int fromSq = m.from().index();
     const int toSq = m.to().index();
+    const int fromThreat = (enemyPawnThreats_ & (1ULL << fromSq)) ? 1 : 0;
+    const int toThreat = (enemyPawnThreats_ & (1ULL << toSq)) ? 1 : 0;
     const int piece = static_cast<int>(board.at(m.from()));
-    int s = stmHist[fromSq][toSq];
+    int s = stmHist[fromThreat][toThreat][fromSq][toSq];
     if (ch1)
       s += (*ch1)[piece][toSq];
     if (ch2)

@@ -1,14 +1,15 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <thread>
 #include <vector>
-#include <algorithm>
 
 /**
  * @class PersistentThreadPool
@@ -53,25 +54,42 @@ public:
       return;
     }
 
+    std::lock_guard<std::mutex> callLk(callMu_);
+
     auto job = std::make_shared<Job>();
     job->total = n;
     job->next.store(0, std::memory_order_relaxed);
     job->remaining.store(n, std::memory_order_relaxed);
-    job->fn = fn;
+    job->fn = &fn;
 
     {
       std::lock_guard<std::mutex> lk(mu_);
-      for (size_t i = 0; i < threads_.size(); ++i)
-        jobs_.push(job);
+      currentJob_ = job;
+      ++generation_;
     }
     cv_.notify_all();
 
-    run_job(job);
+    run_job(*job);
 
-    std::unique_lock<std::mutex> lk(job->doneMu);
-    job->doneCv.wait(lk, [&] {
-      return job->remaining.load(std::memory_order_acquire) == 0;
-    });
+    {
+      std::unique_lock<std::mutex> lk(job->doneMu);
+      job->doneCv.wait(lk, [&] {
+        return job->remaining.load(std::memory_order_acquire) == 0;
+      });
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      currentJob_.reset();
+    }
+
+    std::exception_ptr err;
+    {
+      std::lock_guard<std::mutex> elk(job->errMu);
+      err = job->firstException;
+    }
+    if (err)
+      std::rethrow_exception(err);
   }
 
 private:
@@ -79,46 +97,63 @@ private:
     int total = 0;
     std::atomic<int> next{0};
     std::atomic<int> remaining{0};
-    std::function<void(int)> fn;
+    const std::function<void(int)> *fn = nullptr;
     std::mutex doneMu;
     std::condition_variable doneCv;
+    std::mutex errMu;
+    std::exception_ptr firstException;
+  };
+
+  struct ScopeFinish {
+    Job &job;
+    ~ScopeFinish() { finish_one(job); }
   };
 
   std::vector<std::thread> threads_;
+  std::mutex callMu_;
   std::mutex mu_;
   std::condition_variable cv_;
-  std::queue<std::shared_ptr<Job>> jobs_;
+  std::shared_ptr<Job> currentJob_;
+  uint64_t generation_ = 0;
   bool stop_ = false;
 
-  static void finish_one(const std::shared_ptr<Job> &job) {
-    if (job->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      std::lock_guard<std::mutex> lk(job->doneMu);
-      job->doneCv.notify_one();
+  static void finish_one(Job &job) {
+    if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      std::lock_guard<std::mutex> lk(job.doneMu);
+      job.doneCv.notify_one();
     }
   }
 
-  static void run_job(const std::shared_ptr<Job> &job) {
+  static void run_job(Job &job) {
     while (true) {
-      const int idx = job->next.fetch_add(1, std::memory_order_relaxed);
-      if (idx >= job->total)
+      const int idx = job.next.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= job.total)
         break;
-      job->fn(idx);
-      finish_one(job);
+      ScopeFinish guard{job};
+      try {
+        (*job.fn)(idx);
+      } catch (...) {
+        std::lock_guard<std::mutex> elk(job.errMu);
+        if (!job.firstException)
+          job.firstException = std::current_exception();
+      }
     }
   }
 
   void worker_loop() {
+    uint64_t seenGen = 0;
     while (true) {
       std::shared_ptr<Job> job;
       {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return stop_ || !jobs_.empty(); });
-        if (stop_ && jobs_.empty())
+        cv_.wait(lk, [&] { return stop_ || generation_ != seenGen; });
+        if (stop_ && generation_ == seenGen)
           return;
-        job = jobs_.front();
-        jobs_.pop();
+        seenGen = generation_;
+        job = currentJob_;
       }
-      run_job(job);
+      if (job)
+        run_job(*job);
     }
   }
 };

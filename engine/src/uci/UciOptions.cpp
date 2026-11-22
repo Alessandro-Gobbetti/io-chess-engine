@@ -8,6 +8,7 @@
  */
 #include "UciOptions.h"
 #include "UCI.h"
+#include "../eval/MoECacheModel.hpp"
 #include <algorithm>
 #include <cctype>
 #include <iostream>
@@ -34,13 +35,9 @@ void UciOptions::printOptions() const {
   std::cout << "option name EvalNormalizationBase type spin default 750 min 0 max 2000\n";
   std::cout << "option name EvalNormalizationWeight type spin default 25 min 1 max 200\n";
   std::cout << "option name EnableEvalNormalization type check default true\n";
-  std::cout << "option name NativeRebuildEveryNEvals type spin default 1024 min 0 max 1000000\n";
+  std::cout << "option name NativeRebuildEveryNEvals type spin default 10000 min 0 max 1000000\n";
+  std::cout << "option name NativePrecision type combo default FP32 var FP32 var HybridFP16\n";
   std::cout << "option name DisableTT type check default false\n";
-  std::cout << "option name LazyEvalMaxDepth type spin default 6 min 0 max 10\n";
-  std::cout << "option name LazyEvalBaseMargin type spin default 500 min 0 max 2000\n";
-  std::cout << "option name LazyEvalDepthMargin type spin default 100 min 0 max 500\n";
-  std::cout << "option name EnableLazyEval type check default "
-            << (enableLazyEval ? "true" : "false") << "\n";
   std::cout << "option name UCI_Chess960 type check default false\n";
   std::cout << "option name AutoSaveTTSnapshots type check default false\n";
   std::cout << "option name TTSnapshotDir type string default " << ttSnapshotDir << "\n";
@@ -53,7 +50,7 @@ void UciOptions::printOptions() const {
   std::cout << "option name FutilityMargin type spin default 200 min 0 max 2000\n";
   std::cout << "option name ReverseFutilityMargin type spin default 120 min 0 max 2000\n";
   std::cout << "option name LMPBase type spin default " << searchConfig.lmpBase << " min 0 max 10\n";
-  std::cout << "option name LMRThreshold type spin default 4 min 0 max 10\n";
+  std::cout << "option name LMRThreshold type spin default 3 min 1 max 10\n";
   std::cout << "option name NullMoveR type spin default 3 min 0 max 10\n";
   std::cout << "option name DeltaMargin type spin default 200 min 0 max 2000\n";
   std::cout << "option name SingularMargin type spin default 50 min 0 max 2000\n";
@@ -97,9 +94,9 @@ void UciOptions::setOption(const std::string& optionName, const std::string& val
       int newEvalThreads = std::clamp(std::stoi(value), 0, 128);
       if (newEvalThreads != evalThreads) {
         evalThreads = newEvalThreads;
-        std::cout << "info string Setting evaluation threads to " << evalThreads
-                  << (evalThreads == 0 ? " (Auto)" : "") << std::endl;
-        if (uci) uci->reinitEngine();
+        std::cout << "info string EvalThreads set to " << evalThreads
+                  << (evalThreads == 0 ? " (Auto, native runtime uses 1 context/thread)" : "")
+                  << std::endl;
       }
     } else if (nameLower == "modelpath") {
       modelPath = value;
@@ -118,10 +115,10 @@ void UciOptions::setOption(const std::string& optionName, const std::string& val
     } else if (nameLower == "uci_analysemode") {
       analyseMode = (valLower == "true");
     } else if (nameLower == "bookpath") {
-      bookPath = value;
+      bookPath = (valLower == "<empty>") ? "" : value;
       if (uci) uci->loadBooks();
     } else if (nameLower == "bookpath2") {
-      bookPath2 = value;
+      bookPath2 = (valLower == "<empty>") ? "" : value;
       if (uci) uci->loadBooks();
     } else if (nameLower == "aggression") {
       aggression = std::clamp(std::stof(value) / 100.0f, -1.0f, 1.0f);
@@ -131,23 +128,48 @@ void UciOptions::setOption(const std::string& optionName, const std::string& val
       }
       std::cout << "info string Aggression set to " << aggression << std::endl;
     } else if (nameLower == "evalnormalizationbase") {
-      evalScaleBase = std::stoi(value);
-      if (uci) uci->updateEvalContexts();
+      evalScaleBase = std::clamp(std::stoi(value), 0, 2000);
+      if (uci) {
+        uci->updateEvalContexts();
+        uci->clearHash();
+      }
       std::cout << "info string EvalNormalizationBase set to " << evalScaleBase << std::endl;
     } else if (nameLower == "evalnormalizationweight") {
-      evalScaleWeight = std::max(1, std::stoi(value));
-      if (uci) uci->updateEvalContexts();
+      evalScaleWeight = std::clamp(std::stoi(value), 1, 200);
+      if (uci) {
+        uci->updateEvalContexts();
+        uci->clearHash();
+      }
       std::cout << "info string EvalNormalizationWeight set to " << evalScaleWeight << std::endl;
     } else if (nameLower == "enableevalnormalization") {
       enableEvalNormalization = (valLower == "true");
-      if (uci) uci->updateEvalContexts();
+      if (uci) {
+        uci->updateEvalContexts();
+        uci->clearHash();
+      }
       std::cout << "info string EnableEvalNormalization set to " << (enableEvalNormalization ? "true" : "false") << std::endl;
     } else if (nameLower == "nativerebuildeverynevals") {
-      nativeRebuildEveryNEvals = std::max(0, std::stoi(value));
+      nativeRebuildEveryNEvals = std::clamp(std::stoi(value), 0, 1000000);
       if (uci) uci->updateEvalContexts();
       std::cout << "info string NativeRebuildEveryNEvals set to " << nativeRebuildEveryNEvals << std::endl;
+    } else if (nameLower == "nativeprecision") {
+      if (valLower == "fp32") {
+        useHybridFP16 = false;
+      } else if (valLower == "hybridfp16" || valLower == "fp16") {
+#if IO_CHESS_HAS_HYBRID_FP16
+        useHybridFP16 = true;
+#else
+        useHybridFP16 = false;
+        std::cout << "info string NativePrecision HybridFP16 unsupported on this CPU/build; keeping FP32" << std::endl;
+#endif
+      } else {
+        std::cout << "info string Invalid NativePrecision value: " << value << std::endl;
+      }
+      if (uci) uci->updateNativePrecision();
+      std::cout << "info string NativePrecision set to "
+                << (useHybridFP16 ? "HybridFP16" : "FP32") << std::endl;
     } else if (nameLower == "syzygypath") {
-      tbPath = value;
+      tbPath = (valLower == "<empty>") ? "" : value;
       if (uci) uci->initTablebase();
     } else if (nameLower == "syzygyprobedepth") {
       syzygyProbeDepth = std::clamp(std::stoi(value), 0, 100);
@@ -156,47 +178,40 @@ void UciOptions::setOption(const std::string& optionName, const std::string& val
       bool disable = (valLower == "true");
       if (uci) uci->setTTDisabled(disable);
       std::cout << "info string TT " << (disable ? "disabled" : "enabled") << std::endl;
-    } else if (nameLower == "lazyevalmaxdepth") {
-      lazyEvalMaxDepth = std::clamp(std::stoi(value), 0, 10);
-    } else if (nameLower == "lazyevalbasemargin") {
-      lazyEvalBaseMargin = std::stoi(value);
-    } else if (nameLower == "lazyevaldepthmargin") {
-      lazyEvalDepthMargin = std::stoi(value);
-    } else if (nameLower == "enablelazyeval") {
-      enableLazyEval = (valLower == "true");
     } else if (nameLower == "razormargind1") {
-      searchConfig.razorMarginD1 = std::stoi(value);
+      searchConfig.razorMarginD1 = std::clamp(std::stoi(value), 0, 2000);
     } else if (nameLower == "razormargind2") {
-      searchConfig.razorMarginD2 = std::stoi(value);
+      searchConfig.razorMarginD2 = std::clamp(std::stoi(value), 0, 2000);
     } else if (nameLower == "razormargind3") {
-      searchConfig.razorMarginD3 = std::stoi(value);
+      searchConfig.razorMarginD3 = std::clamp(std::stoi(value), 0, 2000);
     } else if (nameLower == "futilitymargin") {
-      searchConfig.futilityMargin = std::stoi(value);
+      searchConfig.futilityMargin = std::clamp(std::stoi(value), 0, 2000);
     } else if (nameLower == "reversefutilitymargin") {
-      searchConfig.reverseFutilityMargin = std::stoi(value);
+      searchConfig.reverseFutilityMargin = std::clamp(std::stoi(value), 0, 2000);
     } else if (nameLower == "lmpbase") {
-      searchConfig.lmpBase = std::stoi(value);
+      searchConfig.lmpBase = std::clamp(std::stoi(value), 0, 10);
     } else if (nameLower == "lmrthreshold") {
-      searchConfig.lmrThreshold = std::stoi(value);
+      searchConfig.lmrThreshold = std::clamp(std::stoi(value), 1, 10);
     } else if (nameLower == "nullmover") {
-      searchConfig.nullMoveR = std::stoi(value);
+      searchConfig.nullMoveR = std::clamp(std::stoi(value), 1, 10);
     } else if (nameLower == "deltamargin") {
-      searchConfig.deltaMargin = std::stoi(value);
+      searchConfig.deltaMargin = std::clamp(std::stoi(value), 0, 2000);
     } else if (nameLower == "singularmargin") {
-      searchConfig.singularMargin = std::stoi(value);
+      searchConfig.singularMargin = std::clamp(std::stoi(value), 0, 2000);
     } else if (nameLower == "singularmindepth") {
-      searchConfig.singularMinDepth = std::stoi(value);
+      searchConfig.singularMinDepth = std::clamp(std::stoi(value), 1, 20);
     } else if (nameLower == "internalpruningmargin") {
-      searchConfig.internalPruningMargin = std::stoi(value);
+      searchConfig.internalPruningMargin = std::clamp(std::stoi(value), 0, 2000);
     } else if (nameLower == "corrweight") {
-      searchConfig.corrWeight = std::stoi(value);
+      searchConfig.corrWeight = std::clamp(std::stoi(value), 0, 25);
     } else if (nameLower == "enablecorrhist") {
       searchConfig.enableCorrHist = (valLower == "true");
     } else if (nameLower == "exporttree") {
       exportTree = (valLower == "true");
     } else if (nameLower == "exporttreedepth") {
-      exportTreeDepth = std::stoi(value);
+      exportTreeDepth = std::clamp(std::stoi(value), 1, 10);
     } else if (nameLower == "uci_chess960") {
+      if (uci) uci->stopSearchIfRunning();
       chess960 = (valLower == "true");
     } else if (nameLower == "autosavettsnapshots") {
       autoSaveTTSnapshots = (valLower == "true");

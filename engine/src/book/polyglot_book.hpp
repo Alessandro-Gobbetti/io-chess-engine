@@ -9,9 +9,8 @@
  */
 
 #include "../../../preprocessing/lib/chess/chess.hpp"
-#include <memory>
+#include <cstdint>
 #include <string>
-#include <vector>
 
 #pragma pack(push, 1)
 /**
@@ -61,7 +60,7 @@ public:
 
 private:
   std::string book_path_;
-  std::vector<PolyglotEntry> entries_;
+  uint64_t entry_count_ = 0;
 
   uint64_t compute_polyglot_key(const chess::Board &board) const;
   chess::Move polyglot_to_move(uint16_t poly_move,

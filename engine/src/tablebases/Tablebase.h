@@ -47,6 +47,11 @@ struct RootMoveResult {
 bool init(const std::string& path);
 
 /**
+ * @brief Frees loaded Syzygy tablebases and marks tablebases unavailable.
+ */
+void free();
+
+/**
  * @brief Checks if a position is within the tablebase piece limits.
  * 
  * @param board The chess board to check.

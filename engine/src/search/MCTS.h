@@ -10,6 +10,7 @@
 
 #include "../eval/IEvaluator.h"
 #include "ISearch.h"
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <vector>

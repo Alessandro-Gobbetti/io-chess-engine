@@ -22,14 +22,14 @@
  */
 struct SearchHeuristics {
   std::array<std::array<Move, 2>, SearchConstants::MAX_PLY> killers_{}; ///< Killer moves for each ply (up to 2 per ply).
-  std::array<std::array<std::array<int, 64>, 64>, 2> history_{};        ///< Butterfly history heuristic [color][fromSq][toSq].
-  std::array<std::array<Move, 64>, 16> countermove_{};                  ///< Countermove heuristic [prevPiece][prevToSq].
-  std::array<std::array<std::array<std::array<int, 64>, 16>, 64>, 16> contHist_{}; ///< Continuation history [prevPiece][prevToSq][piece][toSq].
-  std::array<std::array<std::array<int, 7>, 64>, 16> captureHist_{};    ///< Capture history [attackerPiece][toSq][capturedType].
+  std::array<std::array<std::array<std::array<std::array<int16_t, 64>, 64>, 2>, 2>, 2> history_{}; ///< Threat-conditioned butterfly history [color][fromThreat][toThreat][fromSq][toSq].
+  std::array<std::array<Move, 64>, 12> countermove_{};                  ///< Countermove heuristic [prevPiece][prevToSq].
+  std::array<std::array<std::array<std::array<int16_t, 64>, 12>, 64>, 12> contHist_{}; ///< Continuation history [prevPiece][prevToSq][piece][toSq].
+  std::array<std::array<std::array<int16_t, 7>, 64>, 12> captureHist_{}; ///< Capture history [attackerPiece][toSq][capturedType].
   
   std::array<std::array<int16_t, 16384>, 2> pawnCorrHist_{};            ///< Pawn structure correction history [color][pawnHash].
   std::array<std::array<std::array<int16_t, 16384>, 2>, 2> nonPawnCorrHist_{}; ///< Non-pawn correction history [color][type][nonPawnHash].
-  std::array<std::array<std::array<std::array<int16_t, 64>, 16>, 64>, 16> contCorrHist_{}; ///< Continuation correction history.
+  std::array<std::array<std::array<std::array<int16_t, 64>, 12>, 64>, 12> contCorrHist_{}; ///< Continuation correction history.
 
   std::array<std::array<Move, SearchConstants::MAX_PLY>, SearchConstants::MAX_PLY> pvTable_{}; ///< Principal Variation table.
   std::array<int, SearchConstants::MAX_PLY> failHighCount_{};           ///< Count of fail-highs per ply.
@@ -40,6 +40,6 @@ struct SearchHeuristics {
   std::array<std::array<Move, 256>, SearchConstants::MAX_PLY> quiets_{};        ///< Buffer for generated quiet moves.
   std::array<std::array<int, 256>, SearchConstants::MAX_PLY> quietScores_{};    ///< Scores corresponding to quiet moves.
   std::array<std::array<Move, 256>, SearchConstants::MAX_PLY> badCaptures_{};   ///< Buffer for captures that fail SEE.
-  std::array<std::array<Move, 256>, SearchConstants::MAX_PLY> searchedQuiets_{}; ///< Buffer for tracking which quiets have been searched.
-  std::array<std::array<Move, 256>, SearchConstants::MAX_PLY> searchedCaptures_{}; ///< Buffer for tracking which captures have been searched.
+  std::array<std::array<Move, 64>, SearchConstants::MAX_PLY> searchedQuiets_{}; ///< Buffer for tracking which quiets have been searched.
+  std::array<std::array<Move, 64>, SearchConstants::MAX_PLY> searchedCaptures_{}; ///< Buffer for tracking which captures have been searched.
 };

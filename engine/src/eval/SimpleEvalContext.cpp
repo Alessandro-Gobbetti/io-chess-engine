@@ -144,17 +144,17 @@ const SimpleEvalContext::Score SimpleEvalContext::PSQT[6][64] = {
      {-6, -9},   {10, -30},  {5, -43},   {4, -55}},
 
     // 5: KING
-    {{-65, -200}, {23, -80},  {16, -60},  {-15, -40}, {-56, -40}, {-34, -60},
-     {2, -80},    {13, -200}, {29, -80},  {-1, -40},  {-20, -20}, {-7, -20},
-     {-8, -20},   {-4, -20},  {-38, -40}, {-29, -80}, {-9, -60},  {24, -20},
-     {2, 0},      {-16, 20},  {-20, 20},  {6, 0},     {22, -20},  {-22, -60},
-     {-17, -40},  {-20, -20}, {1, 20},    {12, 40},   {16, 40},   {5, 20},
-     {-17, -20},  {-27, -40}, {-49, -40}, {-1, -20},  {27, 20},   {39, 40},
-     {46, 40},    {48, 20},   {32, -20},  {-51, -40}, {-14, -60}, {3, -20},
-     {22, 0},     {29, 20},   {44, 20},   {29, 0},    {30, -20},  {-16, -60},
-     {-55, -80},  {-10, -40}, {-9, -20},  {-19, -20}, {-11, -20}, {-2, -20},
-     {-15, -40},  {-61, -80}, {0, -200},  {-54, -80}, {-33, -60}, {-35, -40},
-     {-35, -40},  {-33, -60}, {-53, -80}, {-16, -200}}};
+    {{-30, -200}, {-40, -80}, {-40, -60}, {-50, -40}, {-50, -40}, {-40, -60},
+     {-40, -80},  {-30, -200}, {-30, -80}, {-40, -40}, {-40, -20}, {-50, -20},
+     {-50, -20},  {-40, -20},  {-40, -40}, {-30, -80}, {-30, -60}, {-40, -20},
+     {-40, 0},    {-50, 20},   {-50, 20},  {-40, 0},   {-40, -20}, {-30, -60},
+     {-30, -40},  {-40, -20},  {-40, 20},  {-50, 40},  {-50, 40},  {-40, 20},
+     {-40, -20},  {-30, -40},  {-20, -40}, {-30, -20}, {-30, 20},  {-40, 40},
+     {-40, 40},   {-30, 20},   {-30, -20}, {-20, -40}, {-10, -60}, {-20, -20},
+     {-20, 0},    {-20, 20},   {-20, 20},  {-20, 0},   {-20, -20}, {-10, -60},
+     {20, -80},   {20, -40},   {0, -20},   {0, -20},   {0, -20},   {0, -20},
+     {20, -40},   {20, -80},   {20, -200}, {30, -80},  {10, -60},  {0, -40},
+     {0, -40},    {10, -60},   {30, -80},  {20, -200}}};
 
 // =============================================================================
 //  2. HELPERS
@@ -250,21 +250,35 @@ float SimpleEvalContext::evaluate(const Board &board, int ply) {
             s += MOBILITY_KNIGHT[std::min(mobCount, 8)];
 
             // Outposts
+            int file = sq % 8;
             int rank = sq / 8;
             int relRank = isWhite ? rank : 7 - rank;
             if (relRank >= 3 && relRank <= 5) {
                 Bitboard pawnSupport = 0;
                 if (isWhite) {
-                    if (sq % 8 != 0) pawnSupport |= (1ULL << (sq - 9));
-                    if (sq % 8 != 7) pawnSupport |= (1ULL << (sq - 7));
+                    if (file != 0) pawnSupport |= (1ULL << (sq - 9));
+                    if (file != 7) pawnSupport |= (1ULL << (sq - 7));
                 } else {
-                    if (sq % 8 != 0) pawnSupport |= (1ULL << (sq + 7));
-                    if (sq % 8 != 7) pawnSupport |= (1ULL << (sq + 9));
+                    if (file != 0) pawnSupport |= (1ULL << (sq + 7));
+                    if (file != 7) pawnSupport |= (1ULL << (sq + 9));
                 }
                 if ((pawnSupport & myPawns)) {
-                     // Check if safe from enemy pawns (enemy pawns advancing from ahead)
-                     Bitboard enemyPawnAttacks = chess::attacks::pawn(side, Square(sq)); 
-                     if (!(enemyPawnAttacks & enemyPawns)) {
+                     // Safe from enemy pawns advancing on adjacent files strictly ahead of sq
+                     uint64_t adjFiles = 0ULL;
+                     if (file > 0) adjFiles |= FILE_MASKS[file - 1];
+                     if (file < 7) adjFiles |= FILE_MASKS[file + 1];
+                     uint64_t aheadRanks = 0ULL;
+                     if (isWhite) {
+                         for (int r = rank + 1; r < 8; ++r) {
+                             aheadRanks |= RANK_MASKS[r];
+                         }
+                     } else {
+                         for (int r = 0; r < rank; ++r) {
+                             aheadRanks |= RANK_MASKS[r];
+                         }
+                     }
+                     Bitboard forwardAdjMask(adjFiles & aheadRanks);
+                     if (!(forwardAdjMask & enemyPawns)) {
                          s += OUTPOST_BONUS;
                      }
                 }

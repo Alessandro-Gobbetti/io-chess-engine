@@ -72,11 +72,15 @@ private:
   std::atomic<bool> searchRunning_{false};
   std::atomic<bool> searchMayRunForever_{false};
   std::atomic<bool> pondering_{false};
+  std::atomic<bool> infiniteWaiting_{false};
   std::atomic<bool> ponderResultReady_{false};
   Move ponderResultMove_{};
   std::atomic<uint16_t> ponderMoveRaw_{Move::NO_MOVE}; ///< Expected opponent reply (2nd move in PV)
   SearchParams ponderParams_{}; ///< Time params from go ponder for ponderhit use
   std::mutex ponderMutex_;
+  std::mutex outputMutex_;
+  bool searchChess960_ = false;
+  Color lastAggressionRootColor_ = Color::NONE;
 
   // Current position
   Board currentBoard_;
@@ -126,6 +130,9 @@ public:
   
   /** @brief Refreshes the thread-local evaluation contexts. */
   void updateEvalContexts();
+
+  /** @brief Propagates NativePrecision changes to all evaluation contexts. */
+  void updateNativePrecision();
   
   /** @brief Reloads the Syzygy tablebases from the configured path. */
   void initTablebase();
@@ -135,11 +142,18 @@ public:
   
   /** @brief Disables or enables the transposition table globally. */
   void setTTDisabled(bool disable);
-  
+
+  /** @brief Stops any running search safely before mutating shared options. */
+  void stopSearchIfRunning();
+
   /** @brief Queues a saved TT snapshot file to be loaded before the next search. */
   void setPendingTTLoadFile(const std::string& file) { pendingTTLoadFile_ = file; }
 
 private:
+  // --- Helper utilities ---
+  void writeLine(const std::string &line);
+  static Move parseLegalUciMove(const Board &board, const std::string &token);
+
   // --- UCI command handlers ---
   
   /** @brief Handles the 'uci' command (sends id and options). */

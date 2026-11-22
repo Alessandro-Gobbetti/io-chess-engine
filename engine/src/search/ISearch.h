@@ -60,7 +60,7 @@ struct SearchSharedData {
     int futilityMargin = 200;            ///< Futility pruning margin.
     int reverseFutilityMargin = 120;     ///< Reverse futility (static null move) margin.
     int lmpBase = 3;                     ///< Late Move Pruning base threshold.
-    int lmrThreshold = 4;                ///< Late Move Reduction threshold.
+    int lmrThreshold = 3;                ///< Late Move Reduction threshold.
     int nullMoveR = 3;                   ///< Null Move Pruning depth reduction factor.
     int deltaMargin = 200;               ///< Delta pruning margin.
     int singularMargin = 50;             ///< Singular extension margin.
@@ -69,13 +69,6 @@ struct SearchSharedData {
     int corrWeight = 10;                 ///< Weight applied to the correction history heuristic.
     bool enableCorrHist = true;          ///< Flag to enable or disable the correction history heuristic.
   } config;
-
-  // Lazy Eval Tuning
-  int lazyEvalMaxDepth = 6;      ///< Maximum depth to apply lazy evaluation.
-  int lazyEvalBaseMargin = 350;  ///< Base margin for lazy evaluation (approx 1 Sigma of residual error).
-  int lazyEvalDepthMargin = 60;  ///< Depth multiplier margin for lazy evaluation.
-  int lazyEvalMinMargin = 200;   ///< Absolute minimum margin for lazy evaluation.
-  bool enableLazyEval = false;   ///< Flag to enable or disable lazy evaluation.
 
   /**
    * @enum PruneReason
@@ -127,15 +120,17 @@ struct SearchSharedData {
  * @brief Parameters defining the constraints for a search operation.
  */
 struct SearchParams {
-  int wtime = 0;     ///< White time remaining in ms.
-  int btime = 0;     ///< Black time remaining in ms.
-  int winc = 0;      ///< White increment per move in ms.
-  int binc = 0;      ///< Black increment per move in ms.
+  int64_t wtime = 0; ///< White time remaining in ms.
+  int64_t btime = 0; ///< Black time remaining in ms.
+  int64_t winc = 0;  ///< White increment per move in ms.
+  int64_t binc = 0;  ///< Black increment per move in ms.
   int movestogo = 0; ///< Moves until next time control.
   int depth = SearchConstants::DEFAULT_DEPTH; ///< Target depth limit.
+  bool hasDepth = false; ///< True if 'depth' was explicitly specified.
+  bool hasTime = false;  ///< True if 'wtime' or 'btime' was explicitly specified.
   uint64_t nodes = 0; ///< Node limit (0 = unlimited).
   int mate = 0;       ///< Search for mate in N moves (0 = disabled).
-  int movetime = 0;  ///< Fixed time per move in ms.
+  int64_t movetime = 0;  ///< Fixed time per move in ms.
   bool infinite = false; ///< True if search should run until explicitly stopped.
   bool ponder = false;   ///< True if thinking during the opponent's time (wait for ponderhit/stop).
   int multiPV = 1;       ///< Number of principal variations to search (1 = normal, >1 = analysis mode).

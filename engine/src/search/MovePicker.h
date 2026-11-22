@@ -46,11 +46,12 @@ private:
   Move countermove_; ///< Countermove heuristic response to the opponent's previous move.
   
   const std::array<std::array<Move, 2>, SearchConstants::MAX_PLY> *killers_; ///< Pointer to global killer heuristic table.
-  const std::array<std::array<std::array<int, 64>, 64>, 2> *history_;        ///< Pointer to global history heuristic table [stm][from][to].
-  const std::array<std::array<std::array<int, 7>, 64>, 16> *captureHist_;    ///< Pointer to global capture history table [attacker][to][capturedType].
+  const std::array<std::array<std::array<std::array<std::array<int16_t, 64>, 64>, 2>, 2>, 2> *history_; ///< Threat-conditioned butterfly history.
+  const std::array<std::array<std::array<int16_t, 7>, 64>, 12> *captureHist_; ///< Pointer to global capture history table [attacker][to][capturedType].
   
   int ply_;          ///< Current distance from root.
   int threadId_;     ///< Thread ID for diversified move ordering in Lazy SMP.
+  uint64_t enemyPawnThreats_ = 0ULL; ///< Bitboard of squares attacked by enemy pawns.
 
   int nextCapture_ = 0;          ///< Index of the next capture to return.
   int nextKiller_ = 0;           ///< Index of the next killer to return.
@@ -64,18 +65,18 @@ private:
   bool killersGenerated_ = false;            ///< True if killer moves have been extracted.
   bool quietsGenerated_ = false;             ///< True if quiet moves have been scored and sorted.
   
-  int nextQueenPromo_ = 0;                   ///< Index of the next queen promotion to return.
-  int queenPromoCount_ = 0;                  ///< Number of queen promotions found.
-  
+  bool foundCountermove_ = false;            ///< True if countermove was found in allMoves_.
   bool countermoveReturned_ = false;         ///< True if the countermove has already been returned.
-  int phase_ = 0;                            ///< Current phase: 0: TT, 1: Promos, 2: Captures, 3: Killers, 4: Countermove, 5: Quiets, 6: Bad Captures.
+  bool hasLastQuietScore_ = false;           ///< True if last returned move had a precomputed quiet score.
+  int lastQuietScore_ = 0;                   ///< Precomputed quiet score of the last returned move.
+  int phase_ = 0;                            ///< Current phase: 0: TT, 2: Good Captures & Q-Promos, 3: Killers, 4: Countermove, 5: Quiets, 6: Bad Captures.
 
 public:
   /**
    * @brief Constructs a MovePicker for a specific search node.
    * 
    * @param moves Generated legal moves.
-   * @param ttMove Best move from TT.
+   * @param ttMove Best move from TT (already validated against moves).
    * @param killers Pointer to killer heuristics.
    * @param history Pointer to history heuristics.
    * @param captureHist Pointer to capture history heuristics.
@@ -91,20 +92,24 @@ public:
   MovePicker(
       const Movelist &moves, Move ttMove,
       const std::array<std::array<Move, 2>, SearchConstants::MAX_PLY> *killers,
-      const std::array<std::array<std::array<int, 64>, 64>, 2> *history,
-      const std::array<std::array<std::array<int, 7>, 64>, 16> *captureHist,
+      const std::array<std::array<std::array<std::array<std::array<int16_t, 64>, 64>, 2>, 2>, 2> *history,
+      const std::array<std::array<std::array<int16_t, 7>, 64>, 12> *captureHist,
       std::array<Move, MAX_MOVES> &captures,
       std::array<int, MAX_MOVES> &captureScores,
       std::array<Move, MAX_MOVES> &quiets,
       std::array<int, MAX_MOVES> &quietScores,
       std::array<Move, MAX_MOVES> &badCaptures,
-      int ply, int threadId = 0, Move countermove = Move(0))
+      int ply, int threadId = 0, Move countermove = Move(0),
+      uint64_t enemyPawnThreats = 0ULL)
       : allMoves_(moves), captures_(captures), captureScores_(captureScores),
         quiets_(quiets), quietScores_(quietScores),
         badCaptures_(badCaptures), ttMove_(ttMove),
         countermove_(countermove),
         killers_(killers), history_(history), captureHist_(captureHist), 
-        ply_(ply), threadId_(threadId) {}
+        ply_(ply), threadId_(threadId), enemyPawnThreats_(enemyPawnThreats) {}
+
+  bool hasLastQuietScore() const { return hasLastQuietScore_; }
+  int lastQuietScore() const { return lastQuietScore_; }
 
   /**
    * @brief Returns the next best move according to the current phase.

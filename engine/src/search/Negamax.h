@@ -62,6 +62,7 @@ private:
   int scoreDrops_ = 0;               ///< Count of significant evaluation drops at root.
   std::array<uint64_t, 4096> rootNodeCounts_{}; ///< Number of nodes spent evaluating each root move.
   uint64_t searchNodes_ = 0;         ///< Total nodes searched during the current search session.
+  uint64_t threadTotalNodes_ = 0;    ///< Cumulative nodes visited by this thread during the current search.
 
   std::unique_ptr<SearchHeuristics> h_; ///< Heap-allocated structure containing large arrays for search heuristics.
 
@@ -91,6 +92,7 @@ private:
   std::array<Piece, SearchConstants::MAX_PLY> prevPiece_{}; ///< Records the piece that moved at each ply.
   std::array<int, SearchConstants::MAX_PLY> pvLength_;   ///< Tracks the length of the principal variation at each ply.
   std::array<int, SearchConstants::MAX_PLY> evalHistory_{}; ///< Tracks static evaluation history for pruning thresholds.
+  std::array<uint64_t, SearchConstants::MAX_PLY> searchKeys_{}; ///< Zobrist hash at each ply along the active search path.
   mutable std::array<uint64_t, SearchConstants::MAX_PLY> cachedCorrPosHash_{};
   mutable std::array<uint16_t, SearchConstants::MAX_PLY> cachedPawnKey_{};
   mutable std::array<std::array<uint16_t, 2>, SearchConstants::MAX_PLY> cachedNonPawnKey_{};
@@ -159,6 +161,11 @@ public:
   void resetHeuristics();
 
   /**
+   * @brief Returns the active root move filter (e.g. from searchmoves or TB optimal subset).
+   */
+  const std::vector<Move> &activeSearchMoves() const { return searchMoves_; }
+
+  /**
    * @brief Static Exchange Evaluation (SEE) for a move.
    *
    * Evaluates the material consequence of a sequence of captures on a single square.
@@ -222,13 +229,14 @@ private:
    * @param bonus The bonus/penalty to apply (based on search depth).
    * @param ply The current distance from root.
    */
-  void updateHistory(const Board& board, Move move, int bonus, int ply);
+  void updateHistory(const Board& board, Move move, int bonus, int ply,
+                     uint64_t enemyPawnThreats = 0ULL);
 
   /**
-   * @brief Returns combined quiet history score (butterfly + 1/2/4-ply continuation).
+   * @brief Returns combined quiet history score (threat-conditioned butterfly + 1/2/4-ply continuation).
    */
   int getQuietHistory(const Board &board, Move move, Piece movingPiece,
-                      int ply) const;
+                      int ply, uint64_t enemyPawnThreats = 0ULL) const;
 
   friend class MovePicker; ///< MovePicker requires access to heuristics.
 
@@ -288,9 +296,9 @@ private:
   bool isCapture(const Board &board, Move move) const;
 
   /**
-   * @brief Returns true if the position is a theoretical draw (e.g. 50-move rule, 3-fold repetition, insufficient material).
+   * @brief Returns true if the position is a theoretical draw (50-move rule, in-tree 2-fold / game 3-fold repetition, insufficient material).
    */
-  bool isDraw(const Board &board) const;
+  bool isDraw(const Board &board, int ply) const;
 
   /**
    * @brief Returns the mate score adjusted for the current ply (so closer mates score higher).

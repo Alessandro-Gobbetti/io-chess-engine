@@ -140,7 +140,7 @@ public:
 private:
   Config config_;
 
-  TimeControl detectTimeControl(int baseTimeMs, int incrementMs) const;
+  TimeControl detectTimeControl(int64_t baseTimeMs, int64_t incrementMs) const;
   float getPhaseMultiplier(float phase) const;
   float getEvalMultiplier(float evalCp) const;
   float getControlMultiplier(TimeControl control) const;
