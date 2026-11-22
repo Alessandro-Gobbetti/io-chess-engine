@@ -29,6 +29,11 @@ struct EvalContextMoECacheSharedModel {
   BenchConfig cfg;                  ///< Configuration of the MoE architecture.
   SharedMoEWeights weights;         ///< Thread-safe shared weights container.
   PackedCompactWeights packedWeights{}; ///< Contiguous packed weight views for SIMD.
+#if IO_CHESS_HAS_NEON_FP16
+  PackedWeightsF16 packedWeightsF16{}; ///< FP16-packed weights for NEON HybridFP16.
+#elif IO_CHESS_HAS_AVX2_F16C
+  PackedWeightsF16C packedWeightsF16C{}; ///< FP16 wHT weights for x86_64 AVX2+F16C.
+#endif
 };
 
 /**
@@ -51,6 +56,7 @@ public:
 
   float evaluate(const Board &board, int ply = 0) override;
   WDLConverter::WDL evaluateWDL(const Board &board, int ply = 0) override;
+  int drawScore(const Board &board) const override;
 
   void setAggression(float aggression) override {
     wdlConverter_.aggression = aggression;
@@ -66,12 +72,15 @@ public:
   void setIncrementalRebuildInterval(int interval) override {
     rebuildEveryNEvals_ = std::max(0, interval);
   }
+  void setUseHybridFP16(bool enable) override;
   uint64_t getFullRebuilds() const override {
     return totalRebuilds_.load(std::memory_order_relaxed);
   }
   void reset() override {
-    models_[0].initialized = false;
-    models_[1].initialized = false;
+    if (nonFlatState_) {
+      nonFlatState_->models[0].initialized = false;
+      nonFlatState_->models[1].initialized = false;
+    }
     hasPrevByStm_ = {false, false};
     evalsSinceFullByStm_ = {0, 0};
     if (compactSlots_) {
@@ -86,12 +95,27 @@ public:
     if (branchOutputCache_) {
       branchOutputCache_->clear();
     }
+#if IO_CHESS_HAS_NEON_FP16
+    if (compactSlotsF16_) {
+      for (auto &stmSlots : *compactSlotsF16_) {
+        for (auto &slot : stmSlots) {
+          slot.valid = false;
+          slot.evalsSinceFull = 0;
+          slot.exValid.fill(0);
+        }
+      }
+    }
+    if (branchOutputCacheF16_) {
+      branchOutputCacheF16_->clear();
+    }
+#endif
   }
 
 private:
+  float applyEvalNormalization(float rawEval, const Board &board) const;
   static constexpr uint32_t kMagicWeights = 0x32454F4D; // MOE2
   static constexpr uint32_t kVersion = 1;
-  static constexpr int kPlySlots = 6;
+  static constexpr int kPlySlots = 16;
 
   /**
    * @brief Initializes the thread-local context from the pre-loaded shared
@@ -100,19 +124,29 @@ private:
   void init_from_shared_model(
       std::shared_ptr<const EvalContextMoECacheSharedModel> shared);
 
+  struct NonFlatState {
+    std::array<MoEDoubleAccumulator, 2> models{};
+    FactorizedInput scratchInput{};
+    std::array<FactorizedInput, 2> prevInputByStm{};
+  };
+
   BenchConfig cfg_{};
   std::shared_ptr<const EvalContextMoECacheSharedModel> sharedModel_{};
-  std::array<MoEDoubleAccumulator, 2> models_{};
+  std::unique_ptr<NonFlatState> nonFlatState_{};
 
   std::unique_ptr<std::array<std::array<MoECompactState, kPlySlots>, 2>>
       compactSlots_{};
   std::unique_ptr<MoECompactScratch> compactScratch_{};
   std::unique_ptr<BranchOutputCache> branchOutputCache_{};
+  bool useHybridFP16_ = false;
+#if IO_CHESS_HAS_NEON_FP16
+  std::unique_ptr<
+      std::array<std::array<MoECompactStateF16F32Acc, kPlySlots>, 2>>
+      compactSlotsF16_{};
+  std::unique_ptr<MoECompactScratchF16> compactScratchF16_{};
+  std::unique_ptr<BranchOutputCacheF16> branchOutputCacheF16_{};
+#endif
 
-  // Large feature tensor scratch reused across calls (non-Flat fallback).
-  FactorizedInput scratchInput_{};
-
-  std::array<FactorizedInput, 2> prevInputByStm_{};
   std::array<bool, 2> hasPrevByStm_{{false, false}};
 
   WDLConverter wdlConverter_;
@@ -121,7 +155,7 @@ private:
   int evalScaleBase_ = 750;
   int evalScaleWeight_ = 25;
   bool enableEvalNormalization_ = true;
-  int rebuildEveryNEvals_ = 1024;
+  int rebuildEveryNEvals_ = 10000;
   std::array<uint32_t, 2> evalsSinceFullByStm_{{0, 0}};
   std::atomic<uint64_t> totalRebuilds_{0};
 

@@ -53,8 +53,8 @@ if(EMSCRIPTEN)
     message(STATUS "Configuring for Emscripten (WASM)")
 
     # Optimization flags (WASM)
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -ffast-math -flto -fexceptions -msimd128 -DNDEBUG")
-    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -ffast-math -flto -fexceptions -msimd128 -DNDEBUG")
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast -flto -fexceptions -msimd128 -DNDEBUG")
+    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast -flto -fexceptions -msimd128 -DNDEBUG")
 
     # Build wasm engine without ONNX Runtime and require native bundle weights.
     set(IO_WASM_MODEL_PATH "${CMAKE_SOURCE_DIR}/../training/moe_cache/updated_loss_exported" CACHE PATH "Model directory embedded in wasm build")
@@ -127,10 +127,18 @@ else()
     message(STATUS "Configuring for Native (Linux/macOS)")
 
     # Keep native incremental evaluator hot path optimized even if the
-    # user configured a Debug build directory for diagnostics elsewhere.
+    # user configured a Debug build directory for diagnostics elsewhere,
+    # except in actual Debug configurations where -O0 -g is desired.
+    if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        set(NATIVE_ARCH_FLAG "-mcpu=native")
+    else()
+        set(NATIVE_ARCH_FLAG "-march=native")
+    endif()
+
     function(enable_native_perf_flags target_name)
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-            target_compile_options(${target_name} PRIVATE -O3 -march=native -ffast-math )
+            target_compile_options(${target_name} PRIVATE
+                $<$<NOT:$<CONFIG:Debug>>:-O3;${NATIVE_ARCH_FLAG};-fno-math-errno;-fno-trapping-math;-fno-signed-zeros;-freciprocal-math;-ffp-contract=fast>)
             target_link_options(${target_name} PRIVATE )
         endif()
     endfunction()
@@ -144,9 +152,9 @@ else()
 
     # Optimization flags (Native)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -ffast-math -march=native -fno-plt -funroll-loops -DNDEBUG")
+        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast ${NATIVE_ARCH_FLAG} -fno-plt -funroll-loops -DNDEBUG")
     else()
-        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -ffast-math -march=native -funroll-loops -DNDEBUG")
+        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast ${NATIVE_ARCH_FLAG} -funroll-loops -DNDEBUG")
     endif()
     set(CMAKE_CXX_FLAGS_DEBUG "-g -O0")
 

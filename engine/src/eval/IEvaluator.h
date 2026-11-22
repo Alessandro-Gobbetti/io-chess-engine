@@ -108,6 +108,14 @@ public:
   virtual void setIncrementalRebuildInterval(int interval) { (void)interval; }
 
   /**
+   * @brief Enables or disables Hybrid FP16 inference (FP32 accumulators) for
+   * supported neural network backends.
+   *
+   * @param enable True to use Hybrid FP16, false for exact FP32.
+   */
+  virtual void setUseHybridFP16(bool enable) { (void)enable; }
+
+  /**
    * @brief Retrieves the number of full feature rebuilds performed (for
    * profiling).
    *
@@ -119,4 +127,12 @@ public:
    * @brief Resets any stateful incremental evaluation caches (e.g. on ucinewgame).
    */
   virtual void reset() {}
+
+  /**
+   * @brief Returns the evaluation score for a theoretical draw (contempt/aggression aware).
+   */
+  virtual int drawScore(const Board &board) const {
+    (void)board;
+    return SearchConstants::DRAW_SCORE;
+  }
 };
