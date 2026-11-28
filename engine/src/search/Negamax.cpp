@@ -1238,17 +1238,24 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
 
   const int rfpMargin =
       shared_->config.reverseFutilityMargin * depth -
-      (improving ? shared_->config.reverseFutilityMargin / 2 : 0);
+      ((improving && depth >= 2) ? shared_->config.reverseFutilityMargin / 2
+                                 : 0);
   if (!pvNode && !inCheck && !singularSearch && depth <= 8 &&
       eval - rfpMargin >= beta && std::abs(beta) < TB_WIN_IN_MAX &&
       std::abs(eval) < TB_WIN_IN_MAX) {
-    return (eval + beta) / 2;
+    return eval - rfpMargin;
   }
 
   // Null Move Pruning
   if (!singularSearch && allowNull && !inCheck && !pvNode && depth >= 3 &&
       std::abs(beta) < TB_WIN_IN_MAX && eval >= beta &&
       board.hasNonPawnMaterial(board.sideToMove())) {
+    const chess::Color stm = board.sideToMove();
+    const int stmNonPawnPieces =
+        (board.us(stm) &
+         ~(board.pieces(PieceType::PAWN) | board.pieces(PieceType::KING)))
+            .count();
+
     board.makeNullMove();
     prevMove_[ply] = Move(0);
     prevPiece_[ply] = Piece::NONE;
@@ -1267,10 +1274,10 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     if (nullScore >= beta) {
       if (nullScore >= TB_WIN_IN_MAX)
         nullScore = beta;
-      if (depth < 12)
+      if (depth < 12 && (depth < 8 || stmNonPawnPieces > 1))
         return nullScore;
 
-      // Zugzwang verification search at high depth
+      // Zugzwang verification search at high depth or in 1-piece endgames
       int verifScore = alphaBeta(board, depth - 1 - R, beta - 1, beta, ply,
                                  false, extensions, false, cutnode);
       if (shared_->stop.load(std::memory_order_relaxed))
@@ -1638,7 +1645,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         } else {
           extension = 1;
         }
-      } else if (sBeta >= beta) {
+      } else if (!pvNode && sBeta >= beta) {
         return sBeta;
       } else if (cutnode) {
         extension = -1;
@@ -2146,7 +2153,18 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
       continue;
     }
 
-    // Delta pruning (disabled when searching near TB/mate scores)
+    int givesCheckCache = -1;
+    auto moveGivesCheck = [&]() -> bool {
+      if (givesCheckCache < 0) {
+        givesCheckCache =
+            (board.givesCheck(move) != chess::CheckType::NO_CHECK) ? 1 : 0;
+      }
+      return givesCheckCache == 1;
+    };
+    const bool isQueenPromo = move.typeOf() == Move::PROMOTION &&
+                              move.promotionType() == PieceType::QUEEN;
+
+    // Delta pruning (disabled for checks, promotions, and near TB/mate scores)
     if (!inCheck && staticEval != SearchConstants::INVALID_EVAL &&
         alpha < TB_WIN_IN_MAX && move.typeOf() != Move::PROMOTION) {
       Piece captured = board.at(move.to());
@@ -2156,13 +2174,15 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
       } else if (move.typeOf() == Move::ENPASSANT) {
         captureValue = SEE_PIECE_VALUES[0]; // Pawn
       }
-      if (staticEval + captureValue + shared_->config.deltaMargin < alpha) {
+      if (staticEval + captureValue + shared_->config.deltaMargin < alpha &&
+          !moveGivesCheck()) {
         continue;
       }
     }
 
-    // SEE filtering: skip losing captures in qsearch
-    if (!inCheck && !seeGe(board, move, 0)) {
+    // SEE filtering: skip losing captures in qsearch (keep checks at qsDepth == 0 and queen promotions)
+    if (!inCheck && !isQueenPromo && !seeGe(board, move, 0) &&
+        !(qsDepth == 0 && moveGivesCheck())) {
       continue;
     }
 

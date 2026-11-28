@@ -78,20 +78,19 @@ float TimeManager::getEvalMultiplier(float evalCp) const {
     return 1.2f;
   }
 
-  // Crushing or crushed: just play moves quickly
-  // Position is decided, extra thinking won't help much
-  if (absEval > 500.0f) {
-    return 0.5f;
+  // Crushing or crushed: reduce slightly, but still verify tactics
+  if (absEval > 750.0f) {
+    return 0.70f;
   }
 
-  // Clearly winning: convert safely, don't overthink
-  if (evalCp > 200.0f) {
-    return config_.winningMultiplier; // 0.65
+  // Clearly winning: convert safely without rushing into blunders
+  if (evalCp > 300.0f) {
+    return config_.winningMultiplier; // 0.85
   }
 
-  // Clearly losing: find swindle resources fast
-  if (evalCp < -200.0f) {
-    return config_.losingMultiplier; // 0.85
+  // Clearly losing: find swindle resources
+  if (evalCp < -300.0f) {
+    return config_.losingMultiplier; // 0.90
   }
 
   // Middle ground (100-200cp either way): normal thinking
@@ -429,6 +428,7 @@ bool TimeManager::shouldStop(int64_t elapsed, int depth, int bestMoveChanges,
 
   // Avoid starting another iteration that is likely to burn through hardLimit
   if (!allocation.isFixedMoveTime && depth >= 6 && elapsed > 0 &&
+      scoreDrops == 0 && bestMoveChanges < config_.instabilityThreshold &&
       elapsed >= (adjustedSoftLimit * 65) / 100 &&
       elapsed * 3 > allocation.hardLimit) {
     return true;

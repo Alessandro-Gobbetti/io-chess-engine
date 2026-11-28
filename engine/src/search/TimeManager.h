@@ -71,8 +71,8 @@ public:
     // Eval-based multipliers
     float criticalMultiplier = 1.4f; ///< Unclear position (±50cp).
     float edgeMultiplier = 1.0f;     ///< Slight edge (50-150cp).
-    float winningMultiplier = 0.65f; ///< Clear advantage (>200cp).
-    float losingMultiplier = 0.85f;  ///< Swindle mode (<-150cp).
+    float winningMultiplier = 0.85f; ///< Clear advantage (>300cp).
+    float losingMultiplier = 0.90f;  ///< Swindle mode (<-300cp).
 
     // Instability extension
     float maxInstabilityExtension = 2.0f; ///< Max extension factor.
