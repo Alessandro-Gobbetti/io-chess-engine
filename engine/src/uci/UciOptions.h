@@ -38,7 +38,15 @@ struct UciOptions {
   bool enableEvalNormalization = true; ///< Normalizes scores.
   int nativeRebuildEveryNEvals = 10000; ///< Incremental MoE rebuild interval.
   int syzygyProbeDepth = 5;            ///< Minimum search depth to probe Syzygy tablebases in-tree.
+#if defined(__ARM_NEON) && defined(__aarch64__) &&                             \
+    defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) &&                           \
+    defined(__ARM_FEATURE_FP16_FML)
+  bool useHybridFP16 = true;           ///< Use FP16 SIMD + FP32 accumulators (M2) when supported.
+#elif defined(__AVX2__) && defined(__F16C__)
+  bool useHybridFP16 = true;           ///< Use FP16 wHT + FP32 accumulators when supported.
+#else
   bool useHybridFP16 = false;          ///< Use FP16 SIMD + FP32 accumulators (M2) when supported.
+#endif
 
   SearchSharedData::SearchConfig searchConfig; ///< Search-specific heuristics configuration.
   

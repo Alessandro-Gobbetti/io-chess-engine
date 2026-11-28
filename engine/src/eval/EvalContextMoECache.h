@@ -26,13 +26,16 @@
  * @brief Contains the shared neural network weights.
  */
 struct EvalContextMoECacheSharedModel {
-  BenchConfig cfg;                  ///< Configuration of the MoE architecture.
-  SharedMoEWeights weights;         ///< Thread-safe shared weights container.
-  PackedCompactWeights packedWeights{}; ///< Contiguous packed weight views for SIMD.
+  BenchConfig cfg;          ///< Configuration of the MoE architecture.
+  SharedMoEWeights weights; ///< Thread-safe shared weights container.
+  PackedCompactWeights
+      packedWeights{}; ///< Contiguous packed weight views for SIMD.
 #if IO_CHESS_HAS_NEON_FP16
-  PackedWeightsF16 packedWeightsF16{}; ///< FP16-packed weights for NEON HybridFP16.
+  PackedWeightsF16
+      packedWeightsF16{}; ///< FP16-packed weights for NEON HybridFP16.
 #elif IO_CHESS_HAS_AVX2_F16C
-  PackedWeightsF16C packedWeightsF16C{}; ///< FP16 wHT weights for x86_64 AVX2+F16C.
+  PackedWeightsF16C
+      packedWeightsF16C{}; ///< FP16 wHT weights for x86_64 AVX2+F16C.
 #endif
 };
 

@@ -36,7 +36,9 @@ void UciOptions::printOptions() const {
   std::cout << "option name EvalNormalizationWeight type spin default 25 min 1 max 200\n";
   std::cout << "option name EnableEvalNormalization type check default true\n";
   std::cout << "option name NativeRebuildEveryNEvals type spin default 10000 min 0 max 1000000\n";
-  std::cout << "option name NativePrecision type combo default FP32 var FP32 var HybridFP16\n";
+  std::cout << "option name NativePrecision type combo default "
+            << (IO_CHESS_HAS_HYBRID_FP16 ? "HybridFP16" : "FP32")
+            << " var FP32 var HybridFP16\n";
   std::cout << "option name DisableTT type check default false\n";
   std::cout << "option name UCI_Chess960 type check default false\n";
   std::cout << "option name AutoSaveTTSnapshots type check default false\n";

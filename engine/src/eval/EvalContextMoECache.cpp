@@ -329,6 +329,9 @@ inline void copy_compact_state_fields(StateT &dst, const StateT &src,
       std::memcpy(dst.exPreAccum[(size_t)e].data(),
                   src.exPreAccum[(size_t)e].data(),
                   dst.exPreAccum[(size_t)e].size() * sizeof(float));
+      std::memcpy(dst.exPropRelu[(size_t)e].data(),
+                  src.exPropRelu[(size_t)e].data(),
+                  dst.exPropRelu[(size_t)e].size() * sizeof(BranchElemT));
       std::memcpy(dst.hiddenAcc[(size_t)e].data(),
                   src.hiddenAcc[(size_t)e].data(),
                   sizeof(float) * NET_EXPERT_HIDDEN);
@@ -372,17 +375,19 @@ inline StateT *evaluate_compact_slots(
   int bestDirty = dstDirty;
   uint32_t bestAge = dstEligible ? dst.evalsSinceFull : UINT32_MAX;
 
-  for (int sIdx = 0; sIdx < PlySlots; ++sIdx) {
-    if (sIdx == dstIdx)
-      continue;
-    const StateT &cand = stmSlots[(size_t)sIdx];
-    if (!isEligible(cand))
-      continue;
-    const int d = countDirty(cand);
-    if (d < bestDirty || (d == bestDirty && cand.evalsSinceFull < bestAge)) {
-      bestDirty = d;
-      bestSrc = sIdx;
-      bestAge = cand.evalsSinceFull;
+  if (!(dstEligible && dstDirty <= 1)) {
+    for (int sIdx = 0; sIdx < PlySlots; ++sIdx) {
+      if (sIdx == dstIdx)
+        continue;
+      const StateT &cand = stmSlots[(size_t)sIdx];
+      if (!isEligible(cand))
+        continue;
+      const int d = countDirty(cand);
+      if (d < bestDirty || (d == bestDirty && cand.evalsSinceFull < bestAge)) {
+        bestDirty = d;
+        bestSrc = sIdx;
+        bestAge = cand.evalsSinceFull;
+      }
     }
   }
 
@@ -439,7 +444,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 
 #if IO_CHESS_HAS_NEON_FP16
     if (useHybridFP16_ && compactSlotsF16_ && compactScratchF16_) {
-      constexpr uint32_t kMaxF16RebuildInterval = 32u;
+      constexpr uint32_t kMaxF16RebuildInterval = 128u;
       const uint32_t effectiveRebuild =
           (rebuildEveryNEvals_ == 0)
               ? kMaxF16RebuildInterval
