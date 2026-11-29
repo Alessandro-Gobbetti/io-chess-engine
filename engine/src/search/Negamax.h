@@ -87,6 +87,9 @@ private:
   void getCorrKeys(const Board &board, int ply, uint16_t &pKey,
                    uint16_t &npKeyW, uint16_t &npKeyB) const;
 
+  bool prepareChildCorrKeys(const Board &boardBefore, Move move, int ply) const;
+  bool prepareChildCorrKeysNull(const Board &boardBefore, int ply) const;
+
   // Search context tracking arrays
   std::array<Move, SearchConstants::MAX_PLY> prevMove_;  ///< Records the move made at each ply to reach the current state.
   std::array<Piece, SearchConstants::MAX_PLY> prevPiece_{}; ///< Records the piece that moved at each ply.

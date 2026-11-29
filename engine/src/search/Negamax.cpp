@@ -1089,6 +1089,84 @@ void Negamax::getCorrKeys(const Board &board, int ply, uint16_t &pKey,
   }
 }
 
+bool Negamax::prepareChildCorrKeysNull(const Board &boardBefore,
+                                       int ply) const {
+  if (ply < 0 || ply + 1 >= SearchConstants::MAX_PLY)
+    return false;
+  const uint64_t parentHash = boardBefore.hash();
+  if (parentHash == 0 || cachedCorrPosHash_[ply] != parentHash)
+    return false;
+  cachedPawnKey_[ply + 1] = cachedPawnKey_[ply];
+  cachedNonPawnKey_[ply + 1][0] = cachedNonPawnKey_[ply][0];
+  cachedNonPawnKey_[ply + 1][1] = cachedNonPawnKey_[ply][1];
+  return true;
+}
+
+bool Negamax::prepareChildCorrKeys(const Board &boardBefore, Move move,
+                                   int ply) const {
+  if (ply < 0 || ply + 1 >= SearchConstants::MAX_PLY)
+    return false;
+  const uint64_t parentHash = boardBefore.hash();
+  if (parentHash == 0 || cachedCorrPosHash_[ply] != parentHash)
+    return false;
+
+  uint16_t pKey = cachedPawnKey_[ply];
+  uint16_t npW = cachedNonPawnKey_[ply][0];
+  uint16_t npB = cachedNonPawnKey_[ply][1];
+
+  auto toggle = [&](Piece p, Square sq) {
+    if (p == Piece::NONE || p.type() == PieceType::KING)
+      return;
+    const uint16_t delta = static_cast<uint16_t>(
+        pieceSquareHash[static_cast<int>(p.internal())][sq.index()] &
+        16383ULL);
+    if (p.type() == PieceType::PAWN) {
+      pKey ^= delta;
+    } else if (p.color() == Color::WHITE) {
+      npW ^= delta;
+    } else {
+      npB ^= delta;
+    }
+  };
+
+  const Square from = move.from();
+  const Square to = move.to();
+  const uint16_t mtype = move.typeOf();
+
+  if (mtype == Move::CASTLING) {
+    const Piece rook = boardBefore.at(to);
+    const Square rookTo =
+        Square::castling_rook_square(to > from, boardBefore.sideToMove());
+    toggle(rook, to);
+    toggle(rook, rookTo);
+  } else if (mtype == Move::PROMOTION) {
+    const Piece moving = boardBefore.at(from);
+    const Piece captured = boardBefore.at(to);
+    const Piece promoPiece(move.promotionType(), boardBefore.sideToMove());
+    toggle(moving, from);
+    toggle(captured, to);
+    toggle(promoPiece, to);
+  } else if (mtype == Move::ENPASSANT) {
+    const Piece moving = boardBefore.at(from);
+    const Square epCapSq(to.file(), from.rank());
+    const Piece epCaptured = boardBefore.at(epCapSq);
+    toggle(moving, from);
+    toggle(moving, to);
+    toggle(epCaptured, epCapSq);
+  } else {
+    const Piece moving = boardBefore.at(from);
+    const Piece captured = boardBefore.at(to);
+    toggle(moving, from);
+    toggle(captured, to);
+    toggle(moving, to);
+  }
+
+  cachedPawnKey_[ply + 1] = pKey;
+  cachedNonPawnKey_[ply + 1][0] = npW;
+  cachedNonPawnKey_[ply + 1][1] = npB;
+  return true;
+}
+
 int Negamax::applyCorrHist(int rawEval, const Board &board, int ply) const {
   const int hfm = std::min(100, static_cast<int>(board.halfMoveClock()));
   int eval = rawEval * (200 - hfm) / 200;
@@ -1367,8 +1445,11 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
          ~(board.pieces(PieceType::PAWN) | board.pieces(PieceType::KING)))
             .count();
 
+    const bool childCorrReady = prepareChildCorrKeysNull(board, ply);
     board.makeNullMove();
     tt_.prefetch(board.hash());
+    if (childCorrReady)
+      cachedCorrPosHash_[ply + 1] = board.hash();
     prevMove_[ply] = Move(0);
     prevPiece_[ply] = Piece::NONE;
 
@@ -1456,8 +1537,11 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         const Move move = probcutMoves[i];
         if (seeGe(board, move, threshold)) {
           Piece movingPieceCopy = board.at(move.from());
+          const bool childCorrReady = prepareChildCorrKeys(board, move, ply);
           board.makeMove(move);
           tt_.prefetch(board.hash());
+          if (childCorrReady)
+            cachedCorrPosHash_[ply + 1] = board.hash();
           prevMove_[ply] = move;
           prevPiece_[ply] = movingPieceCopy;
 
@@ -1778,8 +1862,11 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
 
     // Record moving piece before makeMove (after makeMove, the square is empty)
     Piece movingPieceCopy = board.at(move.from());
+    const bool childCorrReady = prepareChildCorrKeys(board, move, ply);
     board.makeMove(move);
     tt_.prefetch(board.hash());
+    if (childCorrReady)
+      cachedCorrPosHash_[ply + 1] = board.hash();
     prevMove_[ply] = move; // Track move for child nodes (recapture/countermove)
     prevPiece_[ply] = movingPieceCopy; // Track piece for Continuation History
 
@@ -2225,23 +2312,31 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
     }
   }
 
-  // TT move + MVV-LVA + promotion piece type scoring
+  // TT move + MVV-LVA + captureHist + promotion piece type scoring
   for (auto &m : moves) {
     if (ttMove != Move(0) && m == ttMove) {
       m.setScore(20000);
       continue;
     }
     int score = 0;
-    int attackerType = static_cast<int>(board.at(m.from()).type());
+    const Piece attacker = board.at(m.from());
+    const int attackerType = static_cast<int>(attacker.type());
+    const int attackerPiece = static_cast<int>(attacker);
+    int capturedType = 6; // NONE
     if (m.typeOf() == Move::ENPASSANT) {
-      score = SEE_PIECE_VALUES[static_cast<int>(PieceType::PAWN)] * 4 -
+      capturedType = static_cast<int>(PieceType::PAWN);
+      score = SEE_PIECE_VALUES[capturedType] * 4 -
               SEE_PIECE_VALUES[attackerType] / 16;
     } else {
       Piece captured = board.at(m.to());
       if (captured != Piece::NONE) {
-        score = SEE_PIECE_VALUES[static_cast<int>(captured.type())] * 4 -
+        capturedType = static_cast<int>(captured.type());
+        score = SEE_PIECE_VALUES[capturedType] * 4 -
                 SEE_PIECE_VALUES[attackerType] / 16;
       }
+    }
+    if (capturedType < 6 && attackerPiece < 12) {
+      score += h_->captureHist_[attackerPiece][m.to().index()][capturedType] / 64;
     }
     if (m.typeOf() == Move::PROMOTION) {
       PieceType pt = m.promotionType();
@@ -2313,8 +2408,11 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
     movesPlayed++;
 
     Piece movingPiece = board.at(move.from());
+    const bool childCorrReady = prepareChildCorrKeys(board, move, ply);
     board.makeMove(move);
     tt_.prefetch(board.hash());
+    if (childCorrReady)
+      cachedCorrPosHash_[ply + 1] = board.hash();
     prevMove_[ply] = move;
     prevPiece_[ply] = movingPiece;
 
