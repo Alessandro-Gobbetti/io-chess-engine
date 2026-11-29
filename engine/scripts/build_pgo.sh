@@ -27,9 +27,18 @@ echo "[1/3] Configuring & building instrumented binary (${BUILD_GEN})..."
 cmake -S "${ENGINE_DIR}" -B "${BUILD_GEN}" -DCMAKE_BUILD_TYPE=Release -DIO_PGO_MODE=GENERATE
 cmake --build "${BUILD_GEN}" --target io-chess -j "${JOBS}"
 
+IS_GNU=0
+if grep -qE "^CMAKE_CXX_COMPILER_ID:(STRING=)?GNU$" "${BUILD_GEN}/CMakeCache.txt"; then
+  IS_GNU=1
+fi
+
 echo "[2/3] Collecting representative 4-thread search profile (~15s)..."
 rm -rf "${PROF_DIR}" "${MERGED_PROF}"
 mkdir -p "${PROF_DIR}"
+
+if [[ "${IS_GNU}" -eq 1 ]]; then
+  find "${BUILD_GEN}" -name '*.gcda' -delete
+fi
 
 LLVM_PROFILE_FILE="${PROF_DIR}/pgo-%p.profraw" python3 - "${BUILD_GEN}/io-chess" "${MODEL_DIR}" <<'PYEOF'
 import subprocess, sys
@@ -77,18 +86,33 @@ if p.returncode != 0:
     sys.exit(p.returncode)
 PYEOF
 
-if command -v xcrun >/dev/null 2>&1 && xcrun -f llvm-profdata >/dev/null 2>&1; then
-  xcrun llvm-profdata merge -output="${MERGED_PROF}" "${PROF_DIR}"/*.profraw
-elif command -v llvm-profdata >/dev/null 2>&1; then
-  llvm-profdata merge -output="${MERGED_PROF}" "${PROF_DIR}"/*.profraw
+if [[ "${IS_GNU}" -eq 1 ]]; then
+  GCDA_COUNT="$(find "${BUILD_GEN}" -name '*.gcda' | wc -l | tr -d ' ')"
+  if [[ "${GCDA_COUNT}" -eq 0 ]]; then
+    echo "Error: No .gcda profile files were generated in ${BUILD_GEN}." >&2
+    exit 1
+  fi
+  echo "[3/3] Rebuilding PGO-optimized binary with GCC (${BUILD_USE}/io-chess)..."
+  cmake -S "${ENGINE_DIR}" -B "${BUILD_GEN}" -DCMAKE_BUILD_TYPE=Release \
+    -DIO_PGO_MODE=USE -DIO_PGO_PROFILE="${BUILD_GEN}"
+  cmake --build "${BUILD_GEN}" --target io-chess -j "${JOBS}"
+  mkdir -p "${BUILD_USE}"
+  cp "${BUILD_GEN}/io-chess" "${BUILD_USE}/io-chess"
 else
-  echo "Error: llvm-profdata not found to merge Clang .profraw profiles." >&2
-  exit 1
+  if command -v xcrun >/dev/null 2>&1 && xcrun -f llvm-profdata >/dev/null 2>&1; then
+    xcrun llvm-profdata merge -output="${MERGED_PROF}" "${PROF_DIR}"/*.profraw
+  elif command -v llvm-profdata >/dev/null 2>&1; then
+    llvm-profdata merge -output="${MERGED_PROF}" "${PROF_DIR}"/*.profraw
+  else
+    echo "Error: llvm-profdata not found to merge Clang .profraw profiles." >&2
+    exit 1
+  fi
+
+  echo "[3/3] Configuring & building PGO-optimized binary (${BUILD_USE})..."
+  cmake -S "${ENGINE_DIR}" -B "${BUILD_USE}" -DCMAKE_BUILD_TYPE=Release \
+    -DIO_PGO_MODE=USE -DIO_PGO_PROFILE="${MERGED_PROF}"
+  cmake --build "${BUILD_USE}" --target io-chess -j "${JOBS}"
 fi
 
-echo "[3/3] Configuring & building PGO-optimized binary (${BUILD_USE})..."
-cmake -S "${ENGINE_DIR}" -B "${BUILD_USE}" -DCMAKE_BUILD_TYPE=Release \
-  -DIO_PGO_MODE=USE -DIO_PGO_PROFILE="${MERGED_PROF}"
-cmake --build "${BUILD_USE}" --target io-chess -j "${JOBS}"
-
+rm -rf "${BUILD_GEN}"
 echo "Done! PGO binary: ${BUILD_USE}/io-chess"
