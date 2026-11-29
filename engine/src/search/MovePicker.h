@@ -25,7 +25,8 @@ class Negamax;
  */
 class MovePicker {
 private:
-  const Movelist &allMoves_;   ///< Reference to all legal moves generated for the current node.
+  Movelist &allMoves_;         ///< Reference to legal moves (populated lazily if allMovesGenerated_ is false).
+  bool allMovesGenerated_ = true;
   
   // === OPTIMIZATION: Fixed-size arrays to avoid dynamic allocations ===
   // Max legal moves in any chess position is 218, but typical positions have <50
@@ -90,7 +91,7 @@ public:
    * @param countermove Candidate countermove.
    */
   MovePicker(
-      const Movelist &moves, Move ttMove,
+      Movelist &moves, Move ttMove,
       const std::array<std::array<Move, 2>, SearchConstants::MAX_PLY> *killers,
       const std::array<std::array<std::array<std::array<std::array<int16_t, 64>, 64>, 2>, 2>, 2> *history,
       const std::array<std::array<std::array<int16_t, 7>, 64>, 12> *captureHist,
@@ -100,8 +101,9 @@ public:
       std::array<int, MAX_MOVES> &quietScores,
       std::array<Move, MAX_MOVES> &badCaptures,
       int ply, int threadId = 0, Move countermove = Move(0),
-      uint64_t enemyPawnThreats = 0ULL)
-      : allMoves_(moves), captures_(captures), captureScores_(captureScores),
+      uint64_t enemyPawnThreats = 0ULL, bool allMovesGenerated = true)
+      : allMoves_(moves), allMovesGenerated_(allMovesGenerated),
+        captures_(captures), captureScores_(captureScores),
         quiets_(quiets), quietScores_(quietScores),
         badCaptures_(badCaptures), ttMove_(ttMove),
         countermove_(countermove),

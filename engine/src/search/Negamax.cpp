@@ -76,6 +76,116 @@ inline uint64_t computeEnemyPawnAttacks(const Board &board, Color us) {
     return ((pawns << 9) & kNotFileA) | ((pawns << 7) & kNotFileH);
   }
 }
+
+bool isLegalTTMove(const Board &board, Move move, bool inCheck) {
+  if (move.move() == Move::NO_MOVE)
+    return false;
+  const Square from = move.from();
+  const Square to = move.to();
+  if (from == to)
+    return false;
+
+  const Piece piece = board.at(from);
+  const Color stm = board.sideToMove();
+  if (piece == Piece::NONE || piece.color() != stm)
+    return false;
+
+  const PieceType pt = piece.type();
+  if (move.typeOf() != Move::NORMAL || inCheck || pt == PieceType::KING) {
+    int pgt = chess::PieceGenType::PAWN;
+    if (pt == PieceType::KNIGHT)
+      pgt = chess::PieceGenType::KNIGHT;
+    else if (pt == PieceType::BISHOP)
+      pgt = chess::PieceGenType::BISHOP;
+    else if (pt == PieceType::ROOK)
+      pgt = chess::PieceGenType::ROOK;
+    else if (pt == PieceType::QUEEN)
+      pgt = chess::PieceGenType::QUEEN;
+    else if (pt == PieceType::KING)
+      pgt = chess::PieceGenType::KING;
+
+    Movelist tmp;
+    chess::movegen::legalmoves<chess::movegen::MoveGenType::ALL>(tmp, board,
+                                                                 pgt);
+    for (const auto &m : tmp) {
+      if (m == move)
+        return true;
+    }
+    return false;
+  }
+
+  // Normal non-king move in non-check position: require clean promotion bits
+  if ((move.move() & (3 << 12)) != 0)
+    return false;
+
+  const Piece captured = board.at(to);
+  if (captured != Piece::NONE &&
+      (captured.color() == stm || captured.type() == PieceType::KING))
+    return false;
+
+  const Bitboard occ = board.occ();
+  const Bitboard toBB = Bitboard::fromSquare(to);
+
+  if (pt == PieceType::PAWN) {
+    if (to.rank() == chess::Rank::RANK_1 || to.rank() == chess::Rank::RANK_8)
+      return false;
+    if (captured != Piece::NONE) {
+      if ((chess::attacks::pawn(stm, from) & toBB).empty())
+        return false;
+    } else {
+      const int diff = to.index() - from.index();
+      if (stm == Color::WHITE) {
+        const bool singlePush = (diff == 8);
+        const bool doublePush =
+            (diff == 16 && from.rank() == chess::Rank::RANK_2 &&
+             board.at(Square(from.index() + 8)) == Piece::NONE);
+        if (!singlePush && !doublePush)
+          return false;
+      } else {
+        const bool singlePush = (diff == -8);
+        const bool doublePush =
+            (diff == -16 && from.rank() == chess::Rank::RANK_7 &&
+             board.at(Square(from.index() - 8)) == Piece::NONE);
+        if (!singlePush && !doublePush)
+          return false;
+      }
+    }
+  } else if (pt == PieceType::KNIGHT) {
+    if ((chess::attacks::knight(from) & toBB).empty())
+      return false;
+  } else if (pt == PieceType::BISHOP) {
+    if ((chess::attacks::bishop(from, occ) & toBB).empty())
+      return false;
+  } else if (pt == PieceType::ROOK) {
+    if ((chess::attacks::rook(from, occ) & toBB).empty())
+      return false;
+  } else if (pt == PieceType::QUEEN) {
+    if ((chess::attacks::queen(from, occ) & toBB).empty())
+      return false;
+  } else {
+    return false;
+  }
+
+  // Pin legality: moving from->to cannot expose kingSq to an enemy slider ray
+  const Square kingSq = board.kingSq(stm);
+  const Bitboard occAfter = (occ ^ Bitboard::fromSquare(from)) | toBB;
+  const Bitboard notTo = ~toBB;
+  const Color enemy = ~stm;
+  const Bitboard diagSliders =
+      (board.pieces(PieceType::BISHOP, enemy) |
+       board.pieces(PieceType::QUEEN, enemy)) &
+      notTo;
+  if (!(chess::attacks::bishop(kingSq, occAfter) & diagSliders).empty())
+    return false;
+  const Bitboard orthoSliders =
+      (board.pieces(PieceType::ROOK, enemy) |
+       board.pieces(PieceType::QUEEN, enemy)) &
+      notTo;
+  if (!(chess::attacks::rook(kingSq, occAfter) & orthoSliders).empty())
+    return false;
+
+  return true;
+}
 } // namespace
 
 // Helper: Normalize mate/TB scores for transposition table storage
@@ -1076,8 +1186,6 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   uint64_t posKey = board.hash();
   searchKeys_[ply] = posKey;
 
-  tt_.prefetch(posKey); // Prefetch TT entry to hide memory latency
-
   // Probe tablebase BEFORE TT to prevent cache pollution hiding guaranteed
   // wins. Gated by SyzygyProbeDepth (0 means probe at any depth, default is 5).
   // Use lockless, thread-safe probeWDL only (never call non-thread-safe
@@ -1130,10 +1238,13 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   // posKey already defined above
 
   // Force ttHit to false during singular extension search to ensure proper
-  // verification
+  // verification; otherwise probe search entries + eval slot in one lookup.
   bool ttHit = false;
+  int16_t cachedScore = 0;
+  bool ttEvalHit = false;
   if (!singularSearch) {
-    ttHit = tt_.probe(posKey, depth, ttScore, ttMove, ttDepth, foundBound);
+    ttHit = tt_.probeWithEval(posKey, depth, ttScore, ttMove, ttDepth,
+                              foundBound, !inCheck, cachedScore, ttEvalHit);
     if (ttHit) {
       ++localTtHits_;
     }
@@ -1169,12 +1280,12 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   int staticEval = SearchConstants::INVALID_EVAL;
   int eval = SearchConstants::INVALID_EVAL;
   int rawEval = SearchConstants::INVALID_EVAL; // Uncorrected eval for TT storage
-  int16_t cachedScore = 0;
   bool evalComputed = false;
-  bool ttEvalHit = false;
 
   if (!inCheck) {
-    ttEvalHit = tt_.probeEval(posKey, cachedScore);
+    if (!ttEvalHit && singularSearch) {
+      ttEvalHit = tt_.probeEval(posKey, cachedScore);
+    }
     if (ttEvalHit) {
       rawEval = cachedScore;
       staticEval = applyCorrHist(rawEval, board, ply);
@@ -1257,6 +1368,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
             .count();
 
     board.makeNullMove();
+    tt_.prefetch(board.hash());
     prevMove_[ply] = Move(0);
     prevPiece_[ply] = Piece::NONE;
 
@@ -1345,6 +1457,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         if (seeGe(board, move, threshold)) {
           Piece movingPieceCopy = board.at(move.from());
           board.makeMove(move);
+          tt_.prefetch(board.hash());
           prevMove_[ply] = move;
           prevPiece_[ply] = movingPieceCopy;
 
@@ -1381,60 +1494,68 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   // Move Generation and Ordering
   // --------------------------------------------------------------
 
-  // Generate and score moves
+  // Validate TT move cleanly first so interior TT-move cutoffs avoid full
+  // legal move generation until MovePicker actually needs Phase 2+ moves.
   Movelist moves;
-  MoveGen::generateLegalMoves(moves, board);
+  bool movesGenerated = false;
+  if (ply > 0 && ttMove != Move(0) && !singularSearch) {
+    if (!isLegalTTMove(board, ttMove, inCheck)) {
+      ttMove = Move(0);
+    }
+  }
 
-  // Filter root moves if searchMoves or MultiPV exclusions are active.
-  if (ply == 0) {
-    if (!searchMoves_.empty()) {
-      Movelist filteredMoves;
-      for (const Move &m : moves) {
-        for (const Move &sm : searchMoves_) {
-          if (m == sm) {
+  if (ply == 0 || ttMove == Move(0) || singularSearch) {
+    MoveGen::generateLegalMoves(moves, board);
+    movesGenerated = true;
+
+    // Filter root moves if searchMoves or MultiPV exclusions are active.
+    if (ply == 0) {
+      if (!searchMoves_.empty()) {
+        Movelist filteredMoves;
+        for (const Move &m : moves) {
+          for (const Move &sm : searchMoves_) {
+            if (m == sm) {
+              filteredMoves.add(m);
+              break;
+            }
+          }
+        }
+        moves = filteredMoves;
+      }
+      if (!excludedRootMoves_.empty()) {
+        Movelist filteredMoves;
+        for (const Move &m : moves) {
+          bool excluded = false;
+          for (const Move &ex : excludedRootMoves_) {
+            if (m == ex) {
+              excluded = true;
+              break;
+            }
+          }
+          if (!excluded) {
             filteredMoves.add(m);
-            break;
           }
         }
+        moves = filteredMoves;
       }
-      moves = filteredMoves;
     }
-    if (!excludedRootMoves_.empty()) {
-      Movelist filteredMoves;
-      for (const Move &m : moves) {
-        bool excluded = false;
-        for (const Move &ex : excludedRootMoves_) {
-          if (m == ex) {
-            excluded = true;
-            break;
-          }
-        }
-        if (!excluded) {
-          filteredMoves.add(m);
-        }
-      }
-      moves = filteredMoves;
-    }
-  }
 
-  // Checkmate or stalemate
-  if (moves.size() == 0) {
-    return inCheck ? -mateScore(ply) : evalCtx_.drawScore(board);
-  }
-
-  // The TT might return a move that is illegal in this position (hash
-  // collision). Using an invalid move will cause crashes when accessing
-  // squares or making moves.
-  if (ttMove != Move(0)) {
-    bool isValid = false;
-    for (const auto &m : moves) {
-      if (m == ttMove) {
-        isValid = true;
-        break;
-      }
+    // Checkmate or stalemate
+    if (moves.size() == 0) {
+      return inCheck ? -mateScore(ply) : evalCtx_.drawScore(board);
     }
-    if (!isValid) {
-      ttMove = Move(0); // Discard corrupted/invalid TT move
+
+    if (ttMove != Move(0)) {
+      bool isValid = false;
+      for (const auto &m : moves) {
+        if (m == ttMove) {
+          isValid = true;
+          break;
+        }
+      }
+      if (!isValid) {
+        ttMove = Move(0); // Discard invalid/filtered TT move
+      }
     }
   }
 
@@ -1480,7 +1601,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
                     &h_->captureHist_, h_->captures_[ply],
                     h_->captureScores_[ply], h_->quiets_[ply],
                     h_->quietScores_[ply], h_->badCaptures_[ply], ply,
-                    threadId_, countermove, enemyPawnThreats);
+                    threadId_, countermove, enemyPawnThreats, movesGenerated);
 
   // Late Move Pruning threshold
   int lmpThreshold = shared_->config.lmpBase + depth * depth / (2 - improving);
@@ -1658,6 +1779,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     // Record moving piece before makeMove (after makeMove, the square is empty)
     Piece movingPieceCopy = board.at(move.from());
     board.makeMove(move);
+    tt_.prefetch(board.hash());
     prevMove_[ply] = move; // Track move for child nodes (recapture/countermove)
     prevPiece_[ply] = movingPieceCopy; // Track piece for Continuation History
 
@@ -2003,12 +2125,15 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
 
   searchKeys_[ply] = posKey;
 
-  // Full TT probe with bound checking
+  // Full TT probe with bound checking + static eval lookup
   Move ttMove = Move(0);
   int ttScore;
   int ttDepth = -1;
   Bound foundBound = Bound::NONE;
-  bool ttHit = tt_.probe(posKey, 0, ttScore, ttMove, ttDepth, foundBound);
+  int16_t cachedScore = 0;
+  bool ttEvalHit = false;
+  bool ttHit = tt_.probeWithEval(posKey, 0, ttScore, ttMove, ttDepth, foundBound,
+                                 !inCheck, cachedScore, ttEvalHit);
   if (ttHit) {
     ++localTtHits_;
   }
@@ -2035,9 +2160,8 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
   int staticEval = SearchConstants::INVALID_EVAL;
 
   if (!inCheck) {
-    // Compute or retrieve raw eval
-    int16_t cachedScore;
-    if (tt_.probeEval(posKey, cachedScore)) {
+    // Reuse cached raw eval from combined TT probe if found
+    if (ttEvalHit) {
       rawEval = cachedScore;
     } else {
       rawEval = evalCtx_.evaluate(board, ply);
@@ -2190,6 +2314,7 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
 
     Piece movingPiece = board.at(move.from());
     board.makeMove(move);
+    tt_.prefetch(board.hash());
     prevMove_[ply] = move;
     prevPiece_[ply] = movingPiece;
 

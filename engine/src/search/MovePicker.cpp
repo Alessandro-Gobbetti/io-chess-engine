@@ -204,6 +204,11 @@ void MovePicker::generateAndScoreCaptures(const Board &board,
   if (capturesGenerated_ && killersGenerated_)
     return;
 
+  if (!allMovesGenerated_) {
+    MoveGen::generateLegalMoves(allMoves_, board);
+    allMovesGenerated_ = true;
+  }
+
   Move k1 = (*killers_)[ply_][0];
   Move k2 = (*killers_)[ply_][1];
   bool foundK1 = false;

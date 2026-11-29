@@ -226,6 +226,13 @@ public:
              int &entryDepth, Bound &entryBound) const;
 
   /**
+   * @brief Probes search entries and static eval slot in a single cluster lookup.
+   */
+  bool probeWithEval(uint64_t key, int depth, int &score, Move &bestMove,
+                     int &entryDepth, Bound &entryBound, bool wantEval,
+                     int16_t &staticEval, bool &hasStaticEval) const;
+
+  /**
    * @brief Lightly probes the TT just to extract the best move (for move ordering).
    */
   Move probeMove(uint64_t key) const;

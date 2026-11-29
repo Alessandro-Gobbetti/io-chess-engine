@@ -184,6 +184,79 @@ bool TranspositionTable::probe(uint64_t key, int depth, int &score,
   return foundCutoff;
 }
 
+bool TranspositionTable::probeWithEval(uint64_t key, int depth, int &score,
+                                       Move &bestMove, int &entryDepth,
+                                       Bound &entryBound, bool wantEval,
+                                       int16_t &staticEval,
+                                       bool &hasStaticEval) const {
+  hasStaticEval = false;
+  if (disableTT_.load(std::memory_order_relaxed) || !table_)
+    return false;
+
+  const Cluster &cluster = table_[index(key)];
+  int maxMoveDepth = -1000;
+  int maxScorePriority = -1000;
+  int maxCutoffPriority = -1000;
+  bool foundCutoff = false;
+  int16_t fallbackEval = SearchConstants::INVALID_EVAL;
+  bool hasFallbackEval = false;
+
+  for (int i = 0; i < 3; ++i) {
+    uint64_t d;
+    if (cluster.entries[i].probe(key, d)) {
+      uint16_t move = TTEntry::getMove(d);
+      uint8_t eDepth = TTEntry::getDepth(d);
+      uint8_t eAge = TTEntry::getAge(d);
+      Bound boundRaw = TTEntry::getBound(d);
+
+      Bound bound = static_cast<Bound>(static_cast<uint8_t>(boundRaw) & 0x3);
+      int16_t eScore = TTEntry::getScore(d);
+      int priority = static_cast<int>(eDepth) - ageDiff(eAge);
+
+      if (move != 0 && priority > maxMoveDepth) {
+        maxMoveDepth = priority;
+        bestMove = Move(move);
+      }
+
+      if (static_cast<int>(eDepth) >= depth) {
+        if (!foundCutoff || priority > maxCutoffPriority) {
+          maxCutoffPriority = priority;
+          score = eScore;
+          entryDepth = static_cast<int>(eDepth);
+          entryBound = bound;
+          foundCutoff = true;
+        }
+      } else if (!foundCutoff && priority > maxScorePriority) {
+        maxScorePriority = priority;
+        score = eScore;
+        entryDepth = static_cast<int>(eDepth);
+        entryBound = bound;
+      }
+
+      if (wantEval && !hasFallbackEval &&
+          !(static_cast<uint8_t>(boundRaw) &
+            static_cast<uint8_t>(Bound::LAZY_MASK))) {
+        int16_t sEval = TTEntry::getStaticEval(d);
+        if (sEval != SearchConstants::INVALID_EVAL) {
+          fallbackEval = sEval;
+          hasFallbackEval = true;
+        }
+      }
+    }
+  }
+
+  if (wantEval) {
+    if (cluster.eval.probe(key, staticEval)) {
+      hasStaticEval = true;
+    } else if (hasFallbackEval) {
+      staticEval = fallbackEval;
+      hasStaticEval = true;
+    }
+  }
+
+  return foundCutoff;
+}
+
 Move TranspositionTable::probeMove(uint64_t key) const {
   if (disableTT_.load(std::memory_order_relaxed) || !table_)
     return Move(Move::NO_MOVE);
