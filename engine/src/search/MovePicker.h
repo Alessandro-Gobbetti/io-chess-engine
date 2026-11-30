@@ -51,7 +51,6 @@ private:
   const std::array<std::array<std::array<int16_t, 7>, 64>, 12> *captureHist_; ///< Pointer to global capture history table [attacker][to][capturedType].
   
   int ply_;          ///< Current distance from root.
-  int threadId_;     ///< Thread ID for diversified move ordering in Lazy SMP.
   uint64_t enemyPawnThreats_ = 0ULL; ///< Bitboard of squares attacked by enemy pawns.
 
   int nextCapture_ = 0;          ///< Index of the next capture to return.
@@ -105,10 +104,12 @@ public:
       : allMoves_(moves), allMovesGenerated_(allMovesGenerated),
         captures_(captures), captureScores_(captureScores),
         quiets_(quiets), quietScores_(quietScores),
-        badCaptures_(badCaptures), ttMove_(ttMove),
-        countermove_(countermove),
-        killers_(killers), history_(history), captureHist_(captureHist), 
-        ply_(ply), threadId_(threadId), enemyPawnThreats_(enemyPawnThreats) {}
+        ttMove_(ttMove), countermove_(countermove),
+        killers_(killers), history_(history), captureHist_(captureHist),
+        ply_(ply), enemyPawnThreats_(enemyPawnThreats),
+        badCaptures_(badCaptures) {
+    (void)threadId;
+  }
 
   bool hasLastQuietScore() const { return hasLastQuietScore_; }
   int lastQuietScore() const { return lastQuietScore_; }

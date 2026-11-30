@@ -157,16 +157,7 @@ const SimpleEvalContext::Score SimpleEvalContext::PSQT[6][64] = {
      {0, -40},    {10, -60},   {30, -80},  {20, -200}}};
 
 // =============================================================================
-//  2. HELPERS
-// =============================================================================
-
-// Helper: Get mirror square
-static inline int mirror(int sq) {
-    return sq ^ 56;
-}
-
-// =============================================================================
-//  3. THE NEW EVALUATE FUNCTION
+//  2. THE NEW EVALUATE FUNCTION
 // =============================================================================
 
 float SimpleEvalContext::evaluate(const Board &board, int ply) {

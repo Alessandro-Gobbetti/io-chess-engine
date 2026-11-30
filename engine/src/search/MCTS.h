@@ -73,6 +73,7 @@ private:
   // MCTS parameters
   float explorationConstant_ = 1.41f; ///< Weight of exploration in UCB formula.
   int maxPlayouts_ = 100000;          ///< Hard limit on search iterations.
+  int moveOverheadMs_ = 150;          ///< Move overhead margin in milliseconds.
 
   InfoCallback infoCallback_; ///< Callback for UCI info updates.
 
@@ -91,14 +92,25 @@ public:
    */
   void setExplorationConstant(float c) { explorationConstant_ = c; }
 
+  /**
+   * @brief Sets the move overhead margin in milliseconds.
+   */
+  void setMoveOverheadMs(int ms) { moveOverheadMs_ = std::max(0, ms); }
+
 private:
   // Core MCTS phases
-  MCTSNode *selection(MCTSNode *node, Board &board);
-  void expansion(MCTSNode *node, Board &board);
-  float simulation(Board &board);
+  MCTSNode *selection(MCTSNode *node, Board &board,
+                      std::vector<uint64_t> &pathHashes);
+  void expansion(MCTSNode *node, Board &board,
+                 const std::vector<uint64_t> &pathHashes,
+                 bool &outTerminal, float &outTerminalValue);
+  float simulation(Board &board, const std::vector<uint64_t> &pathHashes,
+                   bool legalMovesKnownNonEmpty = false);
   void backpropagation(MCTSNode *node, float value);
 
   // Utilities
   MCTSNode *selectBestChild(MCTSNode *node) const;
   MCTSNode *selectUCBChild(MCTSNode *node) const;
+  std::vector<Move> extractPV(MCTSNode *node) const;
+  static float cpToWinProb(float evalCp);
 };

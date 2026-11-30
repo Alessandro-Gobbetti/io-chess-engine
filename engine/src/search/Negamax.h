@@ -65,6 +65,7 @@ private:
   uint64_t threadTotalNodes_ = 0;    ///< Cumulative nodes visited by this thread during the current search.
 
   std::unique_ptr<SearchHeuristics> h_; ///< Heap-allocated structure containing large arrays for search heuristics.
+  std::shared_ptr<SharedCorrectionHistory> corrHist_; ///< Shared atomic correction history across Lazy SMP threads.
 
   /**
    * @brief Computes a hash key based on the pawn structure.
@@ -121,7 +122,12 @@ public:
    */
   Negamax(IEvaluator &eval, TranspositionTable &table,
           std::shared_ptr<SearchSharedData> shared, bool isMainThread,
-          int threadId = 0);
+          int threadId = 0,
+          std::shared_ptr<SharedCorrectionHistory> corrHist = nullptr);
+
+  void setCorrHist(std::shared_ptr<SharedCorrectionHistory> corrHist) {
+    corrHist_ = std::move(corrHist);
+  }
 
   /**
    * @brief Initializes main-thread shared search state, TT generation, time
@@ -274,10 +280,16 @@ private:
   bool shouldStop() const;
 
   /**
-   * @brief Calculates the elapsed time since the search started.
+   * @brief Calculates the elapsed time since the current time-budget phase started.
    * @return Elapsed time in milliseconds.
    */
   int64_t elapsedMs() const;
+
+  /**
+   * @brief Calculates monotonic elapsed time since the search began (spans ponder -> ponderhit).
+   * @return Elapsed time in milliseconds.
+   */
+  int64_t searchElapsedMs() const;
 
   /**
    * @brief Decides whether to stop the search early at the end of an Iterative Deepening iteration.

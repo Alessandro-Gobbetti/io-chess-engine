@@ -10,8 +10,48 @@
  */
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include "ISearch.h"
+
+/**
+ * @struct SharedCorrectionHistory
+ * @brief Thread-safe correction history shared across Lazy SMP workers.
+ */
+struct SharedCorrectionHistory {
+  std::array<std::array<std::atomic<int16_t>, 16384>, 2> pawnCorrHist{};
+  std::array<std::array<std::array<std::atomic<int16_t>, 16384>, 2>, 2> nonPawnCorrHist{};
+
+  void clear() {
+    for (auto &side : pawnCorrHist) {
+      for (auto &v : side)
+        v.store(0, std::memory_order_relaxed);
+    }
+    for (auto &side : nonPawnCorrHist) {
+      for (auto &color : side) {
+        for (auto &v : color)
+          v.store(0, std::memory_order_relaxed);
+      }
+    }
+  }
+
+  void decay() {
+    for (auto &side : pawnCorrHist) {
+      for (auto &v : side) {
+        int16_t cur = v.load(std::memory_order_relaxed);
+        v.store(static_cast<int16_t>(cur / 2), std::memory_order_relaxed);
+      }
+    }
+    for (auto &side : nonPawnCorrHist) {
+      for (auto &color : side) {
+        for (auto &v : color) {
+          int16_t cur = v.load(std::memory_order_relaxed);
+          v.store(static_cast<int16_t>(cur / 2), std::memory_order_relaxed);
+        }
+      }
+    }
+  }
+};
 
 /**
  * @struct SearchHeuristics
@@ -27,8 +67,6 @@ struct SearchHeuristics {
   std::array<std::array<std::array<std::array<int16_t, 64>, 12>, 64>, 12> contHist_{}; ///< Continuation history [prevPiece][prevToSq][piece][toSq].
   std::array<std::array<std::array<int16_t, 7>, 64>, 12> captureHist_{}; ///< Capture history [attackerPiece][toSq][capturedType].
   
-  std::array<std::array<int16_t, 16384>, 2> pawnCorrHist_{};            ///< Pawn structure correction history [color][pawnHash].
-  std::array<std::array<std::array<int16_t, 16384>, 2>, 2> nonPawnCorrHist_{}; ///< Non-pawn correction history [color][type][nonPawnHash].
   std::array<std::array<std::array<std::array<int16_t, 64>, 12>, 64>, 12> contCorrHist_{}; ///< Continuation correction history.
 
   std::array<std::array<Move, SearchConstants::MAX_PLY>, SearchConstants::MAX_PLY> pvTable_{}; ///< Principal Variation table.

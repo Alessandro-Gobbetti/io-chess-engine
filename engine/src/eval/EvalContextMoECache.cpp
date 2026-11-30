@@ -202,6 +202,40 @@ EvalContextMoECache::loadSharedModel(const std::string &weightsPath) {
   return shared;
 }
 
+void EvalContextMoECache::ensureCompactBuffers() {
+  if (!sharedModel_ || cfg_.expertPoolMode != ExpertPoolMode::Flat ||
+      cfg_.branchConvLayers != 3) {
+    return;
+  }
+#if IO_CHESS_HAS_NEON_FP16
+  if (useHybridFP16_) {
+    if (!compactSlotsF16_) {
+      compactSlotsF16_ = std::make_unique<
+          std::array<std::array<MoECompactStateF16F32Acc, kPlySlots>, 2>>();
+      compactValidMaskF16_ = {0, 0};
+    }
+    if (!compactScratchF16_) {
+      compactScratchF16_ = std::make_unique<MoECompactScratchF16>();
+    }
+    if (!branchOutputCacheF16_) {
+      branchOutputCacheF16_ = std::make_unique<BranchOutputCacheF16>();
+    }
+    return;
+  }
+#endif
+  if (!compactSlots_) {
+    compactSlots_ =
+        std::make_unique<std::array<std::array<MoECompactState, kPlySlots>, 2>>();
+    compactValidMask_ = {0, 0};
+  }
+  if (!compactScratch_) {
+    compactScratch_ = std::make_unique<MoECompactScratch>();
+  }
+  if (!branchOutputCache_) {
+    branchOutputCache_ = std::make_unique<BranchOutputCache>();
+  }
+}
+
 void EvalContextMoECache::init_from_shared_model(
     std::shared_ptr<const EvalContextMoECacheSharedModel> shared) {
   if (!shared)
@@ -213,30 +247,7 @@ void EvalContextMoECache::init_from_shared_model(
       (cfg_.expertPoolMode == ExpertPoolMode::Flat && cfg_.branchConvLayers == 3);
   if (useCompact) {
     nonFlatState_.reset();
-    if (!compactSlots_) {
-      compactSlots_ =
-          std::make_unique<std::array<std::array<MoECompactState, kPlySlots>, 2>>();
-    }
-    if (!compactScratch_) {
-      compactScratch_ = std::make_unique<MoECompactScratch>();
-    }
-    if (!branchOutputCache_) {
-      branchOutputCache_ = std::make_unique<BranchOutputCache>();
-    }
-#if IO_CHESS_HAS_NEON_FP16
-    if (useHybridFP16_) {
-      if (!compactSlotsF16_) {
-        compactSlotsF16_ = std::make_unique<
-            std::array<std::array<MoECompactStateF16F32Acc, kPlySlots>, 2>>();
-      }
-      if (!compactScratchF16_) {
-        compactScratchF16_ = std::make_unique<MoECompactScratchF16>();
-      }
-      if (!branchOutputCacheF16_) {
-        branchOutputCacheF16_ = std::make_unique<BranchOutputCacheF16>();
-      }
-    }
-#endif
+    ensureCompactBuffers();
   } else {
     compactSlots_.reset();
     compactScratch_.reset();
@@ -259,25 +270,14 @@ void EvalContextMoECache::setUseHybridFP16(bool enable) {
 #if IO_CHESS_HAS_NEON_FP16
   const bool changed = (useHybridFP16_ != enable);
   useHybridFP16_ = enable;
-  if (enable && sharedModel_ && cfg_.expertPoolMode == ExpertPoolMode::Flat &&
-      cfg_.branchConvLayers == 3) {
-    if (!compactSlotsF16_) {
-      compactSlotsF16_ = std::make_unique<
-          std::array<std::array<MoECompactStateF16F32Acc, kPlySlots>, 2>>();
-    }
-    if (!compactScratchF16_) {
-      compactScratchF16_ = std::make_unique<MoECompactScratchF16>();
-    }
-    if (!branchOutputCacheF16_) {
-      branchOutputCacheF16_ = std::make_unique<BranchOutputCacheF16>();
-    }
-  }
+  ensureCompactBuffers();
   if (changed) {
     reset();
   }
 #elif IO_CHESS_HAS_AVX2_F16C
   const bool changed = (useHybridFP16_ != enable);
   useHybridFP16_ = enable;
+  ensureCompactBuffers();
   if (changed) {
     reset();
   }
@@ -344,11 +344,12 @@ inline void copy_compact_state_fields(StateT &dst, const StateT &src,
 template <typename StateT, int PlySlots, typename BranchElemT,
           typename UpdateFn, typename RebuildFn>
 inline StateT *evaluate_compact_slots(
-    std::array<std::array<StateT, PlySlots>, 2> &slots,
+    std::array<std::array<StateT, PlySlots>, 2> &slots, uint32_t &validMask,
     const CompactFactorizedInput &cur, int stm, int ply,
     uint32_t effectiveRebuildInterval, const int *active_experts,
     int activeExpertCount, std::atomic<uint64_t> &totalRebuilds,
     UpdateFn &&updateFn, RebuildFn &&rebuildFn) {
+  static_assert(PlySlots <= 32, "PlySlots must fit in uint32_t bitmask");
   auto &stmSlots = slots[(size_t)stm];
   const int dstIdx = std::clamp(ply >> 1, 0, PlySlots - 1);
   StateT &dst = stmSlots[(size_t)dstIdx];
@@ -376,9 +377,17 @@ inline StateT *evaluate_compact_slots(
   uint32_t bestAge = dstEligible ? dst.evalsSinceFull : UINT32_MAX;
 
   if (!(dstEligible && dstDirty <= 1)) {
-    for (int sIdx = 0; sIdx < PlySlots; ++sIdx) {
-      if (sIdx == dstIdx)
-        continue;
+    uint32_t scanMask = validMask & ~(1u << dstIdx);
+    while (scanMask) {
+#if defined(__clang__) || defined(__GNUC__)
+      const int sIdx = __builtin_ctz(scanMask);
+#else
+      int sIdx = 0;
+      while (((scanMask >> sIdx) & 1u) == 0u) {
+        ++sIdx;
+      }
+#endif
+      scanMask &= (scanMask - 1u);
       const StateT &cand = stmSlots[(size_t)sIdx];
       if (!isEligible(cand))
         continue;
@@ -405,6 +414,7 @@ inline StateT *evaluate_compact_slots(
     const int dirtyCount = collectDirty(dst, dirty);
     updateFn(dst, dirty.data(), dirtyCount);
     ++dst.evalsSinceFull;
+    validMask |= (1u << dstIdx);
   } else if (bestSrc >= 0 && bestDirty <= 7) {
     const StateT &src = stmSlots[(size_t)bestSrc];
     std::array<int, 12> dirty{};
@@ -413,9 +423,11 @@ inline StateT *evaluate_compact_slots(
                                                    activeExpertCount);
     updateFn(dst, dirty.data(), dirtyCount);
     dst.evalsSinceFull = src.evalsSinceFull + 1;
+    validMask |= (1u << dstIdx);
   } else {
     rebuildFn(dst);
     dst.evalsSinceFull = 0;
+    validMask |= (1u << dstIdx);
     totalRebuilds.fetch_add(1, std::memory_order_relaxed);
   }
   return &dst;
@@ -425,7 +437,8 @@ inline StateT *evaluate_compact_slots(
 WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
                                                    int ply) {
   if (cfg_.expertPoolMode == ExpertPoolMode::Flat &&
-      cfg_.branchConvLayers == 3 && compactSlots_ && compactScratch_) {
+      cfg_.branchConvLayers == 3 && sharedModel_) {
+    ensureCompactBuffers();
     CompactFactorizedInput cur;
     FactorizedFeatureExtractor::fill_compact_rich(board, cur);
 
@@ -452,8 +465,9 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
                                      kMaxF16RebuildInterval);
       MoECompactStateF16F32Acc *usedSlot =
           evaluate_compact_slots<MoECompactStateF16F32Acc, kPlySlots, float16_t>(
-              *compactSlotsF16_, cur, stm, ply, effectiveRebuild,
-              active_experts, activeExpertCount, totalRebuilds_,
+              *compactSlotsF16_, compactValidMaskF16_[(size_t)stm], cur, stm,
+              ply, effectiveRebuild, active_experts, activeExpertCount,
+              totalRebuilds_,
               [&](MoECompactStateF16F32Acc &dst, const int *dirty, int dc) {
                 update_incremental_f16_f32acc(
                     sharedModel_->weights, sharedModel_->packedWeightsF16, dst,
@@ -485,7 +499,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 #endif
     MoECompactState *usedSlot =
         evaluate_compact_slots<MoECompactState, kPlySlots, float>(
-            *compactSlots_, cur, stm, ply,
+            *compactSlots_, compactValidMask_[(size_t)stm], cur, stm, ply,
             static_cast<uint32_t>(rebuildEveryNEvals_), active_experts,
             activeExpertCount, totalRebuilds_,
             [&](MoECompactState &dst, const int *dirty, int dc) {

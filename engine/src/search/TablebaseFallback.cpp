@@ -242,12 +242,16 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
 
       if (infoCallback) {
         std::vector<Move> pv = {tbMove};
-        // Use WDL + clamped DTZ for score
+        // Use WDL + clamped DTZ for score (must remain strictly above TB_WIN_IN_MAX)
+        constexpr int maxDtzOffset =
+            SearchConstants::TB_WIN_SCORE - SearchConstants::TB_WIN_IN_MAX - 1;
         int tbScore;
         if (wdl == Tablebase::WDL::WIN) {
-          tbScore = SearchConstants::TB_WIN_SCORE - std::min(dtz * 2, 900);
+          tbScore =
+              SearchConstants::TB_WIN_SCORE - std::min(dtz * 2, maxDtzOffset);
         } else if (wdl == Tablebase::WDL::LOSS) {
-          tbScore = -SearchConstants::TB_WIN_SCORE + std::min(dtz * 2, 900);
+          tbScore =
+              -SearchConstants::TB_WIN_SCORE + std::min(dtz * 2, maxDtzOffset);
         } else if (wdl == Tablebase::WDL::CURSED_WIN) {
           tbScore = 1;
         } else if (wdl == Tablebase::WDL::BLESSED_LOSS) {

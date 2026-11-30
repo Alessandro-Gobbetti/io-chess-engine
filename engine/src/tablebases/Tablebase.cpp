@@ -125,7 +125,22 @@ bool available(const Board &board) {
     return false;
 
   int pieceCount = board.occ().count();
-  return pieceCount <= maxPieces_;
+  if (pieceCount > maxPieces_)
+    return false;
+
+  if (board.pieces(PieceType::KING, Color::WHITE).count() != 1 ||
+      board.pieces(PieceType::KING, Color::BLACK).count() != 1) {
+    return false;
+  }
+
+  const Color us = board.sideToMove();
+  const Square enemyKing = board.kingSq(~us);
+  if (enemyKing == Square::underlying::NO_SQ ||
+      board.isAttacked(enemyKing, us)) {
+    return false;
+  }
+
+  return true;
 }
 
 std::optional<WDL> probeWDL(const Board &board) {

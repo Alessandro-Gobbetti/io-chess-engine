@@ -11,10 +11,17 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 MCTS::MCTS(IEvaluator &eval) : evalCtx_(eval) {}
 
+float MCTS::cpToWinProb(float evalCp) {
+  const float x = std::clamp(-evalCp / 271.58f, -40.0f, 40.0f);
+  return std::clamp(1.0f / (1.0f + std::exp(x)), 0.0f, 1.0f);
+}
+
 Move MCTS::startSearch(Board &root, const SearchParams &params) {
+  stopFlag_.store(false, std::memory_order_release);
   searching_ = true;
   nodes_ = 0;
   evalCtx_.setRootColor(root.sideToMove());
@@ -60,6 +67,7 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
 
   auto startTime = std::chrono::steady_clock::now();
   int64_t timeLimit = 0;
+  const int64_t overhead = std::clamp(moveOverheadMs_, 0, 5000);
   if (params.movetime > 0) {
     timeLimit = params.movetime;
   } else if (!params.infinite && !params.ponder) {
@@ -67,23 +75,33 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
     int64_t myInc = (root.sideToMove() == Color::WHITE) ? params.winc : params.binc;
     if (myTime > 0) {
       int movesToGo = params.movestogo > 0 ? params.movestogo : 25;
-      timeLimit = std::max<int64_t>(10, (myTime / movesToGo) + (myInc / 2) - 20);
-      timeLimit = std::min<int64_t>(timeLimit, std::max<int64_t>(10, myTime - 50));
-    } else if (params.nodes == 0) {
-      timeLimit = 5000; // Default 5 seconds when no clock or node limit provided
+      int64_t avail = std::max<int64_t>(10, myTime - overhead);
+      timeLimit = std::max<int64_t>(10, (myTime / movesToGo) + (myInc / 2) - overhead);
+      timeLimit = std::min<int64_t>(timeLimit, avail);
+    } else if (params.nodes == 0 && !params.hasDepth) {
+      timeLimit = 5000; // Default 5 seconds when no clock, node, or depth limit provided
     }
   }
 
-  const uint64_t playoutLimit =
-      params.nodes > 0
-          ? params.nodes
-          : ((params.infinite || params.ponder || timeLimit > 0)
-                 ? std::numeric_limits<uint64_t>::max()
-                 : static_cast<uint64_t>(maxPlayouts_));
+  uint64_t playoutLimit = std::numeric_limits<uint64_t>::max();
+  if (params.nodes > 0) {
+    playoutLimit = params.nodes;
+  } else if (params.hasDepth && !params.infinite && !params.ponder &&
+             timeLimit == 0) {
+    const uint64_t depthTarget =
+        static_cast<uint64_t>(std::max(1, params.depth)) * 400ULL;
+    playoutLimit =
+        std::min<uint64_t>(static_cast<uint64_t>(maxPlayouts_), depthTarget);
+  } else if (!(params.infinite || params.ponder || timeLimit > 0)) {
+    playoutLimit = static_cast<uint64_t>(maxPlayouts_);
+  }
 
   // Main MCTS loop
   uint64_t playouts = 0;
-  while (!stopFlag_ && playouts < playoutLimit) {
+  std::vector<uint64_t> pathHashes;
+  pathHashes.reserve(SearchConstants::MAX_PLY);
+
+  while (!stopFlag_.load(std::memory_order_acquire) && playouts < playoutLimit) {
     // Check time
     if (timeLimit > 0) {
       auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -95,17 +113,22 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
 
     // Copy board for this playout
     Board boardCopy = root;
+    pathHashes.clear();
 
     // Selection: traverse to leaf
-    MCTSNode *leaf = selection(root_.get(), boardCopy);
+    MCTSNode *leaf = selection(root_.get(), boardCopy, pathHashes);
 
-    // Expansion: add children if not terminal
-    if (!leaf->expanded) {
-      expansion(leaf, boardCopy);
+    // Expansion & simulation without redundant move generation:
+    // Expand on revisit (visits > 0) so first visit evaluates the leaf once.
+    float value = 0.5f;
+    if (!leaf->expanded && leaf->visits > 0) {
+      bool terminal = false;
+      float termVal = 0.5f;
+      expansion(leaf, boardCopy, pathHashes, terminal, termVal);
+      value = terminal ? termVal : simulation(boardCopy, pathHashes, true);
+    } else {
+      value = simulation(boardCopy, pathHashes, false);
     }
-
-    // Simulation: evaluate position with NN
-    float value = simulation(boardCopy);
 
     // Backpropagation: update statistics
     backpropagation(leaf, value);
@@ -126,16 +149,20 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
                            ? (nodes_.load() * 1000ULL) / static_cast<uint64_t>(elapsed)
                            : 0ULL;
 
-        std::vector<Move> pv;
-        pv.push_back(bestChild->move);
-        infoCallback_(1, score, nodes_.load(), nps, pv, 0);
+        std::vector<Move> pv = extractPV(root_.get());
+        int reportDepth = std::max(1, static_cast<int>(pv.size()));
+        infoCallback_(reportDepth, score, nodes_.load(), nps, pv, 0);
       }
     }
   }
 
-  // Select best move (most visits)
+  // Select best move (most visits) and extract full PV before resetting root_
   MCTSNode *bestChild = selectBestChild(root_.get());
   Move bestMove = bestChild ? bestChild->move : moves[0];
+  std::vector<Move> finalPv = extractPV(root_.get());
+  if (finalPv.empty()) {
+    finalPv.push_back(bestMove);
+  }
 
   if (infoCallback_) {
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -149,7 +176,8 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
       float winProb = std::clamp(bestChild->meanValue(), 0.001f, 0.999f);
       score = static_cast<int>(-271.58f * std::log((1.0f / winProb) - 1.0f));
     }
-    infoCallback_(1, score, nodes_.load(), nps, {bestMove}, 0);
+    int reportDepth = std::max(1, static_cast<int>(finalPv.size()));
+    infoCallback_(reportDepth, score, nodes_.load(), nps, finalPv, 0);
   }
 
   root_.reset();
@@ -157,29 +185,53 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
   return bestMove;
 }
 
-MCTSNode *MCTS::selection(MCTSNode *node, Board &board) {
+MCTSNode *MCTS::selection(MCTSNode *node, Board &board,
+                          std::vector<uint64_t> &pathHashes) {
   while (node && node->expanded && !node->children.empty()) {
     MCTSNode *next = selectUCBChild(node);
     if (!next)
       break;
+    pathHashes.push_back(board.hash());
     node = next;
     board.makeMove(node->move);
   }
   return node;
 }
 
-void MCTS::expansion(MCTSNode *node, Board &board) {
-  if (board.isRepetition(2) || board.isInsufficientMaterial()) {
+void MCTS::expansion(MCTSNode *node, Board &board,
+                     const std::vector<uint64_t> &pathHashes,
+                     bool &outTerminal, float &outTerminalValue) {
+  outTerminal = false;
+  const uint64_t curHash = board.hash();
+  const bool inPathRep =
+      std::find(pathHashes.begin(), pathHashes.end(), curHash) !=
+      pathHashes.end();
+
+  if (inPathRep || board.isRepetition(2) || board.isInsufficientMaterial()) {
     node->expanded = true;
+    outTerminal = true;
+    outTerminalValue = cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
     return;
   }
 
   Movelist moves;
   MoveGen::generateLegalMoves(moves, board);
 
-  // Terminal node (checkmate, stalemate, or 50-move draw when not checkmated)
-  if (moves.size() == 0 || board.halfMoveClock() >= 100) {
+  // Check terminal states (checkmate/stalemate take precedence over 50-move draw)
+  if (moves.size() == 0) {
     node->expanded = true;
+    outTerminal = true;
+    outTerminalValue =
+        board.inCheck()
+            ? 0.0f
+            : cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
+    return;
+  }
+
+  if (board.halfMoveClock() >= 100) {
+    node->expanded = true;
+    outTerminal = true;
+    outTerminalValue = cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
     return;
   }
 
@@ -191,30 +243,33 @@ void MCTS::expansion(MCTSNode *node, Board &board) {
   node->expanded = true;
 }
 
-float MCTS::simulation(Board &board) {
-  // Check for repetition / insufficient material first, then checkmate/stalemate
-  // before 50-move rule (checkmate takes precedence over 50-move draw).
-  if (board.isRepetition(2) || board.isInsufficientMaterial()) {
-    return 0.5f;
-  }
+float MCTS::simulation(Board &board, const std::vector<uint64_t> &pathHashes,
+                       bool legalMovesKnownNonEmpty) {
+  if (!legalMovesKnownNonEmpty) {
+    const uint64_t curHash = board.hash();
+    const bool inPathRep =
+        std::find(pathHashes.begin(), pathHashes.end(), curHash) !=
+        pathHashes.end();
+    if (inPathRep || board.isRepetition(2) || board.isInsufficientMaterial()) {
+      return cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
+    }
 
-  Movelist moves;
-  MoveGen::generateLegalMoves(moves, board);
-  if (moves.empty()) {
-    return board.inCheck() ? 0.0f : 0.5f;
-  }
+    Movelist moves;
+    MoveGen::generateLegalMoves(moves, board);
+    if (moves.empty()) {
+      return board.inCheck()
+                 ? 0.0f
+                 : cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
+    }
 
-  if (board.halfMoveClock() >= 100) {
-    return 0.5f;
+    if (board.halfMoveClock() >= 100) {
+      return cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
+    }
   }
 
   // Evaluate position (centipawns from side-to-move perspective)
   float evalCp = evalCtx_.evaluate(board);
-
-  // Convert centipawns to win probability in [0, 1] using logistic sigmoid
-  const float x = std::clamp(-evalCp / 271.58f, -40.0f, 40.0f);
-  float value = 1.0f / (1.0f + std::exp(x));
-  return std::clamp(value, 0.0f, 1.0f);
+  return cpToWinProb(evalCp);
 }
 
 void MCTS::backpropagation(MCTSNode *node, float value) {
@@ -262,4 +317,18 @@ MCTSNode *MCTS::selectUCBChild(MCTSNode *node) const {
   }
 
   return best;
+}
+
+std::vector<Move> MCTS::extractPV(MCTSNode *node) const {
+  std::vector<Move> pv;
+  MCTSNode *cur = node;
+  for (int ply = 0; ply < SearchConstants::MAX_PLY && cur; ++ply) {
+    MCTSNode *best = selectBestChild(cur);
+    if (!best || best->visits <= 0 || best->move == Move(Move::NO_MOVE)) {
+      break;
+    }
+    pv.push_back(best->move);
+    cur = best;
+  }
+  return pv;
 }

@@ -59,7 +59,7 @@ int MovePicker::scoreMove(const Move &move, const Board &board,
     int attackerPiece = static_cast<int>(attacker);
 
     int capHistory = 0;
-    if (capturedType < 6 && attackerPiece < 12) {
+    if (capturedType < 7 && attackerPiece < 12) {
       capHistory = (*captureHist_)[attackerPiece][toSq][capturedType];
     }
 

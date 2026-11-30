@@ -916,6 +916,29 @@ const float *FactorizedFeatureExtractor::king_dist_plane(uint8_t chebIdx,
   return CHEBYSHEV_F.data[chebIdx & 1][kingSq];
 }
 
+struct PawnFeatureEntry {
+  uint64_t wPawns = 0ULL;
+  uint64_t bPawns = 0ULL;
+  uint64_t wPawnAttacks = 0ULL;
+  uint64_t bPawnAttacks = 0ULL;
+  uint64_t passedPawnMap = 0ULL;
+  uint64_t outpostMap = 0ULL;
+  uint64_t openLinesMap = 0ULL;
+  bool valid = false;
+};
+
+struct PawnFeatureCache {
+  static constexpr size_t kSize = 512;
+  std::array<PawnFeatureEntry, kSize> entries{};
+
+  static inline size_t index(uint64_t w, uint64_t b) {
+    uint64_t h = w * 0x9e3779b97f4a7c15ULL;
+    h ^= (b + 0xbf58476d1ce4e5b9ULL + (h << 6) + (h >> 2));
+    h ^= h >> 30;
+    return static_cast<size_t>(h) & (kSize - 1);
+  }
+};
+
 static void fill_compact_rich_impl(const chess::Board &board,
                                    CompactFactorizedInput &out) {
   using FE = FactorizedFeatureExtractor;
@@ -933,6 +956,10 @@ static void fill_compact_rich_impl(const chess::Board &board,
   auto occupied = board.occ();
   auto us_pawns = board.pieces(chess::PieceType::PAWN, us_color);
   auto them_pawns = board.pieces(chess::PieceType::PAWN, them_color);
+  const uint64_t w_pawns_bits =
+      is_white ? us_pawns.getBits() : them_pawns.getBits();
+  const uint64_t b_pawns_bits =
+      is_white ? them_pawns.getBits() : us_pawns.getBits();
   int total_moves = 0;
 
   chess::Bitboard pinned_us = 0;
@@ -943,20 +970,77 @@ static void fill_compact_rich_impl(const chess::Board &board,
   chess::Bitboard outpost_map = 0;
   chess::Bitboard open_lines_map = 0;
 
-  auto pawn_attacks = [&](chess::Color side, chess::Bitboard pawns) {
-    if (!pawns) {
-      return chess::Bitboard(0);
-    }
-    if (side == chess::Color::WHITE) {
-      return ((pawns & ~chess::Bitboard(chess::File::FILE_A)) << 7) |
-             ((pawns & ~chess::Bitboard(chess::File::FILE_H)) << 9);
-    }
-    return ((pawns & ~chess::Bitboard(chess::File::FILE_H)) >> 7) |
-           ((pawns & ~chess::Bitboard(chess::File::FILE_A)) >> 9);
-  };
+  thread_local PawnFeatureCache tlsPawnCache;
+  PawnFeatureEntry &pawnEntry =
+      tlsPawnCache
+          .entries[PawnFeatureCache::index(w_pawns_bits, b_pawns_bits)];
+  const bool pawnCacheHit = pawnEntry.valid &&
+                            pawnEntry.wPawns == w_pawns_bits &&
+                            pawnEntry.bPawns == b_pawns_bits;
+  chess::Bitboard us_pawn_attacks(0);
+  chess::Bitboard them_pawn_attacks(0);
+  if (pawnCacheHit) {
+    us_pawn_attacks =
+        chess::Bitboard(is_white ? pawnEntry.wPawnAttacks : pawnEntry.bPawnAttacks);
+    them_pawn_attacks =
+        chess::Bitboard(is_white ? pawnEntry.bPawnAttacks : pawnEntry.wPawnAttacks);
+    passed_pawn_map = chess::Bitboard(pawnEntry.passedPawnMap);
+    outpost_map = chess::Bitboard(pawnEntry.outpostMap);
+    open_lines_map = chess::Bitboard(pawnEntry.openLinesMap);
+  } else {
+    const chess::Bitboard w_pawns(w_pawns_bits);
+    const chess::Bitboard b_pawns(b_pawns_bits);
+    const chess::Bitboard w_att =
+        w_pawns ? (((w_pawns & ~chess::Bitboard(chess::File::FILE_A)) << 7) |
+                   ((w_pawns & ~chess::Bitboard(chess::File::FILE_H)) << 9))
+                : chess::Bitboard(0);
+    const chess::Bitboard b_att =
+        b_pawns ? (((b_pawns & ~chess::Bitboard(chess::File::FILE_H)) >> 7) |
+                   ((b_pawns & ~chess::Bitboard(chess::File::FILE_A)) >> 9))
+                : chess::Bitboard(0);
 
-  chess::Bitboard us_pawn_attacks = pawn_attacks(us_color, us_pawns);
-  chess::Bitboard them_pawn_attacks = pawn_attacks(them_color, them_pawns);
+    auto accumulate_passed = [&](int side_idx, chess::Bitboard pawns,
+                                 chess::Bitboard enemy_pawns) {
+      chess::Bitboard pcopy = pawns;
+      while (pcopy) {
+        const int sq = pcopy.pop();
+        if (FRONT_SPAN.data[side_idx][sq] & enemy_pawns)
+          continue;
+        passed_pawn_map.set(sq);
+
+        const int r = sq / 8;
+        const int f = sq % 8;
+        if (side_idx == 0 && r < 7)
+          passed_pawn_map.set((r + 1) * 8 + f);
+        else if (side_idx == 1 && r > 0)
+          passed_pawn_map.set((r - 1) * 8 + f);
+      }
+    };
+    accumulate_passed(0, w_pawns, b_pawns);
+    accumulate_passed(1, b_pawns, w_pawns);
+
+    outpost_map = (w_att & ~b_att) | (b_att & ~w_att);
+
+    for (int f = 0; f < 8; ++f) {
+      const chess::Bitboard file_mask = chess::attacks::MASK_FILE[f];
+      const bool w_on_file = static_cast<bool>(w_pawns & file_mask);
+      const bool b_on_file = static_cast<bool>(b_pawns & file_mask);
+      if (!(w_on_file && b_on_file))
+        open_lines_map |= file_mask;
+    }
+
+    pawnEntry.wPawns = w_pawns_bits;
+    pawnEntry.bPawns = b_pawns_bits;
+    pawnEntry.wPawnAttacks = w_att.getBits();
+    pawnEntry.bPawnAttacks = b_att.getBits();
+    pawnEntry.passedPawnMap = passed_pawn_map.getBits();
+    pawnEntry.outpostMap = outpost_map.getBits();
+    pawnEntry.openLinesMap = open_lines_map.getBits();
+    pawnEntry.valid = true;
+
+    us_pawn_attacks = is_white ? w_att : b_att;
+    them_pawn_attacks = is_white ? b_att : w_att;
+  }
 
   chess::Bitboard ep_mask = 0;
   if (board.enpassantSq() != chess::Square::NO_SQ) {
@@ -1004,38 +1088,6 @@ static void fill_compact_rich_impl(const chess::Board &board,
   };
   calculate_pins(us_color, pinned_us);
   calculate_pins(them_color, pinned_them);
-
-  auto accumulate_passed = [&](chess::Color side, chess::Bitboard pawns,
-                               chess::Bitboard enemy_pawns) {
-    const int side_idx = (side == chess::Color::WHITE) ? 0 : 1;
-    chess::Bitboard pcopy = pawns;
-    while (pcopy) {
-      const int sq = pcopy.pop();
-      if (FRONT_SPAN.data[side_idx][sq] & enemy_pawns)
-        continue;
-      passed_pawn_map.set(sq);
-
-      const int r = sq / 8;
-      const int f = sq % 8;
-      if (side == chess::Color::WHITE && r < 7)
-        passed_pawn_map.set((r + 1) * 8 + f);
-      else if (side == chess::Color::BLACK && r > 0)
-        passed_pawn_map.set((r - 1) * 8 + f);
-    }
-  };
-  accumulate_passed(us_color, us_pawns, them_pawns);
-  accumulate_passed(them_color, them_pawns, us_pawns);
-
-  outpost_map = (us_pawn_attacks & ~them_pawn_attacks) |
-                (them_pawn_attacks & ~us_pawn_attacks);
-
-  for (int f = 0; f < 8; ++f) {
-    const chess::Bitboard file_mask = chess::attacks::MASK_FILE[f];
-    const bool us_on_file = static_cast<bool>(us_pawns & file_mask);
-    const bool them_on_file = static_cast<bool>(them_pawns & file_mask);
-    if (!(us_on_file && them_on_file))
-      open_lines_map |= file_mask;
-  }
 
   auto set_branch_bb = [&](int group, int plane, chess::Bitboard bb) {
     out.branchBits[group][plane] = orient_bb(bb.getBits(), is_white);

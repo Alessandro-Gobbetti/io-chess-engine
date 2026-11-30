@@ -43,8 +43,18 @@ int64_t elapsedSinceNs(int64_t startNs) {
 
 UciProtocol::UciProtocol(const std::string &modelPath, bool useSimpleEval,
                          const std::string &tbPath, const std::string &bookPath,
-                         const std::string &bookPath2, int evalThreads)
-    : options_{modelPath, tbPath, bookPath, bookPath2, 128, 1, evalThreads, false, useSimpleEval} {
+                         const std::string &bookPath2, int evalThreads) {
+  options_.modelPath = modelPath;
+  options_.tbPath = tbPath;
+  options_.bookPath = bookPath;
+  options_.bookPath2 = bookPath2;
+  options_.hashSizeMB = 128;
+  options_.numThreads = 1;
+  options_.evalThreads = evalThreads;
+  options_.useMCTS = false;
+  options_.useSimpleEval = useSimpleEval;
+  sharedCorrHist_ = std::make_shared<SharedCorrectionHistory>();
+
   // Initialize TT with default size
   tt_.resize(options_.hashSizeMB);
 
@@ -232,12 +242,11 @@ void UciProtocol::loop() {
       std::string filename;
       is >> filename;
       if (filename.empty()) {
-        std::cout << "info string usage: ttsave <path>" << std::endl;
+        writeLine("info string usage: ttsave <path>");
       } else if (tt_.saveFullToFile(filename)) {
-        std::cout << "info string TT saved to " << filename << std::endl;
+        writeLine("info string TT saved to " + filename);
       } else {
-        std::cout << "info string failed to save TT to " << filename
-                  << std::endl;
+        writeLine("info string failed to save TT to " + filename);
       }
     } else if (command == "ttload") {
       if (searchThread_.joinable()) {
@@ -246,12 +255,11 @@ void UciProtocol::loop() {
       std::string filename;
       is >> filename;
       if (filename.empty()) {
-        std::cout << "info string usage: ttload <path>" << std::endl;
+        writeLine("info string usage: ttload <path>");
       } else if (tt_.loadFullFromFile(filename)) {
-        std::cout << "info string TT loaded from " << filename << std::endl;
+        writeLine("info string TT loaded from " + filename);
       } else {
-        std::cout << "info string failed to load TT from " << filename
-                  << std::endl;
+        writeLine("info string failed to load TT from " + filename);
       }
     } else if (command == "quit") {
       handleQuit();
@@ -263,22 +271,26 @@ void UciProtocol::loop() {
       // empty
       if (command == "display") {
         // "display" is always board
-        std::cout << currentBoard_ << std::endl;
+        std::ostringstream ss;
+        ss << currentBoard_;
+        writeLine(ss.str());
       } else {
         // command is "d", check subcommand
         is >> subcommand;
 
         if (subcommand.empty()) {
           // "d" alone means display
-          std::cout << currentBoard_ << std::endl;
+          std::ostringstream ss;
+          ss << currentBoard_;
+          writeLine(ss.str());
         } else if (subcommand == "tt") {
           if (searchThread_.joinable()) {
             handleStop();
           }
           tt_.dumpToFile("tt_dump.bin");
-          std::cout << "TT dumped to tt_dump.bin" << std::endl;
+          writeLine("TT dumped to tt_dump.bin");
         } else if (subcommand == "fen") {
-          std::cout << "FEN: " << currentBoard_.getFen() << std::endl;
+          writeLine("FEN: " + currentBoard_.getFen());
         } else if (subcommand == "ttprobe") {
           if (searchThread_.joinable()) {
             handleStop();
@@ -289,15 +301,17 @@ void UciProtocol::loop() {
           int ttDepth;
           Bound ttBound;
           if (tt_.probe(key, 0, ttScore, ttMove, ttDepth, ttBound)) {
-            std::cout << "TT Hit! Score: " << ttScore
-                      << " Move: " << chess::uci::moveToUci(ttMove)
-                      << " Depth: " << ttDepth << std::endl;
+            std::ostringstream ss;
+            ss << "TT Hit! Score: " << ttScore << " Move: "
+               << chess::uci::moveToUci(ttMove, currentBoard_.chess960())
+               << " Depth: " << ttDepth;
+            writeLine(ss.str());
           } else {
             int16_t cachedScore;
             if (tt_.probeEval(key, cachedScore)) {
-              std::cout << "TT Eval Hit! Score: " << cachedScore << std::endl;
+              writeLine("TT Eval Hit! Score: " + std::to_string(cachedScore));
             } else {
-              std::cout << "TT Miss" << std::endl;
+              writeLine("TT Miss");
             }
           }
         }
@@ -360,6 +374,9 @@ void UciProtocol::handleUciNewGame() {
     handleStop();
   }
   tt_.clear();
+  if (sharedCorrHist_) {
+    sharedCorrHist_->clear();
+  }
   lastAggressionRootColor_ = Color::NONE;
   if (mainSearcher_) {
     mainSearcher_->resetHeuristics();
@@ -667,9 +684,8 @@ void UciProtocol::handleGo(std::istringstream &is) {
         if (!options_.analyseMode) {
           consecutiveBookMisses_++;
           if (consecutiveBookMisses_ >= MAX_BOOK_MISSES) {
-            std::cout << "info string Book moves exhausted. Stopping book "
-                         "probing for this game."
-                      << std::endl;
+            writeLine("info string Book moves exhausted. Stopping book "
+                      "probing for this game.");
           }
         }
       }
@@ -708,6 +724,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
     // MCTS remains single-threaded for now as its parallelization logic differs
     // Use first context
     auto mcts = std::make_unique<MCTS>(*evalCtxs_[0]);
+    mcts->setMoveOverheadMs(options_.moveOverheadMs);
     // Capture board BY VALUE at search start to avoid race condition
     Board searchBoard = currentBoard_;
     mcts->setInfoCallback([this, searchBoard](int d, int s, uint64_t n,
@@ -781,9 +798,10 @@ void UciProtocol::handleGo(std::istringstream &is) {
     // 2. Ensure persistent Negamax workers exist and share current SearchSharedData
     if (!mainSearcher_) {
       mainSearcher_ = std::make_unique<Negamax>(
-          *evalCtxs_[0], tt_, searchShared, true, 0); // threadId=0
+          *evalCtxs_[0], tt_, searchShared, true, 0, sharedCorrHist_);
     } else {
       mainSearcher_->setSharedData(searchShared);
+      mainSearcher_->setCorrHist(sharedCorrHist_);
     }
 
     const size_t desiredHelpers =
@@ -797,11 +815,12 @@ void UciProtocol::handleGo(std::istringstream &is) {
       for (size_t i = 0; i < desiredHelpers; ++i) {
         helperSearchers_.push_back(std::make_unique<Negamax>(
             *evalCtxs_[i + 1], tt_, searchShared, false,
-            static_cast<int>(i + 1)));
+            static_cast<int>(i + 1), sharedCorrHist_));
       }
     } else {
       for (auto &helper : helperSearchers_) {
         helper->setSharedData(searchShared);
+        helper->setCorrHist(sharedCorrHist_);
       }
     }
 
@@ -956,6 +975,9 @@ void UciProtocol::handlePonderHit() {
   const bool hasTimeParams =
       (ponderParams_.hasTime || ponderParams_.movetime > 0 ||
        ponderParams_.winc > 0 || ponderParams_.binc > 0);
+  const bool hasBoundedTarget =
+      (ponderParams_.hasDepth || ponderParams_.nodes > 0 ||
+       ponderParams_.mate > 0);
   TimeManager::TimeAllocation allocation{};
 
   if (hasTimeParams) {
@@ -1035,6 +1057,13 @@ void UciProtocol::handlePonderHit() {
                                    std::memory_order_release);
       searchData_->isPonder.store(false, std::memory_order_release);
       convertedToTimed = true;
+    } else if (hasBoundedTarget) {
+      // Bounded ponder (go ponder depth/nodes/mate) without clock/movetime:
+      // clear ponder flags and allow search to finish its bounded target
+      // cleanly instead of aborting early.
+      if (searchData_) {
+        searchData_->isPonder.store(false, std::memory_order_release);
+      }
     } else {
       if (searchData_) {
         searchData_->isPonder.store(false, std::memory_order_release);
@@ -1245,8 +1274,11 @@ void UciProtocol::sendInfo(int depth, int score, uint64_t nodes, uint64_t nps,
                           : 0;
     ttHits = ttHitsTotal >= searchBaseTtHits_ ? ttHitsTotal - searchBaseTtHits_
                           : 0;
-    const int64_t startNs =
-      searchData_->startTimeNs.load(std::memory_order_acquire);
+    int64_t startNs =
+        searchData_->searchStartTimeNs.load(std::memory_order_acquire);
+    if (startNs <= 0) {
+      startNs = searchData_->startTimeNs.load(std::memory_order_acquire);
+    }
     elapsedMs = elapsedSinceNs(startNs);
   }
 
@@ -1311,8 +1343,8 @@ void UciProtocol::saveTTSnapshotForMove(const std::string &moveUci) {
   std::error_code ec;
   std::filesystem::create_directories(options_.ttSnapshotDir, ec);
   if (ec) {
-    std::cout << "info string TT snapshot mkdir failed for " << options_.ttSnapshotDir
-              << ": " << ec.message() << std::endl;
+    writeLine("info string TT snapshot mkdir failed for " +
+              options_.ttSnapshotDir + ": " + ec.message());
     return;
   }
 
@@ -1331,11 +1363,9 @@ void UciProtocol::saveTTSnapshotForMove(const std::string &moveUci) {
   const std::filesystem::path outPath =
       std::filesystem::path(options_.ttSnapshotDir) / filename.str();
   if (tt_.saveFullToFile(outPath.string())) {
-    std::cout << "info string TT snapshot saved: " << outPath.string()
-              << std::endl;
+    writeLine("info string TT snapshot saved: " + outPath.string());
   } else {
-    std::cout << "info string TT snapshot save failed: " << outPath.string()
-              << std::endl;
+    writeLine("info string TT snapshot save failed: " + outPath.string());
   }
 }
 
@@ -1365,7 +1395,7 @@ void UciProtocol::handleEval() {
   }
 
   if (evalCtxs_.empty()) {
-    std::cout << "info string Engine not ready" << std::endl;
+    writeLine("info string Engine not ready");
     return;
   }
   
@@ -1373,8 +1403,10 @@ void UciProtocol::handleEval() {
   evalCtxs_[0]->setRootColor(currentBoard_.sideToMove());
   auto wdl = evalCtxs_[0]->evaluateWDL(currentBoard_);
   
-  std::cout << "wdl " << std::fixed << std::setprecision(4) 
-            << wdl.win << " " << wdl.draw << " " << wdl.loss << std::endl;
+  std::ostringstream ss;
+  ss << "wdl " << std::fixed << std::setprecision(4) 
+     << wdl.win << " " << wdl.draw << " " << wdl.loss;
+  writeLine(ss.str());
 }
 
 void UciProtocol::resizeHash(size_t mb) {

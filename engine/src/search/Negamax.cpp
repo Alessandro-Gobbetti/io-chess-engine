@@ -220,9 +220,12 @@ static int value_from_tt(int value, int ply) {
 
 Negamax::Negamax(IEvaluator &eval, TranspositionTable &table,
                  std::shared_ptr<SearchSharedData> shared, bool isMainThread,
-                 int threadId)
+                 int threadId,
+                 std::shared_ptr<SharedCorrectionHistory> corrHist)
     : evalCtx_(eval), tt_(table), shared_(shared), isMainThread_(isMainThread),
-      threadId_(threadId) {
+      threadId_(threadId),
+      corrHist_(corrHist ? std::move(corrHist)
+                         : std::make_shared<SharedCorrectionHistory>()) {
   h_ = std::make_unique<SearchHeuristics>();
 
   initPieceSquareHashes();
@@ -233,6 +236,9 @@ Negamax::Negamax(IEvaluator &eval, TranspositionTable &table,
 void Negamax::resetHeuristics() {
   if (h_) {
     *h_ = SearchHeuristics{};
+  }
+  if (isMainThread_ && corrHist_) {
+    corrHist_->clear();
   }
   lastEvalCp_ = 0.0f;
   prepared_ = false;
@@ -288,17 +294,10 @@ void Negamax::clearState() {
     }
   }
 
-  // Decay correction history instead of clearing
-  // Gravity-based decay: halve all entries to fade stale corrections
-  for (auto &side : h_->pawnCorrHist_) {
-    for (auto &v : side)
-      v /= 2;
-  }
-  for (auto &side : h_->nonPawnCorrHist_) {
-    for (auto &color : side) {
-      for (auto &v : color)
-        v /= 2;
-    }
+  // Decay shared correction history once per search (main thread only)
+  // and local continuation correction history per thread.
+  if (isMainThread_ && corrHist_) {
+    corrHist_->decay();
   }
   for (auto &d1 : h_->contCorrHist_) {
     for (auto &d2 : d1) {
@@ -398,6 +397,9 @@ bool Negamax::prepareSearch(Board &root, const SearchParams &params,
             .count();
     shared_->startTimeNs.compare_exchange_strong(expectedStart, nowNs,
                                                  std::memory_order_acq_rel);
+    int64_t expectedSearchStart = 0;
+    shared_->searchStartTimeNs.compare_exchange_strong(
+        expectedSearchStart, nowNs, std::memory_order_acq_rel);
     if (!shared_->isPonder.load(std::memory_order_acquire)) {
       timeAlloc_.softLimit = shared_->softLimit.load(std::memory_order_acquire);
       timeAlloc_.hardLimit = shared_->hardLimit.load(std::memory_order_acquire);
@@ -418,6 +420,7 @@ bool Negamax::prepareSearch(Board &root, const SearchParams &params,
             std::chrono::steady_clock::now().time_since_epoch())
             .count();
     shared_->startTimeNs.store(startTimeNs, std::memory_order_release);
+    shared_->searchStartTimeNs.store(startTimeNs, std::memory_order_release);
     timeAlloc_ = timeManager_.calculate(params, root.sideToMove(), phase,
                                         lastEvalCp_, moveNum);
     syncTimeToShared();
@@ -693,7 +696,7 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
         if (infoCallback_) {
           std::vector<Move> pv(h_->pvTable_[0].begin(),
                                h_->pvTable_[0].begin() + pvLength_[0]);
-          int64_t elapsed = elapsedMs();
+          int64_t elapsed = searchElapsedMs();
           uint64_t totalNodes =
               shared_->totalNodes.load(std::memory_order_relaxed);
           uint64_t nps =
@@ -922,7 +925,7 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
         }
 
         if (infoCallback_) {
-          const int64_t elapsed = elapsedMs();
+          const int64_t elapsed = searchElapsedMs();
           const uint64_t totalNodes =
               shared_->totalNodes.load(std::memory_order_relaxed);
           const uint64_t nps =
@@ -1027,7 +1030,8 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
       if (legalMoves.size() > 0) {
         bestMove = legalMoves[0];
         std::cout << "info string WARNING: Using fallback legal move "
-                  << chess::uci::moveToUci(bestMove) << std::endl;
+                  << chess::uci::moveToUci(bestMove, root.chess960())
+                  << std::endl;
       } else {
         // Stalemate/Checkmate but search didn't catch it? Should be handled
         // upstream. If we are here, it's bad.
@@ -1179,9 +1183,9 @@ int Negamax::applyCorrHist(int rawEval, const Board &board, int ply) const {
   uint16_t pKey = 0, npKeyW = 0, npKeyB = 0;
   getCorrKeys(board, ply, pKey, npKeyW, npKeyB);
 
-  int correction = h_->pawnCorrHist_[pc][pKey] +
-                   h_->nonPawnCorrHist_[pc][0][npKeyW] +
-                   h_->nonPawnCorrHist_[pc][1][npKeyB];
+  int correction = corrHist_->pawnCorrHist[pc][pKey].load(std::memory_order_relaxed) +
+                   corrHist_->nonPawnCorrHist[pc][0][npKeyW].load(std::memory_order_relaxed) +
+                   corrHist_->nonPawnCorrHist[pc][1][npKeyB].load(std::memory_order_relaxed);
 
   if (ply >= 2 && prevMove_[ply - 1] != Move(0) &&
       prevMove_[ply - 2] != Move(0) && prevPiece_[ply - 1] != Piece::NONE &&
@@ -1205,7 +1209,6 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     localSelDepth_ = ply;
   }
 
-  int alphaOriginal = alpha;
   int betaOriginal = beta;
   // Safety check: prevent stack overflow from excessive recursion
   if (ply >= MAX_PLY - 1) {
@@ -1291,19 +1294,32 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         return tbScore;
       }
 
-      if (tbBound == Bound::LOWER) {
-        minTbScore = tbScore;
-        alpha = std::max(alpha, tbScore);
-      } else if (tbBound == Bound::UPPER) {
-        maxValue = tbScore;
-        beta = std::min(beta, tbScore);
-      }
+      if (pvNode) {
+        if (tbBound == Bound::LOWER) {
+          minTbScore = tbScore;
+          alpha = std::max(alpha, tbScore);
+        } else if (tbBound == Bound::UPPER) {
+          maxValue = tbScore;
+          beta = std::min(beta, tbScore);
+        }
 
-      if (alpha >= beta) {
-        tt_.store(posKey, std::min(MAX_PLY - 1, depth + 6),
-                  value_to_tt(tbScore, ply), tbBound, Move(0),
-                  SearchConstants::INVALID_EVAL);
-        return tbScore;
+        if (alpha >= beta) {
+          tt_.store(posKey, std::min(MAX_PLY - 1, depth + 6),
+                    value_to_tt(tbScore, ply), tbBound, Move(0),
+                    SearchConstants::INVALID_EVAL);
+          return tbScore;
+        }
+      } else {
+        // Non-PV nodes have a null window (beta == alpha + 1), so a TB bound
+        // either causes an immediate cutoff or provides no further window
+        // narrowing; keep alpha/beta/minTbScore/maxValue untouched.
+        if ((tbBound == Bound::LOWER && tbScore >= beta) ||
+            (tbBound == Bound::UPPER && tbScore <= alpha)) {
+          tt_.store(posKey, std::min(MAX_PLY - 1, depth + 6),
+                    value_to_tt(tbScore, ply), tbBound, Move(0),
+                    SearchConstants::INVALID_EVAL);
+          return tbScore;
+        }
       }
     }
   }
@@ -1691,7 +1707,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   int lmpThreshold = shared_->config.lmpBase + depth * depth / (2 - improving);
 
   Move bestMove = Move(0);
-  int bestScore = minTbScore;
+  int bestScore = -SearchConstants::INFINITE;
   Bound ttFlag = Bound::UPPER;
   int movesSearched = 0;
   std::array<Move, 64> &searchedQuiets = h_->searchedQuiets_[ply];
@@ -1712,7 +1728,8 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       continue;
 
     uint64_t nodesBeforeMove = 0;
-    if (ply == 0) {
+    if (ply == 0 || (isMainThread_ && shared_->exportTree &&
+                     ply < shared_->exportTreeDepth)) {
       nodesBeforeMove = threadTotalNodes_;
     }
 
@@ -1758,9 +1775,9 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         if (isMainThread_ && shared_->exportTree &&
             ply < shared_->exportTreeDepth) {
           using PR = SearchSharedData::PruneReason;
-          shared_->vizTree.push_back({posKey, 0, chess::uci::moveToUci(move),
-                                      INVALID_EVAL, 0, depth, ply,
-                                      movesSearched, 0, false, PR::LMP});
+          shared_->vizTree.push_back(
+              {posKey, 0, chess::uci::moveToUci(move, board.chess960()),
+               INVALID_EVAL, 0, depth, ply, movesSearched, 0, false, PR::LMP});
         }
         continue;
       }
@@ -1773,9 +1790,10 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         if (isMainThread_ && shared_->exportTree &&
             ply < shared_->exportTreeDepth) {
           using PR = SearchSharedData::PruneReason;
-          shared_->vizTree.push_back({posKey, 0, chess::uci::moveToUci(move),
-                                      INVALID_EVAL, 0, depth, ply,
-                                      movesSearched, 0, false, PR::FUTILITY});
+          shared_->vizTree.push_back(
+              {posKey, 0, chess::uci::moveToUci(move, board.chess960()),
+               INVALID_EVAL, 0, depth, ply, movesSearched, 0, false,
+               PR::FUTILITY});
         }
         continue;
       }
@@ -1798,9 +1816,9 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         if (isMainThread_ && shared_->exportTree &&
             ply < shared_->exportTreeDepth) {
           using PR = SearchSharedData::PruneReason;
-          shared_->vizTree.push_back({posKey, 0, chess::uci::moveToUci(move),
-                                      INVALID_EVAL, 0, depth, ply,
-                                      movesSearched, 0, false, PR::SEE});
+          shared_->vizTree.push_back(
+              {posKey, 0, chess::uci::moveToUci(move, board.chess960()),
+               INVALID_EVAL, 0, depth, ply, movesSearched, 0, false, PR::SEE});
         }
         continue;
       }
@@ -1829,7 +1847,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       Piece savedPrevPiece = prevPiece_[ply];
       int savedPvLength = pvLength_[ply];
       std::array<Move, 2> savedKillers = h_->killers_[ply];
-      int savedFailHighCount = h_->failHighCount_[ply];
+      int savedFailHighCount = h_->failHighCount_[ply + 1];
 
       int sScore = alphaBeta(board, (depth - 1) / 2, sBeta - 1, sBeta, ply,
                              false, extensions, prevWasCapture, cutnode, move);
@@ -1839,7 +1857,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       prevPiece_[ply] = savedPrevPiece;
       pvLength_[ply] = savedPvLength;
       h_->killers_[ply] = savedKillers;
-      h_->failHighCount_[ply] = savedFailHighCount;
+      h_->failHighCount_[ply + 1] = savedFailHighCount;
 
       if (shared_->stop)
         return 0;
@@ -1875,7 +1893,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       if (numSearchedQuiets < 64) {
         searchedQuiets[numSearchedQuiets++] = move;
       }
-    } else if (isCapt) {
+    } else if (isCapt || isPromotion) {
       if (numSearchedCaptures < 64) {
         searchedCaptures[numSearchedCaptures++] = move;
       }
@@ -1958,7 +1976,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     // --- Search Tree Export (Main Thread Only) ---
     if (isMainThread_ && shared_->exportTree) {
       bool inExportRange = (ply < shared_->exportTreeDepth);
-      bool isPVMove = (score > alpha);
+      bool isPVMove = pvNode && (score > alpha);
 
       if (inExportRange || isPVMove) {
         int16_t childEval;
@@ -1974,13 +1992,13 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         shared_->vizTree.push_back(
             {posKey,       // Parent Hash
              board.hash(), // Child Hash (current board before unmake)
-             chess::uci::moveToUci(move),
+             chess::uci::moveToUci(move, board.chess960()),
              exportStaticEval, // Static eval of CHILD position (or sentinel)
              score,            // Search score (backed up)
              depth,            // Remaining depth
              ply,              // Ply from root
              movesSearched,    // Move order (0-indexed, before increment)
-             0,                // subtreeNodes
+             threadTotalNodes_ - nodesBeforeMove, // subtreeNodes
              isPVMove,         // Is this on PV?
              score >= beta ? PR::BETA_CUTOFF : PR::NONE});
       }
@@ -2054,7 +2072,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
                                 [prevMove.to().index()] = move;
               }
             }
-          } else if (isCapt) {
+          } else if (isCapt || isPromotion) {
             // Update Capture History bonus keyed by (attackerPiece, toSq, capType)
             int attackerPiece = static_cast<int>(movingPiece);
             int toSq = move.to().index();
@@ -2062,7 +2080,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
                 (move.typeOf() == Move::ENPASSANT)
                     ? static_cast<int>(PieceType::PAWN)
                     : (board.at(move.to()) == Piece::NONE
-                           ? 0
+                           ? static_cast<int>(PieceType::NONE)
                            : static_cast<int>(board.at(move.to()).type()));
             if (attackerPiece < 12 && capType < 7) {
               int16_t &entry = h_->captureHist_[attackerPiece][toSq][capType];
@@ -2072,7 +2090,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
             }
           }
 
-          // Capture History Malus: penalize previously searched captures that
+          // Capture History Malus: penalize previously searched captures/promotions that
           // failed to cause a beta cutoff
           for (int i = 0; i < numSearchedCaptures; i++) {
             if (searchedCaptures[i] != move) {
@@ -2083,7 +2101,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
                   (capMove.typeOf() == Move::ENPASSANT)
                       ? static_cast<int>(PieceType::PAWN)
                       : (board.at(capMove.to()) == Piece::NONE
-                             ? 0
+                             ? static_cast<int>(PieceType::NONE)
                              : static_cast<int>(
                                    board.at(capMove.to()).type()));
               if (cAttacker < 12 && cCapType < 7) {
@@ -2121,12 +2139,17 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       uint16_t pKey = 0, npKeyW = 0, npKeyB = 0;
       getCorrKeys(board, ply, pKey, npKeyW, npKeyB);
 
+      auto update_atomic_corr = [](std::atomic<int16_t> &entry, int b) {
+        int cur = entry.load(std::memory_order_relaxed);
+        int next = cur + b - cur * std::abs(b) / 1024;
+        entry.store(static_cast<int16_t>(next), std::memory_order_relaxed);
+      };
       auto update_corr = [](int16_t &entry, int b) {
         entry = entry + b - entry * std::abs(b) / 1024;
       };
-      update_corr(h_->pawnCorrHist_[pc][pKey], bonus);
-      update_corr(h_->nonPawnCorrHist_[pc][0][npKeyW], bonus);
-      update_corr(h_->nonPawnCorrHist_[pc][1][npKeyB], bonus);
+      update_atomic_corr(corrHist_->pawnCorrHist[pc][pKey], bonus);
+      update_atomic_corr(corrHist_->nonPawnCorrHist[pc][0][npKeyW], bonus);
+      update_atomic_corr(corrHist_->nonPawnCorrHist[pc][1][npKeyB], bonus);
 
       if (ply >= 2 && prevMove_[ply - 1] != Move(0) &&
           prevMove_[ply - 2] != Move(0) && prevPiece_[ply - 1] != Piece::NONE &&
@@ -2275,6 +2298,78 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
     }
   }
 
+  // Fast path: try validated capture/promotion TT move before full capture generation
+  bool ttMoveHandled = false;
+  int movesPlayed = 0;
+  if (!inCheck && ttMove != Move(0) &&
+      (board.isCapture(ttMove) || ttMove.typeOf() == Move::PROMOTION) &&
+      isLegalTTMove(board, ttMove, false)) {
+    ttMoveHandled = true;
+    int ttGivesCheckCache = -1;
+    auto ttMoveGivesCheck = [&]() -> bool {
+      if (ttGivesCheckCache < 0) {
+        ttGivesCheckCache =
+            (board.givesCheck(ttMove) != chess::CheckType::NO_CHECK) ? 1 : 0;
+      }
+      return ttGivesCheckCache == 1;
+    };
+    const bool isQueenPromo = ttMove.typeOf() == Move::PROMOTION &&
+                              ttMove.promotionType() == PieceType::QUEEN;
+
+    bool pruned = false;
+    if (staticEval != SearchConstants::INVALID_EVAL && alpha < TB_WIN_IN_MAX &&
+        ttMove.typeOf() != Move::PROMOTION) {
+      Piece captured = board.at(ttMove.to());
+      int captureValue = 0;
+      if (captured != Piece::NONE) {
+        captureValue = SEE_PIECE_VALUES[static_cast<int>(captured.type())];
+      } else if (ttMove.typeOf() == Move::ENPASSANT) {
+        captureValue = SEE_PIECE_VALUES[0];
+      }
+      if (staticEval + captureValue + shared_->config.deltaMargin < alpha &&
+          !ttMoveGivesCheck()) {
+        pruned = true;
+      }
+    }
+    if (!pruned && !isQueenPromo && !seeGe(board, ttMove, 0) &&
+        !(qsDepth == 0 && ttMoveGivesCheck())) {
+      pruned = true;
+    }
+
+    if (!pruned) {
+      movesPlayed++;
+
+      Piece movingPiece = board.at(ttMove.from());
+      const bool childCorrReady = prepareChildCorrKeys(board, ttMove, ply);
+      board.makeMove(ttMove);
+      tt_.prefetch(board.hash());
+      if (childCorrReady)
+        cachedCorrPosHash_[ply + 1] = board.hash();
+      prevMove_[ply] = ttMove;
+      prevPiece_[ply] = movingPiece;
+
+      int score = -quiescence(board, -beta, -alpha, ply + 1, qsDepth + 1);
+      board.unmakeMove(ttMove);
+
+      if (shared_->stop.load(std::memory_order_relaxed))
+        return bestScore > -SearchConstants::INFINITE ? bestScore : 0;
+
+      if (score > bestScore) {
+        bestScore = score;
+        if (score > alpha) {
+          bestMove = ttMove;
+          raisedAlpha = true;
+          alpha = score;
+        }
+        if (score >= beta) {
+          tt_.store(posKey, 0, value_to_tt(bestScore, ply), Bound::LOWER,
+                    bestMove, rawEval);
+          return bestScore;
+        }
+      }
+    }
+  }
+
   // Generate moves
   Movelist moves;
   if (inCheck) {
@@ -2283,9 +2378,9 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
       return -mateScore(ply);
     }
     if (qsDepth >= MAX_QSEARCH_DEPTH) {
-      int16_t cachedScore;
-      if (tt_.probeEval(posKey, cachedScore)) {
-        rawEval = cachedScore;
+      int16_t qEvalScore;
+      if (tt_.probeEval(posKey, qEvalScore)) {
+        rawEval = qEvalScore;
       } else {
         rawEval = evalCtx_.evaluate(board, ply);
         tt_.storeEval(posKey, static_cast<int16_t>(rawEval));
@@ -2335,7 +2430,7 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
                 SEE_PIECE_VALUES[attackerType] / 16;
       }
     }
-    if (capturedType < 6 && attackerPiece < 12) {
+    if (capturedType < 7 && attackerPiece < 12) {
       score += h_->captureHist_[attackerPiece][m.to().index()][capturedType] / 64;
     }
     if (m.typeOf() == Move::PROMOTION) {
@@ -2352,7 +2447,6 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
     m.setScore(static_cast<int16_t>(std::clamp(score, -30000, 30000)));
   }
 
-  int movesPlayed = 0;
   const int moveCount = static_cast<int>(moves.size());
 
   for (int i = 0; i < moveCount; ++i) {
@@ -2365,6 +2459,9 @@ int Negamax::quiescence(Board &board, int alpha, int beta, int ply,
       std::swap(moves[i], moves[bestIdx]);
     }
     const Move move = moves[i];
+    if (ttMoveHandled && move == ttMove) {
+      continue;
+    }
 
     // Skip non-captures when not in check
     if (!inCheck && !board.isCapture(move) &&
@@ -2612,6 +2709,24 @@ bool Negamax::shouldStop() const {
 
 int64_t Negamax::elapsedMs() const {
   const int64_t startNs = shared_->startTimeNs.load(std::memory_order_acquire);
+  if (startNs <= 0)
+    return 0;
+
+  const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+
+  if (nowNs <= startNs)
+    return 0;
+
+  return (nowNs - startNs) / 1000000;
+}
+
+int64_t Negamax::searchElapsedMs() const {
+  int64_t startNs = shared_->searchStartTimeNs.load(std::memory_order_acquire);
+  if (startNs <= 0) {
+    startNs = shared_->startTimeNs.load(std::memory_order_acquire);
+  }
   if (startNs <= 0)
     return 0;
 

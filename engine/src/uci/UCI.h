@@ -63,6 +63,7 @@ private:
   SearchParams helperJobParams_{};
   std::vector<Negamax *> helperJobWorkers_;
   std::shared_ptr<SearchSharedData> searchData_;
+  std::shared_ptr<SharedCorrectionHistory> sharedCorrHist_;
 
   // The active search algorithm
   std::unique_ptr<ISearch> searcher_;

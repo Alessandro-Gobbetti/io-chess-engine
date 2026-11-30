@@ -13,10 +13,17 @@
 #include <cctype>
 #include <iostream>
 
+#ifdef __EMSCRIPTEN__
+constexpr int kMaxSearchThreads = 7;
+#else
+constexpr int kMaxSearchThreads = 128;
+#endif
+
 void UciOptions::printOptions() const {
   std::cout << "option name Hash type spin default 128 min 1 max 4096\n";
   std::cout << "option name Clear Hash type button\n";
-  std::cout << "option name Threads type spin default 1 min 1 max 128\n";
+  std::cout << "option name Threads type spin default 1 min 1 max "
+            << kMaxSearchThreads << "\n";
   std::cout << "option name MultiPV type spin default 1 min 1 max 256\n";
   std::cout << "option name Ponder type check default true\n";
   std::cout << "option name Move Overhead type spin default 150 min 0 max 5000\n";
@@ -86,7 +93,7 @@ void UciOptions::setOption(const std::string& optionName, const std::string& val
       if (uci) uci->clearHash();
     } else if (nameLower == "threads") {
       std::cout << "info string Setting number of threads to " << value << std::endl;
-      int newThreads = std::clamp(std::stoi(value), 1, 128);
+      int newThreads = std::clamp(std::stoi(value), 1, kMaxSearchThreads);
       std::cout << "info string Actual number of threads set to " << newThreads << std::endl;
       if (newThreads != numThreads) {
         numThreads = newThreads;

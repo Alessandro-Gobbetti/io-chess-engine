@@ -42,7 +42,8 @@ struct SearchSharedData {
   int numThreads{1};                   ///< Total number of active search threads.
 
   // Time management (written by Main/UCI, read by Helpers/Search)
-  std::atomic<int64_t> startTimeNs{0}; ///< Search start time in steady_clock nanoseconds (atomic for ponderhit updates).
+  std::atomic<int64_t> startTimeNs{0}; ///< Budget start time in steady_clock nanoseconds (reset on ponderhit).
+  std::atomic<int64_t> searchStartTimeNs{0}; ///< Monotonic search start time across ponder -> ponderhit for elapsed/NPS.
   std::atomic<int64_t> softLimit{0};   ///< Soft time limit in milliseconds.
   std::atomic<int64_t> hardLimit{0};   ///< Hard time limit in milliseconds.
   std::atomic<bool> isPonder{false};   ///< True if currently in ponder mode (waiting for ponderhit or stop).

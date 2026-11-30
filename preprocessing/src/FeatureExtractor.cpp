@@ -7,7 +7,6 @@
 #include <cstring>
 
 // --- Constants & Lookups ---
-static constexpr uint8_t VAL_MAX = 255;
 static constexpr uint8_t VAL_ON = 255;
 
 struct alignas(64) ChebTable {

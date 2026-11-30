@@ -56,7 +56,7 @@ TranspositionTable::~TranspositionTable() {
 }
 
 void TranspositionTable::resize(size_t mb) {
-  size_t oldClusterCount = clusterCount_;
+  [[maybe_unused]] size_t oldClusterCount = clusterCount_;
   size_t bytes = mb * 1024 * 1024;
   size_t requested = bytes / sizeof(Cluster);
 

@@ -64,36 +64,11 @@ public:
 
   static const Score PIECE_VALUES[6];
   static const Score PSQT[6][64];
-  static constexpr Score BISHOP_PAIR = {30, 80};
-  static constexpr Score ROOK_OPEN_FILE = {35, 15};
-  static constexpr Score ROOK_SEMI_OPEN = {15, 10};
-  static constexpr Score PAWN_PASSED[8] = {{0, 0},     {10, 10}, {10, 20},
-                                           {20, 40},   {40, 80}, {80, 160},
-                                           {150, 250}, {0, 0}};
-  static constexpr Score PAWN_ISOLATED = {-10, -15};
-  static constexpr Score PAWN_DOUBLED = {-15, -20};
 
   /**
    * @brief Mirrors a square index vertically (for black's perspective).
    */
   static int mirror(int sq) { return sq ^ 56; }
-
-  /**
-   * @brief Evaluates features specific to one side.
-   */
-  Score evalOneSide(const Board &board, Color us, int &phase) const;
-  
-  /**
-   * @brief Evaluates pawn structure features.
-   */
-  void evalPawns(const Board &board, Color us, const Bitboard &ourPawns,
-                 const Bitboard &theirPawns, Score &score) const;
-                 
-  /**
-   * @brief Evaluates king safety and pawn shield quality.
-   */
-  void evalKingSafety(const Board &board, Color us, const Bitboard &ourPawns,
-                      const Bitboard &theirPawns, Score &score) const;
 
 public:
   SimpleEvalContext() = default;

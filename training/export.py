@@ -236,6 +236,9 @@ def _sample_factorized_inputs(
         ) / 255.0
     for bp in range(2, n_bypass):
         bypass[:, bp] = (rng.random((n_samples, 8, 8)) < 0.12).astype(np.float32)
+    # PackedCompactWeights folds bypass plane 11 (OPEN_LINES_MAP) into plane 4; keep them identical in test refs.
+    if n_bypass > 11:
+        bypass[:, 11] = bypass[:, 4].copy()
 
     global_v = np.zeros((n_samples, n_globals), dtype=np.float32)
     for s in range(n_samples):

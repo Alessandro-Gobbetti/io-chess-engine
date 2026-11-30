@@ -287,9 +287,9 @@ static void mark_head(std::array<uint8_t, 12> &m, Color s, PieceType pt) {
  * @return An array of 12 bytes acting as boolean flags (1 = dirty, 0 = clean)
  * for each branch.
  */
-static std::array<uint8_t, 12> build_dirty_mask(const Board &old_board,
-                                                const Board &new_board,
-                                                const Move &mv) {
+[[maybe_unused]] static std::array<uint8_t, 12>
+build_dirty_mask(const Board &old_board, const Board &new_board,
+                 const Move &mv) {
   std::array<uint8_t, 12> m{};
   Color mover = old_board.sideToMove();
   Color enemy = ~mover;
@@ -3189,7 +3189,12 @@ static inline void update_incremental_compact(
     for (int i = 0; i < active_count; ++i) {
       const int e = active_experts[i];
       if (!st.exValid[(size_t)e])
-        rebuild_compact_expert(shared, packed, st, sc, e);
+        rebuild_compact_expert(shared, packed, st, sc, e
+#if IO_CHESS_HAS_AVX2_F16C
+                               ,
+                               f16c
+#endif
+        );
     }
     return;
   }
@@ -5407,7 +5412,7 @@ struct MoEDoubleAccumulator {
       for (int oc = 0; oc < nf; ++oc) {
         const float wc = w[oc];
         const float *in_plane = &mixerReluCache[(size_t)oc * 64];
-#pragma GCC ivdep
+        FORCE_VECTORIZE
         for (int sq = 0; sq < 64; ++sq)
           pbo[sq] += in_plane[sq] * wc;
       }
@@ -5583,7 +5588,7 @@ struct MoEDoubleAccumulator {
         const float *new_plane = &new_branch[(size_t)c * 64];
         float *delta_plane = &scratchBranchDelta[(size_t)c * 64];
 
-#pragma GCC ivdep
+        FORCE_VECTORIZE
         for (int sq = 0; sq < 64; ++sq)
           delta_plane[sq] = new_plane[sq] - old_plane[sq];
 
@@ -6011,7 +6016,7 @@ struct MoEDoubleAccumulator {
             if (std::abs(delta) < 1e-7f)
               continue;
             const float *wt = &ex.wHT[(size_t)fi * eh];
-#pragma GCC ivdep
+            FORCE_VECTORIZE
             for (int out = 0; out < eh; ++out)
               hacc[(size_t)out] += delta * wt[out];
           }
@@ -6040,7 +6045,7 @@ struct MoEDoubleAccumulator {
             if (std::abs(delta) < 1e-9f)
               continue;
             const float *wt = &ex.wH16T[(size_t)pidx * eh];
-#pragma GCC ivdep
+            FORCE_VECTORIZE
             for (int out = 0; out < eh; ++out)
               hacc[(size_t)out] += delta * wt[out];
           }
@@ -6056,7 +6061,7 @@ struct MoEDoubleAccumulator {
             if (std::abs(delta) < 1e-9f)
               continue;
             const float *wt = &ex.wH16T[(size_t)pidx * eh];
-#pragma GCC ivdep
+            FORCE_VECTORIZE
             for (int out = 0; out < eh; ++out)
               hacc[(size_t)out] += delta * wt[out];
           }
