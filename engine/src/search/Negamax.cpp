@@ -403,6 +403,8 @@ bool Negamax::prepareSearch(Board &root, const SearchParams &params,
     if (!shared_->isPonder.load(std::memory_order_acquire)) {
       timeAlloc_.softLimit = shared_->softLimit.load(std::memory_order_acquire);
       timeAlloc_.hardLimit = shared_->hardLimit.load(std::memory_order_acquire);
+      timeAlloc_.isFixedMoveTime =
+          shared_->isFixedMoveTime.load(std::memory_order_acquire);
       timeAlloc_.optimalTime = timeAlloc_.softLimit;
       std::cout << "info string time (ponderhit active) soft="
                 << timeAlloc_.softLimit << "ms hard=" << timeAlloc_.hardLimit
@@ -577,6 +579,14 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
         if (shared_->stop.load(std::memory_order_relaxed)) {
           break;
         }
+
+        // Staggered depth skipping for Lazy SMP diversity: jump ahead by 1 ply
+        // on staggered iterations without drifting >2 plies ahead of mainDepth
+        // or wiping root PV move ordering.
+        if (threadId_ > 0 && depth >= 5 && depth < helperMaxDepth &&
+            mainDepth >= depth - 1 && ((depth + threadId_) % 4) == 0) {
+          continue;
+        }
       }
 
       // =========================================================================
@@ -723,7 +733,7 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
 
         // Early exit on forced mate or tablebase win ONLY when not running an
         // explicit go infinite / ponder / fixed-depth / fixed-nodes query.
-        if (!params.infinite && !params.ponder) {
+        if (!params.infinite && !shared_->isPonder.load(std::memory_order_acquire)) {
           if (params.mate > 0) {
             if (bestScore > MATE_IN_MAX) {
               int movesToMate = (MATE_SCORE - bestScore + 1) / 2;
@@ -950,7 +960,7 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
           break;
         }
 
-        if (!params.infinite && !params.ponder) {
+        if (!params.infinite && !shared_->isPonder.load(std::memory_order_acquire)) {
           if (params.mate > 0) {
             if (bestScore > MATE_IN_MAX) {
               int movesToMate = (MATE_SCORE - bestScore + 1) / 2;
@@ -1655,22 +1665,6 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       }
       if (!isValid) {
         ttMove = Move(0); // Discard invalid/filtered TT move
-      }
-    }
-  }
-
-  // =========================================================================
-  // LAZY SMP FIX #4: Improved thread diversity
-  // =========================================================================
-  if (!isMainThread_ && threadId_ > 0 && ttMove != Move(0) &&
-      excludedRootMoves_.empty()) {
-    if (ply == 0 && depth >= 6) {
-      int rootMoveCount = static_cast<int>(moves.size());
-      if (rootMoveCount > 1) {
-        int skipFrequency = std::max(2, shared_->numThreads);
-        if (((depth + threadId_) % skipFrequency) == 0) {
-          ttMove = Move(0); // Force exploration of other root moves
-        }
       }
     }
   }
@@ -2645,6 +2639,8 @@ void Negamax::syncTimeToShared() {
   if (shared_) {
     shared_->softLimit.store(timeAlloc_.softLimit, std::memory_order_release);
     shared_->hardLimit.store(timeAlloc_.hardLimit, std::memory_order_release);
+    shared_->isFixedMoveTime.store(timeAlloc_.isFixedMoveTime,
+                                   std::memory_order_release);
   }
 }
 
@@ -2654,6 +2650,8 @@ bool Negamax::shouldStopIteration(int depth, int score, Move bestMove) const {
   TimeManager::TimeAllocation currentAlloc = timeAlloc_;
   currentAlloc.softLimit = shared_->softLimit.load(std::memory_order_acquire);
   currentAlloc.hardLimit = shared_->hardLimit.load(std::memory_order_acquire);
+  currentAlloc.isFixedMoveTime =
+      shared_->isFixedMoveTime.load(std::memory_order_acquire);
 
   // Scale soft limit by the fraction of root nodes spent on the best move.
   // Best-move instability and score-drop extensions are applied once inside

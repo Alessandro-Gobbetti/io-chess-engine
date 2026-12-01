@@ -46,9 +46,11 @@ struct SearchSharedData {
   std::atomic<int64_t> searchStartTimeNs{0}; ///< Monotonic search start time across ponder -> ponderhit for elapsed/NPS.
   std::atomic<int64_t> softLimit{0};   ///< Soft time limit in milliseconds.
   std::atomic<int64_t> hardLimit{0};   ///< Hard time limit in milliseconds.
+  std::atomic<bool> isFixedMoveTime{false}; ///< True when active budget comes from fixed 'go movetime'.
   std::atomic<bool> isPonder{false};   ///< True if currently in ponder mode (waiting for ponderhit or stop).
   std::atomic<uint64_t> maxNodes{0};   ///< Node limit across search (0 = unlimited).
   int moveOverheadMs = 150;            ///< Move overhead margin in milliseconds.
+  float initialEvalCp = 0.0f;          ///< Baseline evaluation before depth 1 completes (fallback for immediate ponderhit).
 
   /**
    * @struct SearchConfig
@@ -66,7 +68,6 @@ struct SearchSharedData {
     int deltaMargin = 200;               ///< Delta pruning margin.
     int singularMargin = 50;             ///< Singular extension margin.
     int singularMinDepth = 6;            ///< Minimum depth required for singular extensions.
-    int internalPruningMargin = 150;     ///< Margin for internal node pruning.
     int corrWeight = 10;                 ///< Weight applied to the correction history heuristic.
     bool enableCorrHist = true;          ///< Flag to enable or disable the correction history heuristic.
   } config;

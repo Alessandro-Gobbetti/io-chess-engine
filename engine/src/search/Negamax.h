@@ -170,6 +170,11 @@ public:
   void resetHeuristics();
 
   /**
+   * @brief Returns the last completed root evaluation in centipawns.
+   */
+  float lastEvalCp() const { return lastEvalCp_; }
+
+  /**
    * @brief Returns the active root move filter (e.g. from searchmoves or TB optimal subset).
    */
   const std::vector<Move> &activeSearchMoves() const { return searchMoves_; }

@@ -70,12 +70,12 @@ float TimeManager::getEvalMultiplier(float evalCp) const {
 
   // Dead equal: most critical - tiny margins matter
   if (absEval < 30.0f) {
-    return 1.5f;
+    return config_.criticalMultiplier;
   }
 
   // Slight edge either way: still important decisions
   if (absEval < 100.0f) {
-    return 1.2f;
+    return config_.edgeMultiplier;
   }
 
   // Crushing or crushed: reduce slightly, but still verify tactics

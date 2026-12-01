@@ -69,8 +69,8 @@ public:
     float classicalMultiplier = 1.15f; ///< Can think deeper.
 
     // Eval-based multipliers
-    float criticalMultiplier = 1.4f; ///< Unclear position (±50cp).
-    float edgeMultiplier = 1.0f;     ///< Slight edge (50-150cp).
+    float criticalMultiplier = 1.5f; ///< Dead-equal position (<30cp).
+    float edgeMultiplier = 1.2f;     ///< Slight edge (30-100cp).
     float winningMultiplier = 0.85f; ///< Clear advantage (>300cp).
     float losingMultiplier = 0.90f;  ///< Swindle mode (<-300cp).
 

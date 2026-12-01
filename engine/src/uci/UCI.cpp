@@ -803,6 +803,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
       mainSearcher_->setSharedData(searchShared);
       mainSearcher_->setCorrHist(sharedCorrHist_);
     }
+    searchShared->initialEvalCp = mainSearcher_->lastEvalCp();
 
     const size_t desiredHelpers =
         options_.numThreads > 1
@@ -990,7 +991,13 @@ void UciProtocol::handlePonderHit() {
         currentBoard_.pieces(PieceType::KNIGHT).count() * 1.0f +
         currentBoard_.pieces(PieceType::PAWN).count() * 0.2f;
     const float phase = 1.0f - std::clamp(mat / 27.2f, 0.0f, 1.0f);
-    float evalCp = 0.0f; // Neutral estimate
+    float evalCp = searchData_ ? searchData_->initialEvalCp : 0.0f;
+    if (searchData_ &&
+        searchData_->mainThreadDepth.load(std::memory_order_acquire) > 0) {
+      const int liveScore =
+          searchData_->mainThreadScore.load(std::memory_order_relaxed);
+      evalCp = static_cast<float>(std::clamp(liveScore, -2000, 2000));
+    }
     int moveNumber = currentBoard_.fullMoveNumber();
     Color side = currentBoard_.sideToMove();
 
@@ -1055,6 +1062,8 @@ void UciProtocol::handlePonderHit() {
                                    std::memory_order_release);
       searchData_->hardLimit.store(allocation.hardLimit,
                                    std::memory_order_release);
+      searchData_->isFixedMoveTime.store(allocation.isFixedMoveTime,
+                                         std::memory_order_release);
       searchData_->isPonder.store(false, std::memory_order_release);
       convertedToTimed = true;
     } else if (hasBoundedTarget) {
