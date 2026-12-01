@@ -980,6 +980,7 @@ void UciProtocol::handlePonderHit() {
       (ponderParams_.hasDepth || ponderParams_.nodes > 0 ||
        ponderParams_.mate > 0);
   TimeManager::TimeAllocation allocation{};
+  int64_t emergencyHardLimit = 0;
 
   if (hasTimeParams) {
     TimeManager timeManager;
@@ -1007,6 +1008,7 @@ void UciProtocol::handlePonderHit() {
 
     allocation =
         timeManager.calculate(timedParams, side, phase, evalCp, moveNumber);
+    emergencyHardLimit = allocation.emergencyHardLimit;
 
     const int64_t nowNs = steadyNowNs();
     const int64_t ponderStartNs =
@@ -1033,6 +1035,24 @@ void UciProtocol::handlePonderHit() {
           std::max({allocation.hardLimit - ponderCreditMs, allocation.softLimit,
                     minHard}),
           allocation.softLimit, availableTime);
+      emergencyHardLimit = std::clamp(
+          std::max(allocation.hardLimit, emergencyHardLimit),
+          allocation.hardLimit, availableTime);
+
+      if (!ponderParams_.infinite && !ponderParams_.hasDepth &&
+          ponderParams_.nodes == 0 && ponderParams_.multiPV <= 1 &&
+          ponderParams_.hasTime &&
+          (ponderParams_.wtime > 0 || ponderParams_.btime > 0)) {
+        Movelist legalMoves;
+        MoveGen::generateLegalMoves(legalMoves, currentBoard_);
+        if (legalMoves.size() == 1) {
+          allocation.softLimit = std::min<int64_t>(allocation.softLimit, 50);
+          allocation.hardLimit = std::min<int64_t>(allocation.hardLimit, 150);
+          emergencyHardLimit = allocation.hardLimit;
+        }
+      }
+    } else {
+      emergencyHardLimit = allocation.hardLimit;
     }
   }
 
@@ -1062,6 +1082,8 @@ void UciProtocol::handlePonderHit() {
                                    std::memory_order_release);
       searchData_->hardLimit.store(allocation.hardLimit,
                                    std::memory_order_release);
+      searchData_->emergencyHardLimit.store(emergencyHardLimit,
+                                            std::memory_order_release);
       searchData_->isFixedMoveTime.store(allocation.isFixedMoveTime,
                                          std::memory_order_release);
       searchData_->isPonder.store(false, std::memory_order_release);
@@ -1100,7 +1122,8 @@ void UciProtocol::handlePonderHit() {
   if (convertedToTimed) {
     std::ostringstream ss;
     ss << "info string ponderhit: time soft=" << allocation.softLimit
-       << "ms hard=" << allocation.hardLimit << "ms";
+       << "ms hard=" << allocation.hardLimit
+       << "ms failLowHard=" << emergencyHardLimit << "ms";
     writeLine(ss.str());
   }
 }

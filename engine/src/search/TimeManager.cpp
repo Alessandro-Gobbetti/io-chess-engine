@@ -161,6 +161,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   if (params.ponder || params.infinite) {
     result.softLimit = 0;
     result.hardLimit = 0;
+    result.emergencyHardLimit = 0;
     result.optimalTime = 0;
     result.panicTime = 0;
     result.control = TimeControl::CLASSICAL;
@@ -175,6 +176,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
                                  params.movetime - overhead);
     result.softLimit = available;
     result.hardLimit = available;
+    result.emergencyHardLimit = result.hardLimit;
     result.optimalTime = available;
     result.panicTime = available / 4;
     result.control = TimeControl::RAPID;
@@ -192,6 +194,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   if (!params.hasTime && myInc <= 0) {
     result.softLimit = 0;
     result.hardLimit = 0;
+    result.emergencyHardLimit = 0;
     result.optimalTime = 0;
     result.panicTime = 0;
     result.control = TimeControl::CLASSICAL;
@@ -202,6 +205,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   if (params.hasTime && myTime <= 0) {
     result.softLimit = 1;
     result.hardLimit = 1;
+    result.emergencyHardLimit = 1;
     result.optimalTime = 1;
     result.panicTime = 1;
     result.control = TimeControl::BULLET;
@@ -224,6 +228,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     constexpr int64_t MAX_CORR_TIME = 60000; // 60 seconds
     result.softLimit = MAX_CORR_TIME / 2;
     result.hardLimit = MAX_CORR_TIME;
+    result.emergencyHardLimit = result.hardLimit;
     result.optimalTime = MAX_CORR_TIME * 2 / 3;
     result.panicTime = MAX_CORR_TIME / 4;
     return result;
@@ -365,6 +370,16 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
                                 safeMin, availableTime);
   result.optimalTime = std::clamp(
       std::max(result.optimalTime, result.softLimit), safeMin, availableTime);
+
+  if (myTime < config_.panicThresholdMs) {
+    // Never extend past hardLimit in panic/ultra-panic mode.
+    result.emergencyHardLimit = result.hardLimit;
+  } else {
+    const int64_t failLowCap =
+        std::max(result.hardLimit, std::min(maxTime, (result.hardLimit * 3) / 2));
+    result.emergencyHardLimit =
+        std::clamp(failLowCap, result.hardLimit, availableTime);
+  }
 
   return result;
 }

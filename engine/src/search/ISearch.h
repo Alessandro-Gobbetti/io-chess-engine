@@ -46,6 +46,7 @@ struct SearchSharedData {
   std::atomic<int64_t> searchStartTimeNs{0}; ///< Monotonic search start time across ponder -> ponderhit for elapsed/NPS.
   std::atomic<int64_t> softLimit{0};   ///< Soft time limit in milliseconds.
   std::atomic<int64_t> hardLimit{0};   ///< Hard time limit in milliseconds.
+  std::atomic<int64_t> emergencyHardLimit{0}; ///< Extended hard limit (ms) allowed during an active root fail-low.
   std::atomic<bool> isFixedMoveTime{false}; ///< True when active budget comes from fixed 'go movetime'.
   std::atomic<bool> isPonder{false};   ///< True if currently in ponder mode (waiting for ponderhit or stop).
   std::atomic<uint64_t> maxNodes{0};   ///< Node limit across search (0 = unlimited).

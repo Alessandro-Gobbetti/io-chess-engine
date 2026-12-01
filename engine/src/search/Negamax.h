@@ -60,6 +60,7 @@ private:
   int lastScore_ = 0;                ///< Score returned in the previous iteration.
   int bestMoveChanges_ = 0;          ///< Count of how many times the best move changed at root.
   int scoreDrops_ = 0;               ///< Count of significant evaluation drops at root.
+  bool rootFailLow_ = false;         ///< True while main thread is resolving an active root fail-low.
   std::array<uint64_t, 4096> rootNodeCounts_{}; ///< Number of nodes spent evaluating each root move.
   uint64_t searchNodes_ = 0;         ///< Total nodes searched during the current search session.
   uint64_t threadTotalNodes_ = 0;    ///< Cumulative nodes visited by this thread during the current search.

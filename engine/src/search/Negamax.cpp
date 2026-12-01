@@ -315,6 +315,7 @@ void Negamax::clearState() {
   lastScore_ = 0;
   bestMoveChanges_ = 0;
   scoreDrops_ = 0;
+  rootFailLow_ = false;
   rootNodeCounts_.fill(0);
   searchNodes_ = 0;
   threadTotalNodes_ = 0;
@@ -403,6 +404,8 @@ bool Negamax::prepareSearch(Board &root, const SearchParams &params,
     if (!shared_->isPonder.load(std::memory_order_acquire)) {
       timeAlloc_.softLimit = shared_->softLimit.load(std::memory_order_acquire);
       timeAlloc_.hardLimit = shared_->hardLimit.load(std::memory_order_acquire);
+      timeAlloc_.emergencyHardLimit =
+          shared_->emergencyHardLimit.load(std::memory_order_acquire);
       timeAlloc_.isFixedMoveTime =
           shared_->isFixedMoveTime.load(std::memory_order_acquire);
       timeAlloc_.optimalTime = timeAlloc_.softLimit;
@@ -459,21 +462,23 @@ bool Negamax::prepareSearch(Board &root, const SearchParams &params,
   }
 
   // Forced single legal move in timed play: cap time sharply after quick verification
-  if (rootMoves.size() == 1 && !params.infinite && !params.ponder &&
-      !params.hasDepth && params.nodes == 0 && params.movetime == 0 &&
-      params.multiPV <= 1 && params.hasTime &&
-      (params.wtime > 0 || params.btime > 0)) {
+  if (rootMoves.size() == 1 && !params.infinite &&
+      !shared_->isPonder.load(std::memory_order_acquire) && !params.hasDepth &&
+      params.nodes == 0 && params.movetime == 0 && params.multiPV <= 1 &&
+      params.hasTime && (params.wtime > 0 || params.btime > 0)) {
     timeAlloc_.softLimit = std::min<int64_t>(timeAlloc_.softLimit, 50);
     timeAlloc_.hardLimit = std::min<int64_t>(timeAlloc_.hardLimit, 150);
+    timeAlloc_.emergencyHardLimit = timeAlloc_.hardLimit;
     syncTimeToShared();
   }
 
   // Clear local heuristics/state once before root TB / search.
   clearState();
 
-  // --- Tablebase Probe (Main Thread Only, Skip During Infinite / Ponder / searchmoves) ---
-  if (!params.infinite && !params.ponder && params.multiPV <= 1 &&
-      params.searchMoves.empty()) {
+  // --- Tablebase Probe (Main Thread Only, Skip During Infinite / searchmoves) ---
+  // Safe during ponder: immediate TB moves are buffered in ponderResultMove_
+  // until ponderhit/stop, and optimal-WDL move filters propagate to helpers.
+  if (!params.infinite && params.multiPV <= 1 && params.searchMoves.empty()) {
     std::vector<Move> tbFilterMoves;
     auto tbMoveOpt = TablebaseFallback::probeRoot(root, evalCtx_, shared_,
                                                   infoCallback_, &tbFilterMoves);
@@ -620,6 +625,7 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
 
       int score;
       int failCount = 0;
+      rootFailLow_ = false;
 
       // Aspiration window search with re-search on fail
       while (true) {
@@ -630,6 +636,9 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
 
         // Fail low - narrow beta toward midpoint and widen alpha
         if (score <= alpha) {
+          if (isMainThread_) {
+            rootFailLow_ = true;
+          }
           // Prevent infinite loop: if already at minimum, accept the score
           if (alpha <= -INFINITE + 1)
             break;
@@ -641,6 +650,9 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
           if (pvLength_[0] > 0 && h_->pvTable_[0][0] != Move(0)) {
             bestMove = h_->pvTable_[0][0];
             rootMoveHint_ = bestMove;
+            if (isMainThread_) {
+              rootFailLow_ = false;
+            }
           }
           // Prevent infinite loop: if already at maximum, accept the score
           if (beta >= INFINITE - 1)
@@ -658,6 +670,7 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
           beta = INFINITE;
         }
       }
+      rootFailLow_ = false;
 
       // Check for stop signal
       if (shared_->stop.load(std::memory_order_relaxed))
@@ -1362,7 +1375,8 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     ttMove = rootMoveHint_;
   }
 
-  if (ttHit && !pvNode && ttScore != SearchConstants::INVALID_EVAL &&
+  if (ttHit && !pvNode && board.halfMoveClock() < 90 &&
+      ttScore != SearchConstants::INVALID_EVAL &&
       ttScore >= minTbScore && ttScore <= maxValue) {
     if (foundBound == Bound::EXACT ||
         (foundBound == Bound::UPPER && ttScore <= alpha) ||
@@ -2012,6 +2026,11 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     if (shared_->stop.load(std::memory_order_relaxed))
       return 0;
 
+    if (isMainThread_ && ply == 0 && movesSearched == 1 && score <= alpha &&
+        alpha > -SearchConstants::INFINITE + 1 && excludedRootMoves_.empty()) {
+      rootFailLow_ = true;
+    }
+
     if (score > bestScore) {
       bestScore = score;
 
@@ -2639,6 +2658,8 @@ void Negamax::syncTimeToShared() {
   if (shared_) {
     shared_->softLimit.store(timeAlloc_.softLimit, std::memory_order_release);
     shared_->hardLimit.store(timeAlloc_.hardLimit, std::memory_order_release);
+    shared_->emergencyHardLimit.store(timeAlloc_.emergencyHardLimit,
+                                      std::memory_order_release);
     shared_->isFixedMoveTime.store(timeAlloc_.isFixedMoveTime,
                                    std::memory_order_release);
   }
@@ -2695,8 +2716,17 @@ bool Negamax::shouldStop() const {
   if ((localNodes_ & kHardLimitCheckMask) == 0) {
     int64_t hardLimit = shared_->hardLimit.load(std::memory_order_acquire);
     if (hardLimit > 0) {
+      int64_t effectiveHardLimit = hardLimit;
+      if (rootFailLow_ &&
+          !shared_->isFixedMoveTime.load(std::memory_order_acquire)) {
+        int64_t emergencyLimit =
+            shared_->emergencyHardLimit.load(std::memory_order_acquire);
+        if (emergencyLimit > effectiveHardLimit) {
+          effectiveHardLimit = emergencyLimit;
+        }
+      }
       int64_t elapsed = elapsedMs();
-      if (elapsed >= hardLimit) {
+      if (elapsed >= effectiveHardLimit) {
         shared_->stop = true;
         return true;
       }

@@ -46,6 +46,7 @@ public:
   struct TimeAllocation {
     int64_t softLimit;   ///< Normal stopping point (ms).
     int64_t hardLimit;   ///< Absolute maximum (ms).
+    int64_t emergencyHardLimit = 0; ///< Extended hard limit (ms) allowed during an active root fail-low.
     int64_t optimalTime; ///< Ideal time to use (ms).
     int64_t panicTime;   ///< Below this, enter panic mode.
     TimeControl control; ///< Detected time control type.

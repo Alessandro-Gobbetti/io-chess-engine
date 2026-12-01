@@ -457,7 +457,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 
 #if IO_CHESS_HAS_NEON_FP16
     if (useHybridFP16_ && compactSlotsF16_ && compactScratchF16_) {
-      constexpr uint32_t kMaxF16RebuildInterval = 128u;
+      constexpr uint32_t kMaxF16RebuildInterval = 64u;
       const uint32_t effectiveRebuild =
           (rebuildEveryNEvals_ == 0)
               ? kMaxF16RebuildInterval
