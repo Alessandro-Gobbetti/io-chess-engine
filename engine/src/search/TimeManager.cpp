@@ -129,16 +129,15 @@ int TimeManager::estimateMovesRemaining(int moveNumber, float phase,
 
   int baseEstimate;
   if (phase < 0.2f) {
-    baseEstimate = 38;
+    baseEstimate = 28;
   } else if (phase < 0.6f) {
-    baseEstimate = 30;
+    baseEstimate = 24;
   } else {
-    baseEstimate = 20;
+    baseEstimate = 18;
   }
 
   // Adjust by actual move number (don't double-count)
-  // If we're at move 30 and estimate says 30 left, that's total 60 - too high
-  int remaining = std::max(15, baseEstimate - moveNumber / 3);
+  int remaining = std::max(14, baseEstimate - moveNumber / 4);
 
   return remaining;
 }
@@ -255,16 +254,12 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   float incUsage = config_.incrementUsage;
 
-  if (result.control == TimeControl::BULLET) {
-    incUsage *= 0.85f;
-  } else if (result.control == TimeControl::CLASSICAL) {
+  if (result.control == TimeControl::CLASSICAL) {
     incUsage *= 1.1f;
   }
 
-  if (moveNumber < config_.minMovesForIncrement) {
-    incUsage *= 0.7f;
-  } else if (moveNumber > 40) {
-    incUsage = std::min(0.95f, incUsage * 1.25f);
+  if (moveNumber > 40) {
+    incUsage = std::min(0.95f, incUsage * 1.10f);
   }
 
   int64_t incBonus = static_cast<int64_t>(myInc * incUsage);
@@ -297,22 +292,20 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   if (params.movestogo > 0) {
     maxTime = std::max<int64_t>(1, (availableTime * 80) / 100);
   } else if (myInc > 0) {
-    const int64_t pct = (result.control == TimeControl::BULLET) ? 12 : 18;
     maxTime = std::min<int64_t>(
         (availableTime * 60) / 100,
-        (availableTime * pct) / 100 + static_cast<int64_t>(myInc * 0.85f));
+        (availableTime * 25) / 100 + static_cast<int64_t>(myInc * 0.90f));
   } else {
-    const int64_t pct = (result.control == TimeControl::BULLET) ? 6 : 9;
-    maxTime = (availableTime * pct) / 100;
+    maxTime = (availableTime * 20) / 100;
   }
 
   result.optimalTime = std::min(result.optimalTime, maxTime);
 
-  // Soft limit: 70% of optimal (normal stopping point)
-  result.softLimit = (result.optimalTime * 70) / 100;
+  // Soft limit: equals optimalTime (Node TM handles easy-move scaling)
+  result.softLimit = result.optimalTime;
 
-  // Hard limit: 2x soft capped at maxTime
-  result.hardLimit = std::min(result.softLimit * 2, maxTime);
+  // Hard limit: 3x soft capped at maxTime
+  result.hardLimit = std::min(result.softLimit * 3, maxTime);
   result.hardLimit = std::max(result.hardLimit, result.softLimit);
 
   // Panic threshold
@@ -347,20 +340,28 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
 
   // Panic mode: < 3 seconds
   if (myTime < config_.panicThresholdMs) {
-    const int64_t panicSoft =
-        availableTime / 25 + (myInc > 0 ? myInc / 3 : 0);
-    const int64_t panicHard =
-        availableTime / 12 + (myInc > 0 ? myInc / 2 : 0);
+    const int64_t panicCap = (availableTime * 70) / 100;
+    const int64_t panicSoft = std::min(
+        panicCap, availableTime / 20 + (myInc > 0 ? (myInc * 6) / 10 : 0));
+    const int64_t panicHard = std::min(
+        panicCap, availableTime / 8 + (myInc > 0 ? (myInc * 8) / 10 : 0));
     result.softLimit = std::min(result.softLimit, panicSoft);
     result.hardLimit = std::min(result.hardLimit, panicHard);
   }
 
   // Ultra panic: < 1 second (strictly tightening, never increasing)
   if (myTime < config_.ultraPanicMs) {
-    result.softLimit =
-        std::min(result.softLimit, std::max<int64_t>(1, availableTime / 35));
-    result.hardLimit =
-        std::min(result.hardLimit, std::max<int64_t>(1, availableTime / 18));
+    const int64_t ultraCap = (availableTime * 60) / 100;
+    const int64_t ultraSoft = std::min(
+        ultraCap,
+        std::max<int64_t>(
+            1, availableTime / 25 + (myInc > 0 ? (myInc * 4) / 10 : 0)));
+    const int64_t ultraHard = std::min(
+        ultraCap,
+        std::max<int64_t>(
+            1, availableTime / 12 + (myInc > 0 ? (myInc * 6) / 10 : 0)));
+    result.softLimit = std::min(result.softLimit, ultraSoft);
+    result.hardLimit = std::min(result.hardLimit, ultraHard);
   }
 
   // Enforce safe bounds: never exceed availableTime
@@ -401,8 +402,8 @@ float TimeManager::getExtensionFactor(int bestMoveChanges,
   }
 
   // Extend for score drops (position getting worse)
-  if (scoreDrops >= 2) {
-    extension += 0.1f * std::min(scoreDrops, 5);
+  if (scoreDrops >= 1) {
+    extension += 0.15f * std::min(scoreDrops, 5);
   }
 
   // Cap extension
@@ -438,14 +439,6 @@ bool TimeManager::shouldStop(int64_t elapsed, int depth, int bestMoveChanges,
 
   // Stop if past adjusted soft limit
   if (elapsed >= adjustedSoftLimit) {
-    return true;
-  }
-
-  // Avoid starting another iteration that is likely to burn through hardLimit
-  if (!allocation.isFixedMoveTime && depth >= 6 && elapsed > 0 &&
-      scoreDrops == 0 && bestMoveChanges < config_.instabilityThreshold &&
-      elapsed >= (adjustedSoftLimit * 65) / 100 &&
-      elapsed * 3 > allocation.hardLimit) {
     return true;
   }
 

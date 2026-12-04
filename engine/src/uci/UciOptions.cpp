@@ -26,7 +26,7 @@ void UciOptions::printOptions() const {
             << kMaxSearchThreads << "\n";
   std::cout << "option name MultiPV type spin default 1 min 1 max 256\n";
   std::cout << "option name Ponder type check default true\n";
-  std::cout << "option name Move Overhead type spin default 150 min 0 max 5000\n";
+  std::cout << "option name Move Overhead type spin default 20 min 0 max 5000\n";
   std::cout << "option name UCI_AnalyseMode type check default false\n";
   std::cout << "option name EvalThreads type spin default 0 min 0 max 128\n";
   std::cout << "option name ModelPath type string default " << modelPath << "\n";
@@ -57,10 +57,10 @@ void UciOptions::printOptions() const {
   std::cout << "option name RazorMarginD2 type spin default 700 min 0 max 2000\n";
   std::cout << "option name RazorMarginD3 type spin default 900 min 0 max 2000\n";
   std::cout << "option name FutilityMargin type spin default 200 min 0 max 2000\n";
-  std::cout << "option name ReverseFutilityMargin type spin default 120 min 0 max 2000\n";
+  std::cout << "option name ReverseFutilityMargin type spin default 75 min 0 max 2000\n";
   std::cout << "option name LMPBase type spin default " << searchConfig.lmpBase << " min 0 max 10\n";
-  std::cout << "option name LMRThreshold type spin default 3 min 1 max 10\n";
-  std::cout << "option name NullMoveR type spin default 3 min 1 max 10\n";
+  std::cout << "option name LMRThreshold type spin default 2 min 1 max 10\n";
+  std::cout << "option name NullMoveR type spin default 4 min 1 max 10\n";
   std::cout << "option name DeltaMargin type spin default 200 min 0 max 2000\n";
   std::cout << "option name SingularMargin type spin default 50 min 0 max 2000\n";
   std::cout << "option name SingularMinDepth type spin default 6 min 1 max 20\n";

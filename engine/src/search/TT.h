@@ -19,11 +19,11 @@
  * @brief Represents the type of score stored in the Transposition Table.
  */
 enum class Bound : uint8_t {
-  NONE = 0,      ///< Invalid or empty bound.
-  UPPER = 1,     ///< Score is an upper bound (failed low).
-  LOWER = 2,     ///< Score is a lower bound (failed high).
-  EXACT = 3,     ///< Score is exact (from a PV node).
-  LAZY_MASK = 4  ///< Flag indicating the entry was populated via lazy evaluation.
+  NONE = 0,     ///< Invalid or empty bound.
+  UPPER = 1,    ///< Score is an upper bound (failed low).
+  LOWER = 2,    ///< Score is a lower bound (failed high).
+  EXACT = 3,    ///< Score is exact (from a PV node).
+  PV_MASK = 4   ///< Flag indicating the node was (or had been) a PV node.
 };
 
 /**
@@ -230,7 +230,8 @@ public:
    */
   bool probeWithEval(uint64_t key, int depth, int &score, Move &bestMove,
                      int &entryDepth, Bound &entryBound, bool wantEval,
-                     int16_t &staticEval, bool &hasStaticEval) const;
+                     int16_t &staticEval, bool &hasStaticEval,
+                     bool *outTtPv = nullptr) const;
 
   /**
    * @brief Lightly probes the TT just to extract the best move (for move ordering).
@@ -258,7 +259,7 @@ public:
    * Implements a replacement scheme based on depth and age.
    */
   void store(uint64_t key, int depth, int score, Bound bound, Move bestMove,
-             int staticEval = 0);
+             int staticEval = 0, bool ttPv = false);
 
   // Persistence and debugging
   void dumpToFile(const std::string &filename) const;

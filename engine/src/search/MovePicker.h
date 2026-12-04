@@ -52,6 +52,7 @@ private:
   
   int ply_;          ///< Current distance from root.
   uint64_t enemyPawnThreats_ = 0ULL; ///< Bitboard of squares attacked by enemy pawns.
+  uint16_t pawnKey_ = 0; ///< 14-bit pawn-structure key for pawn history lookup.
 
   int nextCapture_ = 0;          ///< Index of the next capture to return.
   int nextKiller_ = 0;           ///< Index of the next killer to return.
@@ -64,8 +65,12 @@ private:
   bool capturesGenerated_ = false;           ///< True if capture moves have been scored and sorted.
   bool killersGenerated_ = false;            ///< True if killer moves have been extracted.
   bool quietsGenerated_ = false;             ///< True if quiet moves have been scored and sorted.
+  bool skipQuiets_ = false;                  ///< True when quiet phases (killers/counter/quiets) are pruned.
   
-  bool foundCountermove_ = false;            ///< True if countermove was found in allMoves_.
+  Move stagedK1_ = Move(0);                  ///< First staged killer (to skip duplicate in Phase 5).
+  Move stagedK2_ = Move(0);                  ///< Second staged killer (to skip duplicate in Phase 5).
+  Move stagedCounter_ = Move(0);             ///< Staged countermove (to skip duplicate in Phase 5).
+  bool foundCountermove_ = false;            ///< True if countermove was found/validated.
   bool countermoveReturned_ = false;         ///< True if the countermove has already been returned.
   bool hasLastQuietScore_ = false;           ///< True if last returned move had a precomputed quiet score.
   int lastQuietScore_ = 0;                   ///< Precomputed quiet score of the last returned move.
@@ -100,17 +105,19 @@ public:
       std::array<int, MAX_MOVES> &quietScores,
       std::array<Move, MAX_MOVES> &badCaptures,
       int ply, int threadId = 0, Move countermove = Move(0),
-      uint64_t enemyPawnThreats = 0ULL, bool allMovesGenerated = true)
+      uint64_t enemyPawnThreats = 0ULL, bool allMovesGenerated = true,
+      uint16_t pawnKey = 0)
       : allMoves_(moves), allMovesGenerated_(allMovesGenerated),
         captures_(captures), captureScores_(captureScores),
         quiets_(quiets), quietScores_(quietScores),
         ttMove_(ttMove), countermove_(countermove),
         killers_(killers), history_(history), captureHist_(captureHist),
-        ply_(ply), enemyPawnThreats_(enemyPawnThreats),
+        ply_(ply), enemyPawnThreats_(enemyPawnThreats), pawnKey_(pawnKey),
         badCaptures_(badCaptures) {
     (void)threadId;
   }
 
+  void skipQuiets() { skipQuiets_ = true; }
   bool hasLastQuietScore() const { return hasLastQuietScore_; }
   int lastQuietScore() const { return lastQuietScore_; }
 
@@ -140,12 +147,14 @@ public:
   /**
    * @brief Generates, scores, and stores all valid capture moves for the current node.
    */
-  void generateAndScoreCaptures(const Board &board, const Negamax *search);
+  void generateAndScoreCaptures(const Board &board, const Negamax *search,
+                                bool inCheck);
 
   /**
    * @brief Extracts valid killer moves for the current ply and board state.
    */
-  void generateAndScoreKillers(const Board &board, const Negamax *search);
+  void generateAndScoreKillers(const Board &board, const Negamax *search,
+                               bool inCheck);
 
   /**
    * @brief Generates, scores, and stores all quiet moves for the current node.

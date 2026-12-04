@@ -84,10 +84,21 @@ private:
   uint64_t getNonPawnKey(const Board& board, Color c) const;
 
   /**
+   * @brief Computes a hash key based on major pieces (K, Q, R) of both colors.
+   */
+  uint64_t getMajorKey(const Board& board) const;
+
+  /**
+   * @brief Computes a hash key based on minor pieces (K, B, N) of both colors.
+   */
+  uint64_t getMinorKey(const Board& board) const;
+
+  /**
    * @brief Retrieves or computes cached 14-bit correction history keys for the board at ply.
    */
   void getCorrKeys(const Board &board, int ply, uint16_t &pKey,
-                   uint16_t &npKeyW, uint16_t &npKeyB) const;
+                   uint16_t &npKeyW, uint16_t &npKeyB, uint16_t &majKey,
+                   uint16_t &minKey) const;
 
   bool prepareChildCorrKeys(const Board &boardBefore, Move move, int ply) const;
   bool prepareChildCorrKeysNull(const Board &boardBefore, int ply) const;
@@ -101,9 +112,13 @@ private:
   mutable std::array<uint64_t, SearchConstants::MAX_PLY> cachedCorrPosHash_{};
   mutable std::array<uint16_t, SearchConstants::MAX_PLY> cachedPawnKey_{};
   mutable std::array<std::array<uint16_t, 2>, SearchConstants::MAX_PLY> cachedNonPawnKey_{};
+  mutable std::array<uint16_t, SearchConstants::MAX_PLY> cachedMajorKey_{};
+  mutable std::array<uint16_t, SearchConstants::MAX_PLY> cachedMinorKey_{};
   
   int currentIter_ = 0; ///< The current depth iteration in Iterative Deepening.
   bool prepared_ = false; ///< True if prepareSearch() already initialized this search.
+  int nmpMinPly_ = 0; ///< Minimum ply allowed for NMP (prevents recursive NMP during verification).
+  int nmpVerifPly_ = -1; ///< Active ply performing NMP zugzwang verification (skips TT cutoff at this ply).
 
   std::vector<Move> searchMoves_; ///< Restricts the search to only these root moves (used for 'searchmoves' command).
   std::vector<Move> excludedRootMoves_; ///< Root moves already searched for higher-ranked PVs at current depth.
@@ -196,6 +211,11 @@ public:
    */
   bool seeGe(const Board &board, Move move, int threshold) const;
 
+  /**
+   * @brief Fast legality validator for TT/killer/countermove candidates.
+   */
+  static bool isLegalMove(const Board &board, Move move, bool inCheck);
+
 private:
   /**
    * @brief The core recursive Alpha-Beta search function.
@@ -245,13 +265,14 @@ private:
    * @param ply The current distance from root.
    */
   void updateHistory(const Board& board, Move move, int bonus, int ply,
-                     uint64_t enemyPawnThreats = 0ULL);
+                     uint64_t enemyPawnThreats = 0ULL, uint16_t pawnKey = 0);
 
   /**
-   * @brief Returns combined quiet history score (threat-conditioned butterfly + 1/2/4-ply continuation).
+   * @brief Returns combined quiet history score (threat butterfly + pawn + 1/2/4/6-ply continuation).
    */
   int getQuietHistory(const Board &board, Move move, Piece movingPiece,
-                      int ply, uint64_t enemyPawnThreats = 0ULL) const;
+                      int ply, uint64_t enemyPawnThreats = 0ULL,
+                      uint16_t pawnKey = 0) const;
 
   friend class MovePicker; ///< MovePicker requires access to heuristics.
 
@@ -270,7 +291,8 @@ private:
    * @param ply The distance from root.
    * @return The history-corrected evaluation.
    */
-  int applyCorrHist(int rawEval, const Board &board, int ply) const;
+  int applyCorrHist(int rawEval, const Board &board, int ply,
+                    int *outCorrVal = nullptr) const;
 
   // --- Time Management Helpers ---
 

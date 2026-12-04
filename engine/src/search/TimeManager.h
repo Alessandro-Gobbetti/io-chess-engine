@@ -59,15 +59,15 @@ public:
    */
   struct Config {
     // Phase multipliers (0.0 = opening, 1.0 = endgame)
-    float openingMultiplier = 0.75f;    ///< Quick in opening (book/theory).
-    float middlegameMultiplier = 1.25f; ///< Think hard in complex positions.
-    float endgameMultiplier = 0.70f;    ///< Simpler, fewer variations.
+    float openingMultiplier = 1.00f;    ///< Solid opening allocation.
+    float middlegameMultiplier = 1.15f; ///< Think hard in complex positions.
+    float endgameMultiplier = 0.80f;    ///< Simpler, fewer variations.
 
     // Time control multipliers
-    float bulletMultiplier = 0.55f;    ///< Very aggressive time saving.
-    float blitzMultiplier = 0.75f;     ///< Balanced.
-    float rapidMultiplier = 1.0f;      ///< Normal.
-    float classicalMultiplier = 1.15f; ///< Can think deeper.
+    float bulletMultiplier = 1.00f;    ///< No artificial bullet penalty.
+    float blitzMultiplier = 1.00f;     ///< Balanced.
+    float rapidMultiplier = 1.00f;     ///< Normal.
+    float classicalMultiplier = 1.10f; ///< Can think deeper.
 
     // Eval-based multipliers
     float criticalMultiplier = 1.5f; ///< Dead-equal position (<30cp).
@@ -80,12 +80,12 @@ public:
     int instabilityThreshold = 3;         ///< Changes before extending.
 
     // Increment handling
-    float incrementUsage = 0.7f;   ///< Use 70% of increment per move.
-    float incrementReserve = 0.3f; ///< Keep 30% as buffer.
-    int minMovesForIncrement = 5;  ///< Don't rely on inc for first moves.
+    float incrementUsage = 0.85f;   ///< Use 85% of increment per move.
+    float incrementReserve = 0.15f; ///< Keep 15% as buffer.
+    int minMovesForIncrement = 1;  ///< Rely on increment from move 1.
 
     // Safety margins
-    int moveOverheadMs = 150;    ///< Network latency buffer.
+    int moveOverheadMs = 20;     ///< Latency buffer.
     int minTimeMs = 10;          ///< Absolute minimum thinking time.
     int panicThresholdMs = 3000; ///< Enter panic below this.
     int ultraPanicMs = 1000;     ///< Emergency mode.

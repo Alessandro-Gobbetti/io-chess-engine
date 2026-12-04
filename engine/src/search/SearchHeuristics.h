@@ -21,6 +21,8 @@
 struct SharedCorrectionHistory {
   std::array<std::array<std::atomic<int16_t>, 16384>, 2> pawnCorrHist{};
   std::array<std::array<std::array<std::atomic<int16_t>, 16384>, 2>, 2> nonPawnCorrHist{};
+  std::array<std::array<std::atomic<int16_t>, 16384>, 2> majorCorrHist{};
+  std::array<std::array<std::atomic<int16_t>, 16384>, 2> minorCorrHist{};
 
   void clear() {
     for (auto &side : pawnCorrHist) {
@@ -32,6 +34,14 @@ struct SharedCorrectionHistory {
         for (auto &v : color)
           v.store(0, std::memory_order_relaxed);
       }
+    }
+    for (auto &side : majorCorrHist) {
+      for (auto &v : side)
+        v.store(0, std::memory_order_relaxed);
+    }
+    for (auto &side : minorCorrHist) {
+      for (auto &v : side)
+        v.store(0, std::memory_order_relaxed);
     }
   }
 
@@ -50,6 +60,18 @@ struct SharedCorrectionHistory {
         }
       }
     }
+    for (auto &side : majorCorrHist) {
+      for (auto &v : side) {
+        int16_t cur = v.load(std::memory_order_relaxed);
+        v.store(static_cast<int16_t>(cur / 2), std::memory_order_relaxed);
+      }
+    }
+    for (auto &side : minorCorrHist) {
+      for (auto &v : side) {
+        int16_t cur = v.load(std::memory_order_relaxed);
+        v.store(static_cast<int16_t>(cur / 2), std::memory_order_relaxed);
+      }
+    }
   }
 };
 
@@ -63,6 +85,7 @@ struct SharedCorrectionHistory {
 struct SearchHeuristics {
   std::array<std::array<Move, 2>, SearchConstants::MAX_PLY> killers_{}; ///< Killer moves for each ply (up to 2 per ply).
   std::array<std::array<std::array<std::array<std::array<int16_t, 64>, 64>, 2>, 2>, 2> history_{}; ///< Threat-conditioned butterfly history [color][fromThreat][toThreat][fromSq][toSq].
+  std::array<std::array<std::array<std::array<int16_t, 64>, 6>, 512>, 2> pawnHist_{}; ///< Pawn-structure history [color][pawnKey512][pieceType][toSq].
   std::array<std::array<Move, 64>, 12> countermove_{};                  ///< Countermove heuristic [prevPiece][prevToSq].
   std::array<std::array<std::array<std::array<int16_t, 64>, 12>, 64>, 12> contHist_{}; ///< Continuation history [prevPiece][prevToSq][piece][toSq].
   std::array<std::array<std::array<int16_t, 7>, 64>, 12> captureHist_{}; ///< Capture history [attackerPiece][toSq][capturedType].

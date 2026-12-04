@@ -58,7 +58,7 @@ struct UciOptions {
   bool autoSaveTTSnapshots = false;    ///< True to automatically save TT.
   std::string ttSnapshotDir = "tt_snapshots"; ///< Directory for TT snapshots.
   int multiPV = 1;               ///< Number of principal variations to output.
-  int moveOverheadMs = 150;      ///< Buffer for GUI/network latency (ms).
+  int moveOverheadMs = 20;       ///< Buffer for GUI/network latency (ms).
 
   /**
    * @brief Prints all standard options to standard output.

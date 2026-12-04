@@ -50,7 +50,7 @@ struct SearchSharedData {
   std::atomic<bool> isFixedMoveTime{false}; ///< True when active budget comes from fixed 'go movetime'.
   std::atomic<bool> isPonder{false};   ///< True if currently in ponder mode (waiting for ponderhit or stop).
   std::atomic<uint64_t> maxNodes{0};   ///< Node limit across search (0 = unlimited).
-  int moveOverheadMs = 150;            ///< Move overhead margin in milliseconds.
+  int moveOverheadMs = 20;             ///< Move overhead margin in milliseconds.
   float initialEvalCp = 0.0f;          ///< Baseline evaluation before depth 1 completes (fallback for immediate ponderhit).
 
   /**
@@ -62,10 +62,10 @@ struct SearchSharedData {
     int razorMarginD2 = 700;             ///< Razoring margin at depth 2.
     int razorMarginD3 = 900;             ///< Razoring margin at depth 3.
     int futilityMargin = 200;            ///< Futility pruning margin.
-    int reverseFutilityMargin = 120;     ///< Reverse futility (static null move) margin.
+    int reverseFutilityMargin = 75;      ///< Reverse futility (static null move) margin.
     int lmpBase = 3;                     ///< Late Move Pruning base threshold.
-    int lmrThreshold = 3;                ///< Late Move Reduction threshold.
-    int nullMoveR = 3;                   ///< Null Move Pruning depth reduction factor.
+    int lmrThreshold = 2;                ///< Late Move Reduction threshold.
+    int nullMoveR = 4;                   ///< Null Move Pruning depth reduction factor.
     int deltaMargin = 200;               ///< Delta pruning margin.
     int singularMargin = 50;             ///< Singular extension margin.
     int singularMinDepth = 6;            ///< Minimum depth required for singular extensions.
