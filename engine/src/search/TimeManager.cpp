@@ -188,6 +188,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   int64_t myTime = (side == Color::WHITE) ? params.wtime : params.btime;
   int64_t myInc = (side == Color::WHITE) ? params.winc : params.binc;
+  const int64_t oppTime = (side == Color::WHITE) ? params.btime : params.wtime;
 
   // No time control (depth/nodes/unclocked search)
   if (!params.hasTime && myInc <= 0) {
@@ -282,8 +283,26 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   // Calculate optimal time
   // =============================================
-  result.optimalTime =
+  const float openDamp =
+      (params.movestogo > 0 || moveNumber <= 0)
+          ? 1.0f
+          : std::clamp(
+                0.45f + 0.55f * (1.0f - std::exp(-0.08f * static_cast<float>(moveNumber))),
+                0.45f, 1.0f);
+
+  float behindFactor = 1.0f;
+  if (params.hasTime && myTime > 0 && oppTime > 0 && myTime < oppTime) {
+    const float ratio = static_cast<float>(myTime) / static_cast<float>(oppTime);
+    const float deficit = 0.95f - ratio;
+    if (deficit > 0.0f) {
+      behindFactor = std::clamp(1.0f - 0.8f * deficit, 0.72f, 1.0f);
+    }
+  }
+
+  const int64_t undampedOpt =
       static_cast<int64_t>((baseTime + incBonus) * totalMultiplier);
+  result.optimalTime =
+      static_cast<int64_t>(undampedOpt * openDamp * behindFactor);
 
   // =============================================
   // Calculate limits
@@ -304,8 +323,9 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // Soft limit: equals optimalTime (Node TM handles easy-move scaling)
   result.softLimit = result.optimalTime;
 
-  // Hard limit: 3x soft capped at maxTime
-  result.hardLimit = std::min(result.softLimit * 3, maxTime);
+  // Hard limit: 3x soft (or undamped optimal) capped at maxTime
+  result.hardLimit =
+      std::min(std::max(result.softLimit, undampedOpt) * 3, maxTime);
   result.hardLimit = std::max(result.hardLimit, result.softLimit);
 
   // Panic threshold

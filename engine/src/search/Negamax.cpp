@@ -8,6 +8,7 @@
  * evaluation and transposition tables.
  */
 #include "Negamax.h"
+#include "../book/polyglot_keys.hpp"
 #include "../tablebases/Tablebase.h"
 #include "TablebaseFallback.h"
 #include <algorithm>
@@ -22,10 +23,10 @@ using namespace MoveOrderConstants;
 // Piece values for SEE (in centipawns)
 static constexpr int SEE_PIECE_VALUES[7] = {
     100,   // PAWN
-    320,   // KNIGHT
-    330,   // BISHOP
-    500,   // ROOK
-    900,   // QUEEN
+    420,   // KNIGHT
+    420,   // BISHOP
+    640,   // ROOK
+    1200,  // QUEEN
     20000, // KING
     0      // NONE
 };
@@ -78,6 +79,121 @@ inline uint64_t computeEnemyPawnAttacks(const Board &board, Color us) {
     // Enemy is White: attacks up-right (<< 9) and up-left (<< 7)
     return ((pawns << 9) & kNotFileA) | ((pawns << 7) & kNotFileH);
   }
+}
+
+inline uint64_t computeEnemyAttacks(const Board &board, Color us) {
+  const Color enemy = ~us;
+  const Bitboard occ = board.occ();
+  uint64_t att = computeEnemyPawnAttacks(board, us);
+
+  Bitboard knights = board.pieces(PieceType::KNIGHT, enemy);
+  while (knights) {
+    att |= chess::attacks::knight(knights.pop()).getBits();
+  }
+
+  Bitboard diag = board.pieces(PieceType::BISHOP, enemy) |
+                  board.pieces(PieceType::QUEEN, enemy);
+  while (diag) {
+    att |= chess::attacks::bishop(diag.pop(), occ).getBits();
+  }
+
+  Bitboard ortho = board.pieces(PieceType::ROOK, enemy) |
+                   board.pieces(PieceType::QUEEN, enemy);
+  while (ortho) {
+    att |= chess::attacks::rook(ortho.pop(), occ).getBits();
+  }
+
+  Bitboard kings = board.pieces(PieceType::KING, enemy);
+  if (kings) {
+    att |= chess::attacks::king(kings.lsb()).getBits();
+  }
+  return att;
+}
+
+constexpr int kCuckooTableSize = 8192;
+constexpr int kCuckooTableMask = kCuckooTableSize - 1;
+uint64_t cuckooKeys[kCuckooTableSize]{};
+uint32_t cuckooMoves[kCuckooTableSize]{};
+Bitboard cuckooBetween[64][64]{};
+std::once_flag cuckooOnceFlag;
+
+inline int cuckooH1(uint64_t key) {
+  return static_cast<int>(key & kCuckooTableMask);
+}
+
+inline int cuckooH2(uint64_t key) {
+  return static_cast<int>((key >> 16) & kCuckooTableMask);
+}
+
+void initCuckoo() {
+  std::call_once(cuckooOnceFlag, []() {
+    constexpr int kMapHashPiece[12] = {1, 3, 5, 7, 9, 11, 0, 2, 4, 6, 8, 10};
+    const uint64_t sideKey = Polyglot::Random64[780];
+    const PieceType pts[5] = {PieceType::KNIGHT, PieceType::BISHOP,
+                              PieceType::ROOK, PieceType::QUEEN,
+                              PieceType::KING};
+    const Color colors[2] = {Color::WHITE, Color::BLACK};
+
+    for (int s1 = 0; s1 < 64; ++s1) {
+      const Square sq1(s1);
+      for (int s2 = s1 + 1; s2 < 64; ++s2) {
+        const Square sq2(s2);
+        Bitboard bMask(0ULL);
+        if (!(chess::attacks::bishop(sq1, Bitboard(0ULL)) &
+              Bitboard::fromSquare(sq2))
+                 .empty()) {
+          bMask = chess::attacks::bishop(sq1, Bitboard::fromSquare(sq2)) &
+                  chess::attacks::bishop(sq2, Bitboard::fromSquare(sq1));
+        } else if (!(chess::attacks::rook(sq1, Bitboard(0ULL)) &
+                     Bitboard::fromSquare(sq2))
+                        .empty()) {
+          bMask = chess::attacks::rook(sq1, Bitboard::fromSquare(sq2)) &
+                  chess::attacks::rook(sq2, Bitboard::fromSquare(sq1));
+        }
+        cuckooBetween[s1][s2] = bMask;
+        cuckooBetween[s2][s1] = bMask;
+      }
+    }
+
+    for (Color c : colors) {
+      for (PieceType pt : pts) {
+        const int pieceIdx = static_cast<int>(Piece(pt, c).internal());
+        const int polyPieceOffset = 64 * kMapHashPiece[pieceIdx];
+        for (int s1 = 0; s1 < 64; ++s1) {
+          Bitboard att;
+          const Square sq1(s1);
+          if (pt == PieceType::KNIGHT)
+            att = chess::attacks::knight(sq1);
+          else if (pt == PieceType::BISHOP)
+            att = chess::attacks::bishop(sq1, Bitboard(0ULL));
+          else if (pt == PieceType::ROOK)
+            att = chess::attacks::rook(sq1, Bitboard(0ULL));
+          else if (pt == PieceType::QUEEN)
+            att = chess::attacks::queen(sq1, Bitboard(0ULL));
+          else
+            att = chess::attacks::king(sq1);
+
+          const uint64_t maskAbove =
+              (s1 < 63) ? ~((1ULL << (s1 + 1)) - 1ULL) : 0ULL;
+          Bitboard targets = Bitboard(att.getBits() & maskAbove);
+          while (targets) {
+            const int s2 = static_cast<int>(targets.pop());
+            uint64_t key = Polyglot::Random64[polyPieceOffset + s1] ^
+                           Polyglot::Random64[polyPieceOffset + s2] ^ sideKey;
+            uint32_t mv = static_cast<uint32_t>(s1 | (s2 << 8));
+            int idx = cuckooH1(key);
+            for (int iter = 0; iter <= kCuckooTableSize; ++iter) {
+              std::swap(cuckooKeys[idx], key);
+              std::swap(cuckooMoves[idx], mv);
+              if (mv == 0)
+                break;
+              idx = (idx == cuckooH1(key)) ? cuckooH2(key) : cuckooH1(key);
+            }
+          }
+        }
+      }
+    }
+  });
 }
 
 } // namespace
@@ -232,6 +348,7 @@ Negamax::Negamax(IEvaluator &eval, TranspositionTable &table,
                          : std::make_shared<SharedCorrectionHistory>()) {
   initPieceSquareHashes();
   initLMR();
+  initCuckoo();
   resetHeuristics();
 }
 
@@ -289,6 +406,7 @@ void Negamax::clearState() {
   bestMoveChanges_ = 0;
   scoreDrops_ = 0;
   rootFailLow_ = false;
+  clearRootResult();
   nmpMinPly_ = 0;
   nmpVerifPly_ = -1;
   rootNodeCounts_.fill(0);
@@ -685,6 +803,14 @@ Move Negamax::startSearch(Board &root, const SearchParams &params) {
         bestMove = newBestMove;
         bestScore = score;
         rootMoveHint_ = newBestMove;
+
+        if (newBestMove != Move(0)) {
+          completedResult_.bestMove = newBestMove;
+          completedResult_.score = score;
+          completedResult_.completedDepth = depth;
+          completedResult_.pv.assign(h_->pvTable_[0].begin(),
+                                     h_->pvTable_[0].begin() + pvLength_[0]);
+        }
 
         // =========================================================================
         // LAZY SMP: Main thread publishes score and depth (release) for helpers
@@ -1278,6 +1404,13 @@ int Negamax::applyCorrHist(int rawEval, const Board &board, int ply,
     int pTo1 = prevMove_[ply - 1].to().index();
     correction += h_->contCorrHist_[pPiece3][pTo3][pPiece1][pTo1];
   }
+  if (ply >= 1 && prevMove_[ply - 1] != Move(0) && searchKeys_[ply] != 0 &&
+      searchKeys_[ply - 1] != 0) {
+    const uint16_t transKey = static_cast<uint16_t>(
+        (searchKeys_[ply] ^ searchKeys_[ply - 1]) & 16383ULL);
+    correction +=
+        corrHist_->transCorrHist[pc][transKey].load(std::memory_order_relaxed);
+  }
 
   const int cpCorr = shared_->config.corrWeight * correction / 128;
   if (outCorrVal)
@@ -1300,6 +1433,9 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
       return evalCtx_.drawScore(board);
     }
     const uint64_t posKey = board.hash();
+    if (ply < MAX_PLY) {
+      searchKeys_[ply] = posKey;
+    }
     int16_t cachedScore = 0;
     int rawEval = 0;
     if (tt_.probeEval(posKey, cachedScore)) {
@@ -1408,6 +1544,17 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     }
   }
 
+  // Upcoming repetition cycle detection before TT & static evaluation
+  if (ply > 0 && !singularSearch) {
+    const int drawVal = evalCtx_.drawScore(board);
+    if (alpha < drawVal && hasUpcomingRepetition(board, ply, inCheck)) {
+      alpha = drawVal;
+      if (alpha >= beta) {
+        return alpha;
+      }
+    }
+  }
+
   // Lockless TT Probe transposition table
   Move ttMove = Move(0);
   int ttScore;
@@ -1448,17 +1595,26 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         (foundBound == Bound::LOWER && ttScore >= beta)) {
       if (ttScore >= beta && ply < SearchConstants::MAX_PLY) {
         h_->failHighCount_[ply]++;
+        if (!prevWasCapture && ply >= 2 && prevMove_[ply - 1] != Move(0) &&
+            prevMove_[ply - 2] != Move(0) &&
+            prevPiece_[ply - 1] != Piece::NONE &&
+            prevPiece_[ply - 2] != Piece::NONE) {
+          const int pPiece2 = static_cast<int>(prevPiece_[ply - 2]);
+          const int pPiece1 = static_cast<int>(prevPiece_[ply - 1]);
+          if (pPiece2 < 12 && pPiece1 < 12) {
+            const int malus = -std::min(155 * depth, 385);
+            int16_t &entry =
+                h_->contHist_[pPiece2][prevMove_[ply - 2].to().index()]
+                             [pPiece1][prevMove_[ply - 1].to().index()];
+            const int v = entry;
+            entry = static_cast<int16_t>(
+                std::clamp(v + malus - v * std::abs(malus) / 16384, -16384,
+                           16384));
+          }
+        }
       }
       return ttScore;
     }
-  }
-
-  // Internal Iterative Reduction
-  // Apply when PV or cutnode has no TT move at sufficient depth
-  // Only when NOT in check and not at root
-  if (ply > 0 && (pvNode || cutnode) && ttMove == Move(0) && depth > 2 &&
-      !singularSearch && !inCheck) {
-    depth--;
   }
 
   // Static evaluation - skip NN evaluation & eval-cache probe when in check
@@ -1624,6 +1780,18 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         return nullScore;
       }
     }
+  }
+
+  // Treat static eval already >= beta as improving for move-loop pruning/LMR
+  if (!inCheck && staticEval != SearchConstants::INVALID_EVAL &&
+      staticEval >= beta) {
+    improving = true;
+  }
+
+  // Internal Iterative Reduction (applied after NMP so null search uses full depth)
+  if (ply > 0 && (pvNode || cutnode) && ttMove == Move(0) && depth >= 4 &&
+      !singularSearch && !inCheck) {
+    depth--;
   }
 
   // ProbCut
@@ -1803,10 +1971,15 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   }
 
   const bool ttCapture = (ttMove != Move(0) && isCapture(board, ttMove));
+  const bool pvTtDepthFloor =
+      pvNode && ttHit && ttMove != Move(0) && ttDepth >= 1 &&
+      (ttDepth >= 7 ||
+       (ttScore != SearchConstants::INVALID_EVAL &&
+        std::abs(ttScore) >= TB_WIN_IN_MAX));
   const Move killer1 = h_->killers_[ply][0];
   const Move killer2 = h_->killers_[ply][1];
   const uint64_t enemyPawnThreats =
-      computeEnemyPawnAttacks(board, board.sideToMove());
+      computeEnemyAttacks(board, board.sideToMove());
 
   // Clear fail-high counter for direct children of the current node
   if (ply + 1 < SearchConstants::MAX_PLY) {
@@ -2080,6 +2253,9 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
 
     int newExtensions = extensions + std::max(0, extension);
     int newDepth = std::max(0, depth - 1 + extension);
+    if (pvTtDepthFloor && move == ttMove && newDepth <= 0) {
+      newDepth = 1;
+    }
 
     // Late Move Reductions (fixed-point, 1024 = 1 ply)
     if (depth >= shared_->config.lmrThreshold &&
@@ -2381,6 +2557,12 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
         int pPiece1 = static_cast<int>(prevPiece_[ply - 1]);
         int pTo1 = prevMove_[ply - 1].to().index();
         update_corr(h_->contCorrHist_[pPiece3][pTo3][pPiece1][pTo1], bonus);
+      }
+      if (ply >= 1 && prevMove_[ply - 1] != Move(0) && searchKeys_[ply] != 0 &&
+          searchKeys_[ply - 1] != 0) {
+        const uint16_t transKey = static_cast<uint16_t>(
+            (searchKeys_[ply] ^ searchKeys_[ply - 1]) & 16383ULL);
+        update_atomic_corr(corrHist_->transCorrHist[pc][transKey], bonus);
       }
     }
   }
@@ -3070,6 +3252,72 @@ bool Negamax::isDraw(const Board &board, int ply) const {
   // Insufficient material (K vs K, K+B vs K, K+N vs K, same-color bishops)
   if (board.isInsufficientMaterial())
     return true;
+
+  return false;
+}
+
+bool Negamax::hasUpcomingRepetition(const Board &board, int ply,
+                                    bool inCheck) const {
+  if (ply < 4)
+    return false;
+
+  const int hfm = static_cast<int>(board.halfMoveClock());
+  if (hfm < 3)
+    return false;
+
+  int maxDist = std::min(ply - 1, hfm);
+  const int minPly = std::max(0, ply - hfm);
+  for (int p = ply - 1; p >= minPly; --p) {
+    if (prevMove_[p] == Move(0)) {
+      maxDist = std::min(maxDist, ply - 1 - p);
+      break;
+    }
+  }
+  if (maxDist < 3)
+    return false;
+
+  const uint64_t posKey = board.hash();
+  const Bitboard occ = board.occ();
+  const Color stm = board.sideToMove();
+
+  for (int dist = 3; dist <= maxDist; dist += 2) {
+    const uint64_t diff = posKey ^ searchKeys_[ply - dist];
+    int slot = cuckooH1(diff);
+    if (cuckooKeys[slot] != diff) {
+      slot = cuckooH2(diff);
+      if (cuckooKeys[slot] != diff)
+        continue;
+    }
+
+    const uint32_t packed = cuckooMoves[slot];
+    if (packed == 0)
+      continue;
+
+    const Square s1(static_cast<int>(packed & 0xFF));
+    const Square s2(static_cast<int>((packed >> 8) & 0xFF));
+    if (!(cuckooBetween[s1.index()][s2.index()] & occ).empty())
+      continue;
+
+    const Piece p1 = board.at(s1);
+    const Piece p2 = board.at(s2);
+    Square from = Square::NO_SQ;
+    Square to = Square::NO_SQ;
+    if (p1 != Piece::NONE && p2 == Piece::NONE && p1.color() == stm) {
+      from = s1;
+      to = s2;
+    } else if (p2 != Piece::NONE && p1 == Piece::NONE && p2.color() == stm) {
+      from = s2;
+      to = s1;
+    } else {
+      continue;
+    }
+
+    if (board.at(from).type() == PieceType::PAWN)
+      continue;
+
+    if (isLegalMove(board, Move::make<Move::NORMAL>(from, to), inCheck))
+      return true;
+  }
 
   return false;
 }

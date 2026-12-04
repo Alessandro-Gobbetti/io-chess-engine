@@ -641,10 +641,56 @@ int EvalContextMoECache::drawScore(const Board &board) const {
   return static_cast<int>(std::lround(applyEvalNormalization(raw, board)));
 }
 
+namespace {
+inline float computeEndgameMopup(const Board &board) {
+  const int wCount = board.us(Color::WHITE).count();
+  const int bCount = board.us(Color::BLACK).count();
+  if (!((wCount == 1 && bCount > 1) || (bCount == 1 && wCount > 1)))
+    return 0.0f;
+
+  const Color winner = (bCount == 1) ? Color::WHITE : Color::BLACK;
+  const Color loser = ~winner;
+  const int winnerCount = (winner == Color::WHITE) ? wCount : bCount;
+
+  const int q = board.pieces(PieceType::QUEEN, winner).count();
+  const int r = board.pieces(PieceType::ROOK, winner).count();
+  const int bi = board.pieces(PieceType::BISHOP, winner).count();
+  const int kn = board.pieces(PieceType::KNIGHT, winner).count();
+  if (!(q > 0 || r > 0 || bi >= 2 || (bi >= 1 && kn >= 1)))
+    return 0.0f;
+
+  const Square lk = board.kingSq(loser);
+  const Square wk = board.kingSq(winner);
+  const int lf = static_cast<int>(lk.file());
+  const int lr = static_cast<int>(lk.rank());
+  const int wf = static_cast<int>(wk.file());
+  const int wr = static_cast<int>(wk.rank());
+
+  const int cmd = (lf < 4 ? 3 - lf : lf - 4) + (lr < 4 ? 3 - lr : lr - 4);
+  const int md = std::abs(lf - wf) + std::abs(lr - wr);
+  int term = 70 * cmd + 15 * (14 - md);
+
+  if (winnerCount == 3 && bi == 1 && kn == 1) {
+    const Square bsq = board.pieces(PieceType::BISHOP, winner).lsb();
+    const bool light = ((static_cast<int>(bsq.file()) + static_cast<int>(bsq.rank())) & 1) == 1;
+    const int d1 = light ? (std::abs(lf - 0) + std::abs(lr - 7))
+                         : (std::abs(lf - 0) + std::abs(lr - 0));
+    const int d2 = light ? (std::abs(lf - 7) + std::abs(lr - 0))
+                         : (std::abs(lf - 7) + std::abs(lr - 7));
+    const int dmin = std::min(d1, d2);
+    term += 80 * (7 - dmin);
+  }
+
+  return static_cast<float>((winner == board.sideToMove()) ? term : -term);
+}
+} // namespace
+
 float EvalContextMoECache::evaluate(const Board &board, int ply) {
   const WDLConverter::WDL wdl = evaluateWDL(board, ply);
   const float aggSign = (board.sideToMove() == rootColor_) ? 1.0f : -1.0f;
   const float raw_eval = static_cast<float>(
       wdlConverter_.convert(wdl.win, wdl.draw, wdl.loss, aggSign));
-  return applyEvalNormalization(raw_eval, board);
+  const float norm = applyEvalNormalization(raw_eval, board);
+  const float mopup = computeEndgameMopup(board);
+  return std::clamp(norm + mopup, -15000.0f, 15000.0f);
 }

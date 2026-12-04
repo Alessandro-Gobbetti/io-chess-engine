@@ -19,21 +19,21 @@ using namespace MoveOrderConstants;
 
 static constexpr int MVV_LVA_VALUES[7] = {
     100,   // PAWN
-    320,   // KNIGHT
-    330,   // BISHOP
-    500,   // ROOK
-    900,   // QUEEN
+    420,   // KNIGHT
+    420,   // BISHOP
+    640,   // ROOK
+    1200,  // QUEEN
     20000, // KING
     0      // NONE
 };
 
 static constexpr int LVA_VALUES[7] = {
     100,  // PAWN
-    320,  // KNIGHT
-    330,  // BISHOP
-    500,  // ROOK
-    900,  // QUEEN
-    1000, // KING
+    420,  // KNIGHT
+    420,  // BISHOP
+    640,  // ROOK
+    1200, // QUEEN
+    1200, // KING
     0     // NONE
 };
 

@@ -39,6 +39,117 @@ int64_t elapsedSinceNs(int64_t startNs) {
   return (nowNs - startNs) / 1000000;
 }
 
+Negamax *selectBestSmpWorker(Negamax *mainWorker,
+                             const std::vector<Negamax *> &helpers) {
+  std::vector<Negamax *> valid;
+  valid.reserve(1 + helpers.size());
+  auto addIfValid = [&](Negamax *w) {
+    if (!w)
+      return;
+    const auto &r = w->completedRootResult();
+    if (r.completedDepth > 0 && r.bestMove != Move(Move::NO_MOVE)) {
+      valid.push_back(w);
+    }
+  };
+  addIfValid(mainWorker);
+  for (Negamax *h : helpers) {
+    addIfValid(h);
+  }
+  if (valid.empty())
+    return mainWorker;
+  if (valid.size() == 1)
+    return valid[0];
+
+  auto pickExtreme = [&](auto &&pred) -> Negamax * {
+    Negamax *best = nullptr;
+    for (Negamax *w : valid) {
+      const auto &r = w->completedRootResult();
+      if (!pred(r.score))
+        continue;
+      if (!best) {
+        best = w;
+      } else {
+        const auto &br = best->completedRootResult();
+        if (r.score > br.score ||
+            (r.score == br.score && r.completedDepth > br.completedDepth)) {
+          best = w;
+        }
+      }
+    }
+    return best;
+  };
+
+  if (Negamax *mateWinner =
+          pickExtreme([](int s) { return s >= SearchConstants::MATE_IN_MAX; })) {
+    return mateWinner;
+  }
+  if (Negamax *tbWinner = pickExtreme(
+          [](int s) { return s >= SearchConstants::TB_WIN_IN_MAX; })) {
+    return tbWinner;
+  }
+
+  bool anyNonLosing = false;
+  int minScore = SearchConstants::INFINITE;
+  for (Negamax *w : valid) {
+    const int s = w->completedRootResult().score;
+    if (s > -SearchConstants::TB_WIN_IN_MAX) {
+      anyNonLosing = true;
+      minScore = std::min(minScore, s);
+    }
+  }
+  if (!anyNonLosing) {
+    return pickExtreme([](int) { return true; });
+  }
+
+  std::vector<std::pair<uint16_t, int64_t>> votes;
+  votes.reserve(valid.size());
+  auto addVote = [&](uint16_t mvRaw, int64_t weight) {
+    for (auto &kv : votes) {
+      if (kv.first == mvRaw) {
+        kv.second += weight;
+        return;
+      }
+    }
+    votes.emplace_back(mvRaw, weight);
+  };
+
+  for (Negamax *w : valid) {
+    const auto &r = w->completedRootResult();
+    if (r.score <= -SearchConstants::TB_WIN_IN_MAX)
+      continue;
+    const int64_t weight =
+        (static_cast<int64_t>(r.score) - static_cast<int64_t>(minScore) + 14LL) *
+        static_cast<int64_t>(std::max(1, r.completedDepth));
+    addVote(r.bestMove.move(), weight);
+  }
+
+  uint16_t winningMoveRaw = votes[0].first;
+  int64_t bestVote = votes[0].second;
+  for (size_t i = 1; i < votes.size(); ++i) {
+    if (votes[i].second > bestVote) {
+      bestVote = votes[i].second;
+      winningMoveRaw = votes[i].first;
+    }
+  }
+
+  Negamax *best = nullptr;
+  for (Negamax *w : valid) {
+    const auto &r = w->completedRootResult();
+    if (r.bestMove.move() != winningMoveRaw)
+      continue;
+    if (!best) {
+      best = w;
+    } else {
+      const auto &br = best->completedRootResult();
+      if (r.completedDepth > br.completedDepth ||
+          (r.completedDepth == br.completedDepth && r.score > br.score)) {
+        best = w;
+      }
+    }
+  }
+  return best ? best : mainWorker;
+}
+
 } // namespace
 
 UciProtocol::UciProtocol(const std::string &modelPath, bool useSimpleEval,
@@ -869,6 +980,11 @@ void UciProtocol::handleGo(std::istringstream &is) {
       const bool launchedHelpers = (!doneEarly && !helperPtrs.empty());
       if (!doneEarly) {
         if (launchedHelpers) {
+          for (Negamax *h : helperPtrs) {
+            if (h) {
+              h->clearRootResult();
+            }
+          }
           {
             std::lock_guard<std::mutex> lk(helperPoolMutex_);
             helperJobBoard_ = board;
@@ -895,6 +1011,41 @@ void UciProtocol::handleGo(std::istringstream &is) {
       if (launchedHelpers) {
         std::unique_lock<std::mutex> lk(helperPoolMutex_);
         helperDoneCv_.wait(lk, [&]() { return helperActiveCount_ == 0; });
+      }
+
+      // Lazy SMP best-thread root move voting across completed iterations
+      if (launchedHelpers && !doneEarly && params.multiPV <= 1 &&
+          !searchShared->exportTree) {
+        Negamax *winner = selectBestSmpWorker(mainWorkerPtr, helperPtrs);
+        if (winner && winner != mainWorkerPtr) {
+          const auto &wRes = winner->completedRootResult();
+          if (wRes.bestMove != Move(Move::NO_MOVE) &&
+              Negamax::isLegalMove(searchBoard, wRes.bestMove,
+                                   searchBoard.inCheck())) {
+            bestMove = wRes.bestMove;
+            ponderMoveRaw_.store(
+                wRes.pv.size() >= 2 ? wRes.pv[1].move() : Move::NO_MOVE,
+                std::memory_order_relaxed);
+            if (std::abs(wRes.score) < SearchConstants::TB_WIN_IN_MAX) {
+              mainWorkerPtr->setLastEvalCp(static_cast<float>(wRes.score));
+            }
+            int64_t startNs = searchShared->searchStartTimeNs.load(
+                std::memory_order_acquire);
+            if (startNs <= 0) {
+              startNs =
+                  searchShared->startTimeNs.load(std::memory_order_acquire);
+            }
+            const int64_t elapsed = elapsedSinceNs(startNs);
+            const uint64_t totalNodes =
+                searchShared->totalNodes.load(std::memory_order_relaxed);
+            const uint64_t nps =
+                elapsed > 0
+                    ? (totalNodes * 1000ULL) / static_cast<uint64_t>(elapsed)
+                    : 0ULL;
+            sendInfo(wRes.completedDepth, wRes.score, totalNodes, nps, wRes.pv,
+                     searchBoard, 0);
+          }
+        }
       }
 
       // Output Result

@@ -125,6 +125,20 @@ private:
   std::vector<Move> excludedRootMoves_; ///< Root moves already searched for higher-ranked PVs at current depth.
   Move rootMoveHint_ = Move(Move::NO_MOVE); ///< Best move hint from previous depth/fail-high for active PV at root.
 
+public:
+  /**
+   * @struct RootResult
+   * @brief Snapshot of the last fully completed root iteration for a thread.
+   */
+  struct RootResult {
+    Move bestMove = Move(Move::NO_MOVE);
+    int score = -SearchConstants::INFINITE;
+    int completedDepth = 0;
+    std::vector<Move> pv;
+  };
+
+private:
+  RootResult completedResult_{};
   InfoCallback infoCallback_; ///< Callback function to output search progress to the UCI protocol.
 
 public:
@@ -190,6 +204,18 @@ public:
    * @brief Returns the last completed root evaluation in centipawns.
    */
   float lastEvalCp() const { return lastEvalCp_; }
+
+  void setLastEvalCp(float cp) { lastEvalCp_ = cp; }
+
+  /**
+   * @brief Returns the last completed single-PV root iteration result.
+   */
+  const RootResult &completedRootResult() const { return completedResult_; }
+
+  /**
+   * @brief Resets the stored root iteration result before starting a search.
+   */
+  void clearRootResult() { completedResult_ = RootResult{}; }
 
   /**
    * @brief Returns the active root move filter (e.g. from searchmoves or TB optimal subset).
@@ -348,6 +374,11 @@ private:
    * @brief Returns true if the position is a theoretical draw (50-move rule, in-tree 2-fold / game 3-fold repetition, insufficient material).
    */
   bool isDraw(const Board &board, int ply) const;
+
+  /**
+   * @brief Detects if a single reversible move can repeat a prior search position.
+   */
+  bool hasUpcomingRepetition(const Board &board, int ply, bool inCheck) const;
 
   /**
    * @brief Returns the mate score adjusted for the current ply (so closer mates score higher).

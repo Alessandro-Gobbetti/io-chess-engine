@@ -23,6 +23,7 @@ struct SharedCorrectionHistory {
   std::array<std::array<std::array<std::atomic<int16_t>, 16384>, 2>, 2> nonPawnCorrHist{};
   std::array<std::array<std::atomic<int16_t>, 16384>, 2> majorCorrHist{};
   std::array<std::array<std::atomic<int16_t>, 16384>, 2> minorCorrHist{};
+  std::array<std::array<std::atomic<int16_t>, 16384>, 2> transCorrHist{};
 
   void clear() {
     for (auto &side : pawnCorrHist) {
@@ -40,6 +41,10 @@ struct SharedCorrectionHistory {
         v.store(0, std::memory_order_relaxed);
     }
     for (auto &side : minorCorrHist) {
+      for (auto &v : side)
+        v.store(0, std::memory_order_relaxed);
+    }
+    for (auto &side : transCorrHist) {
       for (auto &v : side)
         v.store(0, std::memory_order_relaxed);
     }
@@ -67,6 +72,12 @@ struct SharedCorrectionHistory {
       }
     }
     for (auto &side : minorCorrHist) {
+      for (auto &v : side) {
+        int16_t cur = v.load(std::memory_order_relaxed);
+        v.store(static_cast<int16_t>(cur / 2), std::memory_order_relaxed);
+      }
+    }
+    for (auto &side : transCorrHist) {
       for (auto &v : side) {
         int16_t cur = v.load(std::memory_order_relaxed);
         v.store(static_cast<int16_t>(cur / 2), std::memory_order_relaxed);
