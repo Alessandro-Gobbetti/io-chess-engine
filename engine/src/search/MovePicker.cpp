@@ -107,6 +107,14 @@ int MovePicker::scoreMove(const Move &move, const Board &board,
         baseScore += search->h_->contHist_[pPiece2][pTo2][piece][toSq];
       }
     }
+    if (ply_ >= 3) {
+      Move prev3 = search->prevMove_[ply_ - 3];
+      if (prev3 != Move(0) && search->prevPiece_[ply_ - 3] != Piece::NONE) {
+        int pPiece3 = static_cast<int>(search->prevPiece_[ply_ - 3]);
+        int pTo3 = prev3.to().index();
+        baseScore += search->h_->contHist_[pPiece3][pTo3][piece][toSq];
+      }
+    }
     if (ply_ >= 4) {
       Move prev4 = search->prevMove_[ply_ - 4];
       if (prev4 != Move(0) && search->prevPiece_[ply_ - 4] != Piece::NONE) {
@@ -379,6 +387,7 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
   using ContSlice = std::array<std::array<int16_t, 64>, 12>;
   const ContSlice *ch1 = nullptr;
   const ContSlice *ch2 = nullptr;
+  const ContSlice *ch3 = nullptr;
   const ContSlice *ch4 = nullptr;
   const ContSlice *ch6 = nullptr;
 
@@ -391,6 +400,11 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
       search->prevPiece_[ply_ - 2] != Piece::NONE) {
     ch2 = &search->h_->contHist_[static_cast<int>(search->prevPiece_[ply_ - 2])]
                                 [search->prevMove_[ply_ - 2].to().index()];
+  }
+  if (ply_ >= 3 && search->prevMove_[ply_ - 3] != Move(0) &&
+      search->prevPiece_[ply_ - 3] != Piece::NONE) {
+    ch3 = &search->h_->contHist_[static_cast<int>(search->prevPiece_[ply_ - 3])]
+                                [search->prevMove_[ply_ - 3].to().index()];
   }
   if (ply_ >= 4 && search->prevMove_[ply_ - 4] != Move(0) &&
       search->prevPiece_[ply_ - 4] != Piece::NONE) {
@@ -419,6 +433,8 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
       s += (*ch1)[piece][toSq];
     if (ch2)
       s += (*ch2)[piece][toSq];
+    if (ch3)
+      s += (*ch3)[piece][toSq];
     if (ch4)
       s += (*ch4)[piece][toSq];
     if (ch6)

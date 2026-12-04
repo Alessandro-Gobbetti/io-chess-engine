@@ -108,6 +108,7 @@ private:
   std::array<Piece, SearchConstants::MAX_PLY> prevPiece_{}; ///< Records the piece that moved at each ply.
   std::array<int, SearchConstants::MAX_PLY> pvLength_;   ///< Tracks the length of the principal variation at each ply.
   std::array<int, SearchConstants::MAX_PLY> evalHistory_{}; ///< Tracks static evaluation history for pruning thresholds.
+  std::array<int, SearchConstants::MAX_PLY> prevReduction_{}; ///< Tracks LMR reduction applied at each ply for hindsight adjustments.
   std::array<uint64_t, SearchConstants::MAX_PLY> searchKeys_{}; ///< Zobrist hash at each ply along the active search path.
   mutable std::array<uint64_t, SearchConstants::MAX_PLY> cachedCorrPosHash_{};
   mutable std::array<uint16_t, SearchConstants::MAX_PLY> cachedPawnKey_{};
@@ -268,7 +269,12 @@ private:
                      uint64_t enemyPawnThreats = 0ULL, uint16_t pawnKey = 0);
 
   /**
-   * @brief Returns combined quiet history score (threat butterfly + pawn + 1/2/4/6-ply continuation).
+   * @brief Updates continuation history entries (1, 2, 3, 4, 6 ply) using summed gravity.
+   */
+  void updateContHistory(Move move, Piece movingPiece, int bonus, int ply);
+
+  /**
+   * @brief Returns combined quiet history score (threat butterfly + pawn + 1/2/3/4/6-ply continuation).
    */
   int getQuietHistory(const Board &board, Move move, Piece movingPiece,
                       int ply, uint64_t enemyPawnThreats = 0ULL,
