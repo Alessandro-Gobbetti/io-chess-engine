@@ -295,12 +295,14 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     const float ratio = static_cast<float>(myTime) / static_cast<float>(oppTime);
     const float deficit = 0.95f - ratio;
     if (deficit > 0.0f) {
-      behindFactor = std::clamp(1.0f - 0.8f * deficit, 0.72f, 1.0f);
+      behindFactor = std::clamp(1.0f - 0.8f * deficit, 0.55f, 1.0f);
     }
   }
 
   const int64_t undampedOpt =
       static_cast<int64_t>((baseTime + incBonus) * totalMultiplier);
+  const int64_t behindDampedOpt =
+      static_cast<int64_t>(undampedOpt * behindFactor);
   result.optimalTime =
       static_cast<int64_t>(undampedOpt * openDamp * behindFactor);
 
@@ -323,9 +325,9 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // Soft limit: equals optimalTime (Node TM handles easy-move scaling)
   result.softLimit = result.optimalTime;
 
-  // Hard limit: 3x soft (or undamped optimal) capped at maxTime
+  // Hard limit: 3x soft (or behind-damped optimal) capped at maxTime
   result.hardLimit =
-      std::min(std::max(result.softLimit, undampedOpt) * 3, maxTime);
+      std::min(std::max(result.softLimit, behindDampedOpt) * 3, maxTime);
   result.hardLimit = std::max(result.hardLimit, result.softLimit);
 
   // Panic threshold

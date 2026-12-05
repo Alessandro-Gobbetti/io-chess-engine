@@ -94,39 +94,157 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         return std::nullopt;
       }
 
-      if (filterMoves) {
-        for (const auto &cand : allRootMoves) {
-          if (cand.wdl == Tablebase::WDL::BLESSED_LOSS) {
-            filterMoves->push_back(cand.move);
+      bool foundBlessed = false;
+      Move bestBlessedMove = tbMove;
+      int bestBlessedDtz = dtz;
+      bool bestBlessedImmediateDraw = false;
+      bool bestBlessedRepeats = false;
+      float bestBlessedScore = -1e9f;
+
+      for (const auto &cand : allRootMoves) {
+        if (cand.wdl != Tablebase::WDL::BLESSED_LOSS) {
+          continue;
+        }
+        Board testBoard = root;
+        testBoard.makeMove(cand.move);
+        const bool immediateDraw =
+            (testBoard.isGameOver().second == chess::GameResult::DRAW);
+        const bool repeats = testBoard.isRepetition(1);
+        const float score = -evalCtx.evaluate(testBoard);
+
+        bool better = !foundBlessed;
+        if (!better) {
+          if (cand.dtz != bestBlessedDtz) {
+            better = (cand.dtz > bestBlessedDtz);
+          } else if (immediateDraw != bestBlessedImmediateDraw) {
+            better = immediateDraw;
+          } else if (repeats != bestBlessedRepeats) {
+            better = repeats;
+          } else {
+            better = (score > bestBlessedScore);
           }
         }
-        if (filterMoves->size() > 1) {
-          std::cout << "info string TB: BLESSED_LOSS with " << filterMoves->size()
-                    << " optimal moves; filtering search" << std::endl;
-          return std::nullopt;
+
+        if (better) {
+          foundBlessed = true;
+          bestBlessedMove = cand.move;
+          bestBlessedDtz = cand.dtz;
+          bestBlessedImmediateDraw = immediateDraw;
+          bestBlessedRepeats = repeats;
+          bestBlessedScore = score;
         }
-        filterMoves->clear();
+      }
+
+      if (foundBlessed) {
+        tbMove = bestBlessedMove;
+        dtz = bestBlessedDtz;
       }
     }
 
-    // In DRAW / CURSED_WIN positions with multiple optimal-WDL moves, let
-    // search choose among the optimal-WDL subset rather than blindly taking
-    // the first TB move.
-    if ((wdl == Tablebase::WDL::DRAW || wdl == Tablebase::WDL::CURSED_WIN) &&
-        filterMoves) {
+    // In DRAW positions, select directly from optimal-WDL TB candidates using
+    // 1-ply tie-breaking (claim immediate draw when defending/equal; keep play
+    // alive without repeating when pressing).
+    if (wdl == Tablebase::WDL::DRAW) {
+      const float rootEval = evalCtx.evaluate(root);
+      const bool pressing = (rootEval > 50.0f);
+
+      bool foundDraw = false;
+      Move bestDrawMove = tbMove;
+      int bestDrawTier = -1;
+      float bestDrawRank = -1e9f;
+
       for (const auto &cand : allRootMoves) {
-        if (cand.wdl == wdl) {
-          filterMoves->push_back(cand.move);
+        if (cand.wdl != Tablebase::WDL::DRAW) {
+          continue;
+        }
+        Board testBoard = root;
+        testBoard.makeMove(cand.move);
+        const bool immediateDraw =
+            (testBoard.isGameOver().second == chess::GameResult::DRAW);
+        const bool repeats = testBoard.isRepetition(1);
+        const float score = -evalCtx.evaluate(testBoard);
+
+        int tier = 0;
+        float rank = score;
+        if (!pressing) {
+          tier = immediateDraw ? 1 : 0;
+          rank = score + (repeats ? 50.0f : 0.0f);
+        } else {
+          if (!immediateDraw && !repeats) {
+            tier = 2;
+          } else if (!immediateDraw && repeats) {
+            tier = 1;
+          } else {
+            tier = 0;
+          }
+        }
+
+        if (!foundDraw || tier > bestDrawTier ||
+            (tier == bestDrawTier && rank > bestDrawRank)) {
+          foundDraw = true;
+          bestDrawMove = cand.move;
+          bestDrawTier = tier;
+          bestDrawRank = rank;
         }
       }
-      if (filterMoves->size() > 1) {
-        std::cout << "info string TB: "
-                  << (wdl == Tablebase::WDL::DRAW ? "DRAW" : "CURSED_WIN")
-                  << " with " << filterMoves->size()
-                  << " optimal moves; filtering search" << std::endl;
-        return std::nullopt;
+
+      if (foundDraw) {
+        tbMove = bestDrawMove;
+        dtz = 0;
       }
-      filterMoves->clear();
+    }
+
+    // In CURSED_WIN positions, select directly from optimal-WDL TB candidates,
+    // avoiding immediate draws/repetitions when possible and minimizing DTZ.
+    if (wdl == Tablebase::WDL::CURSED_WIN) {
+      bool foundCursed = false;
+      Move bestCursedMove = tbMove;
+      int bestCursedDtz = dtz;
+      int bestCursedTier = -1;
+      float bestCursedScore = -1e9f;
+
+      for (const auto &cand : allRootMoves) {
+        if (cand.wdl != Tablebase::WDL::CURSED_WIN) {
+          continue;
+        }
+        Board testBoard = root;
+        testBoard.makeMove(cand.move);
+        const bool immediateDraw =
+            (testBoard.isGameOver().second == chess::GameResult::DRAW);
+        const bool repeats = testBoard.isRepetition(1);
+        const float score = -evalCtx.evaluate(testBoard);
+
+        int tier = 0;
+        if (!immediateDraw && !repeats) {
+          tier = 2;
+        } else if (!immediateDraw && repeats) {
+          tier = 1;
+        }
+
+        bool better = !foundCursed;
+        if (!better) {
+          if (tier != bestCursedTier) {
+            better = (tier > bestCursedTier);
+          } else if (cand.dtz != bestCursedDtz) {
+            better = (cand.dtz < bestCursedDtz);
+          } else {
+            better = (score > bestCursedScore);
+          }
+        }
+
+        if (better) {
+          foundCursed = true;
+          bestCursedMove = cand.move;
+          bestCursedDtz = cand.dtz;
+          bestCursedTier = tier;
+          bestCursedScore = score;
+        }
+      }
+
+      if (foundCursed) {
+        tbMove = bestCursedMove;
+        dtz = bestCursedDtz;
+      }
     }
 
     // Note: DTZ does not distinguish mate speed.
@@ -193,16 +311,13 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
 
     bool acceptTbMove = true;
     if (cxRepetition) {
-      if (wdl == Tablebase::WDL::WIN || wdl == Tablebase::WDL::CURSED_WIN) {
+      if (wdl == Tablebase::WDL::WIN) {
         bool foundAlternative = false;
         Tablebase::RootMoveResult bestAlt{};
         for (const auto &cand : allRootMoves) {
           if (cand.move == tbMove)
             continue;
-          bool wdlOk = (cand.wdl == Tablebase::WDL::WIN) ||
-                       (wdl == Tablebase::WDL::CURSED_WIN &&
-                        cand.wdl == Tablebase::WDL::CURSED_WIN);
-          if (!wdlOk)
+          if (cand.wdl != Tablebase::WDL::WIN)
             continue;
 
           Board testBoard = root;

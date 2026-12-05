@@ -1495,10 +1495,12 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
   int maxValue = INFINITE;
   int minTbDepth = (shared_ != nullptr) ? shared_->syzygyProbeDepth : 5;
   if (ply > 0 && !singularSearch && depth >= minTbDepth &&
-      board.halfMoveClock() == 0 && Tablebase::available(board) &&
+      Tablebase::available(board) &&
       !(shared_ && shared_->disableTablebase.load(std::memory_order_relaxed))) {
     auto wdl = Tablebase::probeWDL(board);
-    if (wdl) {
+    if (wdl &&
+        (board.halfMoveClock() == 0 ||
+         (*wdl != Tablebase::WDL::WIN && *wdl != Tablebase::WDL::LOSS))) {
       ++localTbHits_;
       int tbScore = Tablebase::wdlToScore(*wdl, ply);
       Bound tbBound = (*wdl == Tablebase::WDL::WIN)    ? Bound::LOWER

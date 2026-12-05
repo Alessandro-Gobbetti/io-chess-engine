@@ -16,10 +16,10 @@ namespace TablebaseFallback {
 /**
  * @brief Probes the tablebase at the root node.
  * 
- * If a unique/clear tablebase move is found, optionally calls infoCallback,
- * sets shared->stop to true, and returns the best move. When search should pick
- * among a constrained set of optimal-WDL root moves (e.g. DRAW / BLESSED_LOSS),
- * populates filterMoves (if non-null) and returns std::nullopt.
+ * If a tablebase move is selected immediately (WIN, DRAW, CURSED_WIN, or
+ * BLESSED_LOSS), optionally calls infoCallback, sets shared->stop to true,
+ * and returns the chosen move. For LOSS (where maximum resistance search is
+ * preferred), returns std::nullopt. Clears filterMoves (if non-null) on entry.
  */
 std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
                               std::shared_ptr<SearchSharedData>& shared,
