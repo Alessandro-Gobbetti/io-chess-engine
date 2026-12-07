@@ -750,13 +750,17 @@ void UciProtocol::handleGo(std::istringstream &is) {
   searchMayRunForever_.store(params.infinite || params.ponder || unclockedBareGo,
                              std::memory_order_relaxed);
 
-  // Check for book move (only for standard timed/game play; skip during ponder,
-  // Chess960, depth/nodes/mate/movetime/infinite/searchmoves queries)
+  // Check for book move:
+  // - Standard timed/game play: probe and immediately return book move
+  //   (skip ponder, Chess960, depth/nodes/mate/movetime/infinite/searchmoves).
+  // - UCI_AnalyseMode: probe books to emit candidates for book-move
+  //   classification, then fall through to normal search for full evaluation.
+  const bool allowBookPlay = !params.infinite && !params.hasDepth &&
+                             params.movetime == 0 && params.nodes == 0 &&
+                             params.mate == 0;
   const bool allowBook = options_.useBook && !options_.chess960 &&
-                         !params.ponder && !params.infinite &&
-                         params.searchMoves.empty() && !params.hasDepth &&
-                         params.movetime == 0 && params.nodes == 0 &&
-                         params.mate == 0;
+                         !params.ponder && params.searchMoves.empty() &&
+                         (options_.analyseMode || allowBookPlay);
   if (allowBook) {
     // Stop searching books if we have missed too many times consecutively
     if (options_.analyseMode || consecutiveBookMisses_ < MAX_BOOK_MISSES) {
@@ -771,10 +775,12 @@ void UciProtocol::handleGo(std::istringstream &is) {
         }
       }
 
-      // 2. Probe Secondary Book if Primary missed
-      if (bookMove == chess::Move::NULL_MOVE && book2_) {
-        bookMove = book2_->probe(currentBoard_, "Book 2");
-        if (bookMove != chess::Move::NULL_MOVE) {
+      // 2. Probe Secondary Book (always in analyseMode to collect all candidates;
+      //    otherwise only if Primary missed)
+      if ((options_.analyseMode || bookMove == chess::Move::NULL_MOVE) && book2_) {
+        chess::Move bookMove2 = book2_->probe(currentBoard_, "Book 2");
+        if (bookMove == chess::Move::NULL_MOVE && bookMove2 != chess::Move::NULL_MOVE) {
+          bookMove = bookMove2;
           bookSource = "Book 2";
         }
       }
