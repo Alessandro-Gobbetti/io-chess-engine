@@ -10,22 +10,23 @@
 extern "C" {
 #include "../../external/fathom/src/tbprobe.h"
 }
+#include <atomic>
 #include <cstring>
 #include <iostream>
 #include <mutex>
 
 namespace Tablebase {
 
-static bool initialized_ = false;
-static int maxPieces_ = 0;
+static std::atomic<bool> initialized_{false};
+static std::atomic<int> maxPieces_{0};
 static std::mutex tbRootMutex_;
 
 bool init(const std::string &path) {
   std::lock_guard<std::mutex> lock(tbRootMutex_);
   if (path.empty() || path == "<empty>") {
+    initialized_.store(false, std::memory_order_release);
+    maxPieces_.store(0, std::memory_order_release);
     tb_free();
-    initialized_ = false;
-    maxPieces_ = 0;
     std::cout << "info string TB: disabled (empty path)" << std::endl;
     return false;
   }
@@ -34,27 +35,28 @@ bool init(const std::string &path) {
   bool success = tb_init(path.c_str());
 
   if (success && TB_LARGEST > 0) {
-    maxPieces_ = TB_LARGEST;
-    initialized_ = true;
-    std::cout << "info string TB: initialized with " << maxPieces_
+    maxPieces_.store(static_cast<int>(TB_LARGEST), std::memory_order_relaxed);
+    initialized_.store(true, std::memory_order_release);
+    std::cout << "info string TB: initialized with "
+              << maxPieces_.load(std::memory_order_relaxed)
               << " piece tables from " << path << std::endl;
     return true;
   } else {
+    initialized_.store(false, std::memory_order_release);
+    maxPieces_.store(0, std::memory_order_release);
     tb_free();
     std::cout << "info string TB: failed to initialize from " << path
               << std::endl;
-    initialized_ = false;
-    maxPieces_ = 0;
     return false;
   }
 }
 
 void free() {
   std::lock_guard<std::mutex> lock(tbRootMutex_);
-  if (initialized_) {
+  if (initialized_.load(std::memory_order_acquire)) {
+    initialized_.store(false, std::memory_order_release);
+    maxPieces_.store(0, std::memory_order_release);
     tb_free();
-    initialized_ = false;
-    maxPieces_ = 0;
     std::cout << "info string TB: freed tablebases" << std::endl;
   }
 }
@@ -118,14 +120,17 @@ static Move fathomResultToMove(unsigned res, const Board &board) {
 }
 
 bool available(const Board &board) {
-  if (!initialized_ || maxPieces_ == 0)
+  if (!initialized_.load(std::memory_order_acquire))
+    return false;
+  const int maxP = maxPieces_.load(std::memory_order_relaxed);
+  if (maxP == 0)
     return false;
 
   if (!board.castlingRights().isEmpty())
     return false;
 
   int pieceCount = board.occ().count();
-  if (pieceCount > maxPieces_)
+  if (pieceCount > maxP)
     return false;
 
   if (board.pieces(PieceType::KING, Color::WHITE).count() != 1 ||
@@ -278,8 +283,8 @@ int wdlToScore(WDL wdl, int mate_ply) {
   return DRAW_SCORE;
 }
 
-int maxPieces() { return maxPieces_; }
+int maxPieces() { return maxPieces_.load(std::memory_order_relaxed); }
 
-bool isInitialized() { return initialized_; }
+bool isInitialized() { return initialized_.load(std::memory_order_acquire); }
 
 } // namespace Tablebase

@@ -2333,50 +2333,128 @@ static inline void expert_hidden_accum_from_nz_simd(
 static inline void expert_hidden_accum_from_nz_f16c_simd(
     const uint16_t *HOT_RESTRICT wHT, const uint16_t *nzIdx, const float *nzVal,
     int nzCount, int eh, float *HOT_RESTRICT hacc) {
-  int k = 0;
-  for (; k + 4 <= nzCount; k += 4) {
-    if (k + 8 < nzCount) {
-      __builtin_prefetch(&wHT[(size_t)nzIdx[k + 4] * eh]);
-      __builtin_prefetch(&wHT[(size_t)nzIdx[k + 5] * eh]);
-      __builtin_prefetch(&wHT[(size_t)nzIdx[k + 6] * eh]);
-      __builtin_prefetch(&wHT[(size_t)nzIdx[k + 7] * eh]);
-    }
-    const __m256 vd0 = _mm256_set1_ps(nzVal[k + 0]);
-    const __m256 vd1 = _mm256_set1_ps(nzVal[k + 1]);
-    const __m256 vd2 = _mm256_set1_ps(nzVal[k + 2]);
-    const __m256 vd3 = _mm256_set1_ps(nzVal[k + 3]);
-    const uint16_t *w0 = &wHT[(size_t)nzIdx[k + 0] * eh];
-    const uint16_t *w1 = &wHT[(size_t)nzIdx[k + 1] * eh];
-    const uint16_t *w2 = &wHT[(size_t)nzIdx[k + 2] * eh];
-    const uint16_t *w3 = &wHT[(size_t)nzIdx[k + 3] * eh];
+  int out = 0;
+  for (; out + 64 <= eh; out += 64) {
+    __m256 a0 = _mm256_load_ps(&hacc[out + 0]);
+    __m256 a1 = _mm256_load_ps(&hacc[out + 8]);
+    __m256 a2 = _mm256_load_ps(&hacc[out + 16]);
+    __m256 a3 = _mm256_load_ps(&hacc[out + 24]);
+    __m256 a4 = _mm256_load_ps(&hacc[out + 32]);
+    __m256 a5 = _mm256_load_ps(&hacc[out + 40]);
+    __m256 a6 = _mm256_load_ps(&hacc[out + 48]);
+    __m256 a7 = _mm256_load_ps(&hacc[out + 56]);
 
-    for (int out = 0; out < eh; out += 8) {
-      __m256 a = _mm256_load_ps(&hacc[out]);
-      a = avx2_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(
-                            reinterpret_cast<const __m128i *>(&w0[out]))),
-                        vd0, a);
-      a = avx2_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(
-                            reinterpret_cast<const __m128i *>(&w1[out]))),
-                        vd1, a);
-      a = avx2_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(
-                            reinterpret_cast<const __m128i *>(&w2[out]))),
-                        vd2, a);
-      a = avx2_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(
-                            reinterpret_cast<const __m128i *>(&w3[out]))),
-                        vd3, a);
-      _mm256_store_ps(&hacc[out], a);
+    int k = 0;
+    for (; k + 4 <= nzCount; k += 4) {
+      if (k + 8 < nzCount) {
+        __builtin_prefetch(&wHT[(size_t)nzIdx[k + 4] * eh + out]);
+        __builtin_prefetch(&wHT[(size_t)nzIdx[k + 5] * eh + out]);
+        __builtin_prefetch(&wHT[(size_t)nzIdx[k + 6] * eh + out]);
+        __builtin_prefetch(&wHT[(size_t)nzIdx[k + 7] * eh + out]);
+      }
+      const __m256 vd0 = _mm256_set1_ps(nzVal[k + 0]);
+      const __m256 vd1 = _mm256_set1_ps(nzVal[k + 1]);
+      const __m256 vd2 = _mm256_set1_ps(nzVal[k + 2]);
+      const __m256 vd3 = _mm256_set1_ps(nzVal[k + 3]);
+      const uint16_t *w0 = &wHT[(size_t)nzIdx[k + 0] * eh + out];
+      const uint16_t *w1 = &wHT[(size_t)nzIdx[k + 1] * eh + out];
+      const uint16_t *w2 = &wHT[(size_t)nzIdx[k + 2] * eh + out];
+      const uint16_t *w3 = &wHT[(size_t)nzIdx[k + 3] * eh + out];
+
+      auto accum_row = [&](const uint16_t *wp, __m256 vd) {
+        a0 = avx2_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wp + 0))),
+            vd, a0);
+        a1 = avx2_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wp + 8))),
+            vd, a1);
+        a2 = avx2_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wp + 16))),
+            vd, a2);
+        a3 = avx2_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wp + 24))),
+            vd, a3);
+        a4 = avx2_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wp + 32))),
+            vd, a4);
+        a5 = avx2_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wp + 40))),
+            vd, a5);
+        a6 = avx2_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wp + 48))),
+            vd, a6);
+        a7 = avx2_fmadd_ps(
+            _mm256_cvtph_ps(_mm_loadu_si128(
+                reinterpret_cast<const __m128i *>(wp + 56))),
+            vd, a7);
+      };
+      accum_row(w0, vd0);
+      accum_row(w1, vd1);
+      accum_row(w2, vd2);
+      accum_row(w3, vd3);
     }
+    for (; k < nzCount; ++k) {
+      const __m256 vd0 = _mm256_set1_ps(nzVal[k]);
+      const uint16_t *w0 = &wHT[(size_t)nzIdx[k] * eh + out];
+      a0 = avx2_fmadd_ps(
+          _mm256_cvtph_ps(
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + 0))),
+          vd0, a0);
+      a1 = avx2_fmadd_ps(
+          _mm256_cvtph_ps(
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + 8))),
+          vd0, a1);
+      a2 = avx2_fmadd_ps(
+          _mm256_cvtph_ps(
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + 16))),
+          vd0, a2);
+      a3 = avx2_fmadd_ps(
+          _mm256_cvtph_ps(
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + 24))),
+          vd0, a3);
+      a4 = avx2_fmadd_ps(
+          _mm256_cvtph_ps(
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + 32))),
+          vd0, a4);
+      a5 = avx2_fmadd_ps(
+          _mm256_cvtph_ps(
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + 40))),
+          vd0, a5);
+      a6 = avx2_fmadd_ps(
+          _mm256_cvtph_ps(
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + 48))),
+          vd0, a6);
+      a7 = avx2_fmadd_ps(
+          _mm256_cvtph_ps(
+              _mm_loadu_si128(reinterpret_cast<const __m128i *>(w0 + 56))),
+          vd0, a7);
+    }
+
+    _mm256_store_ps(&hacc[out + 0], a0);
+    _mm256_store_ps(&hacc[out + 8], a1);
+    _mm256_store_ps(&hacc[out + 16], a2);
+    _mm256_store_ps(&hacc[out + 24], a3);
+    _mm256_store_ps(&hacc[out + 32], a4);
+    _mm256_store_ps(&hacc[out + 40], a5);
+    _mm256_store_ps(&hacc[out + 48], a6);
+    _mm256_store_ps(&hacc[out + 56], a7);
   }
-  for (; k < nzCount; ++k) {
-    const __m256 vd0 = _mm256_set1_ps(nzVal[k]);
-    const uint16_t *w0 = &wHT[(size_t)nzIdx[k] * eh];
-    for (int out = 0; out < eh; out += 8) {
-      __m256 a = _mm256_load_ps(&hacc[out]);
+  for (; out < eh; out += 8) {
+    __m256 a = _mm256_load_ps(&hacc[out]);
+    for (int k = 0; k < nzCount; ++k) {
       a = avx2_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(
-                            reinterpret_cast<const __m128i *>(&w0[out]))),
-                        vd0, a);
-      _mm256_store_ps(&hacc[out], a);
+                            reinterpret_cast<const __m128i *>(
+                                &wHT[(size_t)nzIdx[k] * eh + out]))),
+                        _mm256_set1_ps(nzVal[k]), a);
     }
+    _mm256_store_ps(&hacc[out], a);
   }
 }
 #endif // IO_CHESS_HAS_AVX2_F16C
@@ -3949,16 +4027,21 @@ static inline void update_incremental_compact(
 
   uint64_t dirty_oc_mask = 0ULL;
   uint64_t delta_sq_mask = 0ULL;
+  bool anyGlobalDeferred = false;
   for (int oc = 0; oc < nf; ++oc) {
     const bool gChanged =
         !rawGlobalsMatch &&
         (std::abs(sc.newGproj[(size_t)oc] - st.oldGproj[(size_t)oc]) >
          kGlobalProjDeadband);
-    if (!gChanged && dirty_sq_mask == 0ULL)
+    if (!gChanged && dirty_sq_mask == 0ULL) {
+      if (!rawGlobalsMatch) {
+        anyGlobalDeferred = true;
+      }
       continue;
+    }
     const float gb =
-        gChanged ? sc.newGproj[(size_t)oc] : st.oldGproj[(size_t)oc];
-    if (gChanged)
+        !rawGlobalsMatch ? sc.newGproj[(size_t)oc] : st.oldGproj[(size_t)oc];
+    if (!rawGlobalsMatch)
       st.oldGproj[(size_t)oc] = gb;
     const uint64_t chDeltaSq = mixer_relu_dense_channel_simd(
         &st.mixerLinearAccum[(size_t)oc * 64], gb,
@@ -3969,7 +4052,9 @@ static inline void update_incremental_compact(
     }
   }
 
-  std::memcpy(st.oldGlobalV.data(), cur.global, sizeof(float) * NET_GLOBALS);
+  if (!rawGlobalsMatch && !anyGlobalDeferred) {
+    std::memcpy(st.oldGlobalV.data(), cur.global, sizeof(float) * NET_GLOBALS);
+  }
   st.prevInput = cur;
 
   if (dirty_oc_mask == 0ULL || delta_sq_mask == 0ULL) {
@@ -4923,7 +5008,6 @@ static inline int expert_bottleneck_flat_rebuild_f16_to_f32_simd(
     uint16_t *HOT_RESTRICT nzIdx, float16_t *HOT_RESTRICT nzVal, int nf,
     int ebo) {
   const float16x8_t vzero16 = vdupq_n_f16(static_cast<float16_t>(0.0f));
-  const float16x8_t vmin16 = vdupq_n_f16(static_cast<float16_t>(1e-7f));
   const float32x4_t vzero32 = vdupq_n_f32(0.0f);
   const uint16x8_t kBitMask = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
   int nzCount = 0;
@@ -4976,8 +5060,8 @@ static inline int expert_bottleneck_flat_rebuild_f16_to_f32_simd(
         const float16x8_t r1 =
             vcombine_f16(vcvt_f16_f32(vmaxq_f32(vzero32, f2)),
                          vcvt_f16_f32(vmaxq_f32(vzero32, f3)));
-        const uint16x8_t e0 = vcgeq_f16(r0, vmin16);
-        const uint16x8_t e1 = vcgeq_f16(r1, vmin16);
+        const uint16x8_t e0 = vcgtq_f16(r0, vzero16);
+        const uint16x8_t e1 = vcgtq_f16(r1, vzero16);
         vst1q_f16(&exPropRelu[base + 0], vbslq_f16(e0, r0, vzero16));
         vst1q_f16(&exPropRelu[base + 8], vbslq_f16(e1, r1, vzero16));
         uint32_t mask =
@@ -5583,16 +5667,21 @@ static inline void update_incremental_f16_f32acc(
   uint64_t dirty_oc_mask = 0ULL;
   uint64_t delta_sq_mask = 0ULL;
   uint8_t ocQuadMasks[nf]{};
+  bool anyGlobalDeferred = false;
   for (int oc = 0; oc < nf; ++oc) {
     const bool gChanged =
         !rawGlobalsMatch &&
         (std::abs(sc.newGproj[(size_t)oc] - st.oldGproj[(size_t)oc]) >
          kGlobalProjDeadband);
-    if (!gChanged && dirty_sq_mask == 0ULL)
+    if (!gChanged && dirty_sq_mask == 0ULL) {
+      if (!rawGlobalsMatch) {
+        anyGlobalDeferred = true;
+      }
       continue;
+    }
     const float gb =
-        gChanged ? sc.newGproj[(size_t)oc] : st.oldGproj[(size_t)oc];
-    if (gChanged)
+        !rawGlobalsMatch ? sc.newGproj[(size_t)oc] : st.oldGproj[(size_t)oc];
+    if (!rawGlobalsMatch)
       st.oldGproj[(size_t)oc] = gb;
     const uint64_t chDeltaSq = mixer_relu_dense_channel_f16_from_f32_simd(
         &st.mixerLinearAccum[(size_t)oc * 64], gb,
@@ -5604,7 +5693,9 @@ static inline void update_incremental_f16_f32acc(
     }
   }
 
-  std::memcpy(st.oldGlobalV.data(), cur.global, sizeof(float) * NET_GLOBALS);
+  if (!rawGlobalsMatch && !anyGlobalDeferred) {
+    std::memcpy(st.oldGlobalV.data(), cur.global, sizeof(float) * NET_GLOBALS);
+  }
   st.prevInput = cur;
 
   if (dirty_oc_mask == 0ULL || delta_sq_mask == 0ULL) {

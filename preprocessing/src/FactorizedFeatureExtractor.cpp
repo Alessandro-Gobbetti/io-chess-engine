@@ -1106,20 +1106,18 @@ static void fill_compact_rich_impl(const chess::Board &board,
       chess::Bitboard pawns = is_us ? us_pawns : them_pawns;
       set_branch_bb(g, FE::PRESENCE, pawns);
 
-      chess::Bitboard push1, push2, attacks;
+      chess::Bitboard push1, push2;
       if (side == chess::Color::WHITE) {
         push1 = (pawns << 8) & ~occupied;
         push2 =
             (push1 & chess::Bitboard(0x0000000000FF0000ULL)) << 8 & ~occupied;
-        attacks = ((pawns & ~chess::Bitboard(chess::File::FILE_A)) << 7) |
-                  ((pawns & ~chess::Bitboard(chess::File::FILE_H)) << 9);
       } else {
         push1 = (pawns >> 8) & ~occupied;
         push2 =
             (push1 & chess::Bitboard(0x0000FF0000000000ULL)) >> 8 & ~occupied;
-        attacks = ((pawns & ~chess::Bitboard(chess::File::FILE_H)) >> 7) |
-                  ((pawns & ~chess::Bitboard(chess::File::FILE_A)) >> 9);
       }
+      const chess::Bitboard attacks =
+          is_us ? us_pawn_attacks : them_pawn_attacks;
 
       chess::Bitboard ep_eff =
           (side == board.sideToMove()) ? ep_mask : chess::Bitboard(0);

@@ -161,7 +161,24 @@ Move MovePicker::nextMove(const Board &board, const Negamax *search,
       if (move == ttMove_)
         continue;
 
-      if (search->seeGe(board, move, 0)) {
+      int seeThreshold = 0;
+      if (captureHist_ && move.typeOf() != Move::PROMOTION) {
+        const Piece movingPiece = board.at(move.from());
+        const int attacker = static_cast<int>(movingPiece);
+        const int capType =
+            (move.typeOf() == Move::ENPASSANT)
+                ? static_cast<int>(PieceType::PAWN)
+                : (board.at(move.to()) == Piece::NONE
+                       ? static_cast<int>(PieceType::NONE)
+                       : static_cast<int>(board.at(move.to()).type()));
+        if (attacker < 12 && capType < 7) {
+          const int capHist =
+              (*captureHist_)[attacker][move.to().index()][capType];
+          seeThreshold = -std::clamp(capHist / 18, -250, 250);
+        }
+      }
+
+      if (search->seeGe(board, move, seeThreshold)) {
         hasLastQuietScore_ = false;
         return move;
       } else {
@@ -214,10 +231,10 @@ Move MovePicker::nextMove(const Board &board, const Negamax *search,
           break;
         }
         const int idx = nextQuiet_;
-        Move move =
-            selectBestMove(quiets_, quietScores_, nextQuiet_, quietCount_);
+        Move move = selectBestQuiet(quiets_, quietScores_, quietHistScores_,
+                                    nextQuiet_, quietCount_);
         hasLastQuietScore_ = true;
-        lastQuietScore_ = quietScores_[idx];
+        lastQuietScore_ = quietHistScores_[idx];
         return move;
       }
       phase_ = 6;
@@ -381,6 +398,21 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
     }
   }
 
+  if (enemyAttacksPtr_ && hasEnemyAttacksPtr_) {
+    if (!*hasEnemyAttacksPtr_) {
+      *enemyAttacksPtr_ = Negamax::computeEnemyAttacks(board, board.sideToMove());
+      *hasEnemyAttacksPtr_ = true;
+    }
+    enemyPawnThreats_ = *enemyAttacksPtr_;
+  }
+  if (pawnKeyPtr_ && hasPawnKeyPtr_) {
+    if (!*hasPawnKeyPtr_) {
+      *pawnKeyPtr_ = static_cast<uint16_t>(search->getPawnKey(board) & 16383ULL);
+      *hasPawnKeyPtr_ = true;
+    }
+    pawnKey_ = *pawnKeyPtr_;
+  }
+
   const int stm = static_cast<int>(board.sideToMove());
   const auto &stmHist = (*history_)[stm];
   const auto &stmPawnHist = search->h_->pawnHist_[stm][pawnKey_ & 511];
@@ -417,6 +449,9 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
                                 [search->prevMove_[ply_ - 6].to().index()];
   }
 
+  const uint64_t enemyPawnAtt =
+      Negamax::computeEnemyPawnAttacks(board, board.sideToMove());
+
   for (int i = 0; i < quietCount_; ++i) {
     const Move m = quiets_[i];
     const int fromSq = m.from().index();
@@ -439,7 +474,30 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
       s += (*ch4)[piece][toSq];
     if (ch6)
       s += (*ch6)[piece][toSq];
-    quietScores_[i] = s;
+    quietHistScores_[i] = s;
+
+    int tacticalBonus = 0;
+    if (pt >= static_cast<int>(PieceType::KNIGHT) &&
+        pt <= static_cast<int>(PieceType::QUEEN)) {
+      if (fromThreat != 0 && toThreat == 0) {
+        if (pt == static_cast<int>(PieceType::QUEEN)) {
+          tacticalBonus += 10000;
+        } else if (pt == static_cast<int>(PieceType::ROOK)) {
+          tacticalBonus += 6000;
+        } else {
+          tacticalBonus += 3500;
+        }
+      }
+      if ((enemyPawnAtt & (1ULL << toSq)) != 0ULL) {
+        tacticalBonus -= 4000;
+      }
+    }
+    if (board.givesCheck(m) != chess::CheckType::NO_CHECK &&
+        (toThreat == 0 || search->seeGe(board, m, -80))) {
+      tacticalBonus += 12000;
+    }
+
+    quietScores_[i] = s + tacticalBonus;
   }
 
   quietsGenerated_ = true;
@@ -464,5 +522,26 @@ Move MovePicker::selectBestMove(std::array<Move, N> &list,
   // Swap and return
   std::swap(list[nextIdx], list[bestIdx]);
   std::swap(scores[nextIdx], scores[bestIdx]);
+  return list[nextIdx++];
+}
+
+template <size_t N>
+Move MovePicker::selectBestQuiet(std::array<Move, N> &list,
+                                 std::array<int, N> &scores,
+                                 std::array<int, N> &histScores, int &nextIdx,
+                                 int count) {
+  if (nextIdx >= count)
+    return Move(0);
+
+  int bestIdx = nextIdx;
+  for (int i = nextIdx + 1; i < count; ++i) {
+    if (scores[i] > scores[bestIdx]) {
+      bestIdx = i;
+    }
+  }
+
+  std::swap(list[nextIdx], list[bestIdx]);
+  std::swap(scores[nextIdx], scores[bestIdx]);
+  std::swap(histScores[nextIdx], histScores[bestIdx]);
   return list[nextIdx++];
 }

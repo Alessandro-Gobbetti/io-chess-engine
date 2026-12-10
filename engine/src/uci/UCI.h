@@ -79,9 +79,9 @@ private:
   std::atomic<uint16_t> ponderMoveRaw_{Move::NO_MOVE}; ///< Expected opponent reply (2nd move in PV)
   SearchParams ponderParams_{}; ///< Time params from go ponder for ponderhit use
   std::mutex ponderMutex_;
-  std::mutex outputMutex_;
   bool searchChess960_ = false;
   Color lastAggressionRootColor_ = Color::NONE;
+  int64_t gamePeakTimeMs_ = 0;
 
   // Current position
   Board currentBoard_;

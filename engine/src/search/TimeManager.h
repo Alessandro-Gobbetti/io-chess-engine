@@ -50,6 +50,7 @@ public:
     int64_t optimalTime; ///< Ideal time to use (ms).
     int64_t panicTime;   ///< Below this, enter panic mode.
     TimeControl control; ///< Detected time control type.
+    float longGameFactor = 0.0f; ///< 0.0 = Bullet, smoothly blended to 1.0 = Rapid/Classical.
     bool isFixedMoveTime = false; ///< True for fixed 'go movetime'.
   };
 
@@ -59,9 +60,9 @@ public:
    */
   struct Config {
     // Phase multipliers (0.0 = opening, 1.0 = endgame)
-    float openingMultiplier = 1.00f;    ///< Solid opening allocation.
+    float openingMultiplier = 0.95f;    ///< Conserve clock early.
     float middlegameMultiplier = 1.15f; ///< Think hard in complex positions.
-    float endgameMultiplier = 0.80f;    ///< Simpler, fewer variations.
+    float endgameMultiplier = 0.95f;    ///< Sufficient time for technical endgames.
 
     // Time control multipliers
     float bulletMultiplier = 1.00f;    ///< No artificial bullet penalty.
@@ -70,10 +71,10 @@ public:
     float classicalMultiplier = 1.10f; ///< Can think deeper.
 
     // Eval-based multipliers
-    float criticalMultiplier = 1.5f; ///< Dead-equal position (<30cp).
-    float edgeMultiplier = 1.2f;     ///< Slight edge (30-100cp).
-    float winningMultiplier = 0.85f; ///< Clear advantage (>300cp).
-    float losingMultiplier = 0.90f;  ///< Swindle mode (<-300cp).
+    float criticalMultiplier = 1.25f; ///< Dead-equal position (<50cp).
+    float edgeMultiplier = 1.12f;     ///< Slight edge (50-200cp).
+    float winningMultiplier = 0.85f; ///< Clear advantage (>500cp).
+    float losingMultiplier = 0.90f;  ///< Swindle mode (<-500cp).
 
     // Instability extension
     float maxInstabilityExtension = 2.0f; ///< Max extension factor.
@@ -137,13 +138,17 @@ public:
   void setMoveOverheadMs(int ms) {
     config_.moveOverheadMs = std::clamp(ms, 0, 5000);
   }
+  static float computeLongGameFactor(int64_t myTime, int64_t myInc,
+                                     int64_t initialTimeMs);
 
 private:
   Config config_;
 
   TimeControl detectTimeControl(int64_t baseTimeMs, int64_t incrementMs) const;
-  float getPhaseMultiplier(float phase) const;
-  float getEvalMultiplier(float evalCp) const;
+  float getPhaseMultiplier(float phase, float longGameFactor = 0.0f) const;
+  float getEvalMultiplier(float evalCp, float longGameFactor = 0.0f) const;
   float getControlMultiplier(TimeControl control) const;
-  int estimateMovesRemaining(int moveNumber, float phase, int movestogo) const;
+  int estimateMovesRemaining(int moveNumber, float phase, int movestogo,
+                             bool hasInc = false,
+                             float longGameFactor = 0.0f) const;
 };

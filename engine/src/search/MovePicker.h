@@ -41,6 +41,7 @@ private:
   
   std::array<Move, MAX_MOVES> &quiets_;        ///< External buffer for quiet moves.
   std::array<int, MAX_MOVES> &quietScores_;    ///< External buffer for quiet scores.
+  std::array<int, MAX_MOVES> &quietHistScores_; ///< Pure history scores for quiet moves.
   int quietCount_ = 0;                         ///< Number of quiets populated.
   
   Move ttMove_;      ///< Best move retrieved from the Transposition Table (searched first).
@@ -51,8 +52,12 @@ private:
   const std::array<std::array<std::array<int16_t, 7>, 64>, 12> *captureHist_; ///< Pointer to global capture history table [attacker][to][capturedType].
   
   int ply_;          ///< Current distance from root.
-  uint64_t enemyPawnThreats_ = 0ULL; ///< Bitboard of squares attacked by enemy pawns.
+  uint64_t enemyPawnThreats_ = 0ULL; ///< Bitboard of squares attacked by enemy pieces.
+  uint64_t *enemyAttacksPtr_ = nullptr;
+  bool *hasEnemyAttacksPtr_ = nullptr;
   uint16_t pawnKey_ = 0; ///< 14-bit pawn-structure key for pawn history lookup.
+  uint16_t *pawnKeyPtr_ = nullptr;
+  bool *hasPawnKeyPtr_ = nullptr;
 
   int nextCapture_ = 0;          ///< Index of the next capture to return.
   int nextKiller_ = 0;           ///< Index of the next killer to return.
@@ -103,16 +108,26 @@ public:
       std::array<int, MAX_MOVES> &captureScores,
       std::array<Move, MAX_MOVES> &quiets,
       std::array<int, MAX_MOVES> &quietScores,
+      std::array<int, MAX_MOVES> &quietHistScores,
       std::array<Move, MAX_MOVES> &badCaptures,
       int ply, int threadId = 0, Move countermove = Move(0),
-      uint64_t enemyPawnThreats = 0ULL, bool allMovesGenerated = true,
-      uint16_t pawnKey = 0)
+      uint64_t *enemyAttacksPtr = nullptr, bool *hasEnemyAttacksPtr = nullptr,
+      bool allMovesGenerated = true, uint16_t *pawnKeyPtr = nullptr,
+      bool *hasPawnKeyPtr = nullptr)
       : allMoves_(moves), allMovesGenerated_(allMovesGenerated),
         captures_(captures), captureScores_(captureScores),
         quiets_(quiets), quietScores_(quietScores),
+        quietHistScores_(quietHistScores),
         ttMove_(ttMove), countermove_(countermove),
         killers_(killers), history_(history), captureHist_(captureHist),
-        ply_(ply), enemyPawnThreats_(enemyPawnThreats), pawnKey_(pawnKey),
+        ply_(ply),
+        enemyPawnThreats_((enemyAttacksPtr && hasEnemyAttacksPtr && *hasEnemyAttacksPtr)
+                              ? *enemyAttacksPtr
+                              : 0ULL),
+        enemyAttacksPtr_(enemyAttacksPtr),
+        hasEnemyAttacksPtr_(hasEnemyAttacksPtr),
+        pawnKey_((pawnKeyPtr && hasPawnKeyPtr && *hasPawnKeyPtr) ? *pawnKeyPtr : 0),
+        pawnKeyPtr_(pawnKeyPtr), hasPawnKeyPtr_(hasPawnKeyPtr),
         badCaptures_(badCaptures) {
     (void)threadId;
   }
@@ -173,4 +188,9 @@ public:
   template<size_t N>
   Move selectBestMove(std::array<Move, N> &list, std::array<int, N> &scores,
                       int &nextIdx, int count);
+
+  template<size_t N>
+  Move selectBestQuiet(std::array<Move, N> &list, std::array<int, N> &scores,
+                       std::array<int, N> &histScores, int &nextIdx,
+                       int count);
 };

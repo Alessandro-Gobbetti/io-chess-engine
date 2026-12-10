@@ -28,7 +28,8 @@ void UciOptions::printOptions() const {
   std::cout << "option name Ponder type check default true\n";
   std::cout << "option name Move Overhead type spin default 20 min 0 max 5000\n";
   std::cout << "option name UCI_AnalyseMode type check default false\n";
-  std::cout << "option name EvalThreads type spin default 0 min 0 max 128\n";
+  std::cout << "option name EvalThreads type spin default " << evalThreads
+            << " min 0 max 128\n";
   std::cout << "option name ModelPath type string default " << modelPath << "\n";
   std::cout << "option name SearchType type combo default Negamax var Negamax var MCTS\n";
   std::cout << "option name EvalType type combo default "
@@ -37,7 +38,7 @@ void UciOptions::printOptions() const {
   std::cout << "option name BookPath type string default " << bookPath << "\n";
   std::cout << "option name BookPath2 type string default " << bookPath2 << "\n";
   std::cout << "option name SyzygyPath type string default " << tbPath << "\n";
-  std::cout << "option name SyzygyProbeDepth type spin default 5 min 0 max 100\n";
+  std::cout << "option name SyzygyProbeDepth type spin default 1 min 0 max 100\n";
   std::cout << "option name Aggression type spin default 0 min -100 max 100\n";
   std::cout << "option name EvalNormalizationBase type spin default 750 min 0 max 2000\n";
   std::cout << "option name EvalNormalizationWeight type spin default 25 min 1 max 200\n";
@@ -53,9 +54,9 @@ void UciOptions::printOptions() const {
   std::cout << "option name TTLoadFile type string default\n";
 
   // Search Configuration
-  std::cout << "option name RazorMarginD1 type spin default 350 min 0 max 2000\n";
-  std::cout << "option name RazorMarginD2 type spin default 700 min 0 max 2000\n";
-  std::cout << "option name RazorMarginD3 type spin default 900 min 0 max 2000\n";
+  std::cout << "option name RazorMarginD1 type spin default 340 min 0 max 2000\n";
+  std::cout << "option name RazorMarginD2 type spin default 600 min 0 max 2000\n";
+  std::cout << "option name RazorMarginD3 type spin default 850 min 0 max 2000\n";
   std::cout << "option name FutilityMargin type spin default 200 min 0 max 2000\n";
   std::cout << "option name ReverseFutilityMargin type spin default 75 min 0 max 2000\n";
   std::cout << "option name LMPBase type spin default " << searchConfig.lmpBase << " min 0 max 10\n";

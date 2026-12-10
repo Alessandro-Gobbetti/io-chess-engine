@@ -10,6 +10,7 @@
 
 #include "../../../preprocessing/lib/chess/chess.hpp"
 #include <cstdint>
+#include <fstream>
 #include <string>
 
 #pragma pack(push, 1)
@@ -53,13 +54,21 @@ public:
    * 
    * @param board The chess board to probe.
    * @param bookName Optional name for logging purposes.
-   * @return The selected move, or NO_MOVE if no match is found.
+   * @return The selected move, or NULL_MOVE if no match is found.
    */
   chess::Move probe(const chess::Board &board,
                     const std::string &bookName = "Book");
 
+  /**
+   * @brief Silently probes the book for the highest-weight legal move.
+   *
+   * @return The highest-weight legal move, or NULL_MOVE if no match is found.
+   */
+  chess::Move probeBest(const chess::Board &board) const;
+
 private:
   std::string book_path_;
+  mutable std::ifstream stream_;
   uint64_t entry_count_ = 0;
 
   uint64_t compute_polyglot_key(const chess::Board &board) const;

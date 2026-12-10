@@ -96,6 +96,9 @@ public:
         }
       }
     }
+    if (compactSlotBits_) {
+      compactSlotBits_->fill({});
+    }
     if (branchOutputCache_) {
       branchOutputCache_->clear();
     }
@@ -109,6 +112,9 @@ public:
           slot.exValid.fill(0);
         }
       }
+    }
+    if (compactSlotBitsF16_) {
+      compactSlotBitsF16_->fill({});
     }
     if (branchOutputCacheF16_) {
       branchOutputCacheF16_->clear();
@@ -144,8 +150,12 @@ private:
   std::shared_ptr<const EvalContextMoECacheSharedModel> sharedModel_{};
   std::unique_ptr<NonFlatState> nonFlatState_{};
 
+  using SlotBranchBitsArray =
+      std::array<std::array<std::array<std::array<uint64_t, 5>, 12>, kPlySlots>, 2>;
+
   std::unique_ptr<std::array<std::array<MoECompactState, kPlySlots>, 2>>
       compactSlots_{};
+  std::unique_ptr<SlotBranchBitsArray> compactSlotBits_{};
   std::unique_ptr<MoECompactScratch> compactScratch_{};
   std::unique_ptr<BranchOutputCache> branchOutputCache_{};
   std::array<uint32_t, 2> compactValidMask_{{0, 0}};
@@ -154,6 +164,7 @@ private:
   std::unique_ptr<
       std::array<std::array<MoECompactStateF16F32Acc, kPlySlots>, 2>>
       compactSlotsF16_{};
+  std::unique_ptr<SlotBranchBitsArray> compactSlotBitsF16_{};
   std::unique_ptr<MoECompactScratchF16> compactScratchF16_{};
   std::unique_ptr<BranchOutputCacheF16> branchOutputCacheF16_{};
   std::array<uint32_t, 2> compactValidMaskF16_{{0, 0}};

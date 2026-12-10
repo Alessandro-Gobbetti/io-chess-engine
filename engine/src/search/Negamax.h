@@ -59,6 +59,7 @@ private:
   Move lastBestMove_;                ///< Best move found in the previous iterative deepening iteration.
   int lastScore_ = 0;                ///< Score returned in the previous iteration.
   int bestMoveChanges_ = 0;          ///< Count of how many times the best move changed at root.
+  int stableBestMoveIters_ = 0;      ///< Consecutive iterations where best move remained unchanged.
   int scoreDrops_ = 0;               ///< Count of significant evaluation drops at root.
   bool rootFailLow_ = false;         ///< True while main thread is resolving an active root fail-low.
   std::array<uint64_t, 4096> rootNodeCounts_{}; ///< Number of nodes spent evaluating each root move.
@@ -242,6 +243,8 @@ public:
    * @brief Fast legality validator for TT/killer/countermove candidates.
    */
   static bool isLegalMove(const Board &board, Move move, bool inCheck);
+  static uint64_t computeEnemyPawnAttacks(const Board &board, Color us);
+  static uint64_t computeEnemyAttacks(const Board &board, Color us);
 
 private:
   /**

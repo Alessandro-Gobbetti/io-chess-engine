@@ -48,53 +48,59 @@ TimeManager::TimeControl TimeManager::detectTimeControl(int64_t baseTimeMs,
 // Multiplier Functions
 // =============================================================================
 
-float TimeManager::getPhaseMultiplier(float phase) const {
+float TimeManager::computeLongGameFactor(int64_t myTime, int64_t myInc,
+                                          int64_t initialTimeMs) {
+  const int64_t gameBaseMs = std::max(myTime, initialTimeMs);
+  const int64_t effectiveGameMs = gameBaseMs + 40 * myInc;
+  return std::clamp(
+      static_cast<float>(effectiveGameMs - 165000LL) /
+          static_cast<float>(480000LL - 165000LL),
+      0.0f, 1.0f);
+}
+
+float TimeManager::getPhaseMultiplier(float phase, float longGameFactor) const {
   // phase: 0.0 = opening, 1.0 = endgame
-  // Continuous piecewise-linear curve with no cliff across boundaries
+  // Blend from aggressive middlegame/bullet curve (longGameFactor=0) to
+  // endgame-preserving Rapid/Classical curve (longGameFactor=1).
+  const float openMult = 1.00f - 0.05f * longGameFactor;
+  const float midMult = 1.15f;
+  const float endMult = 0.80f + 0.15f * longGameFactor;
   const float p = std::clamp(phase, 0.0f, 1.0f);
   if (p < 0.15f) {
-    return config_.openingMultiplier;
+    return openMult;
   }
   if (p < 0.45f) {
     const float t = (p - 0.15f) / 0.30f;
-    return config_.openingMultiplier +
-           (config_.middlegameMultiplier - config_.openingMultiplier) * t;
+    return openMult + (midMult - openMult) * t;
   }
   const float t = (p - 0.45f) / 0.55f;
-  return config_.middlegameMultiplier +
-         (config_.endgameMultiplier - config_.middlegameMultiplier) * t;
+  return midMult + (endMult - midMult) * t;
 }
 
-float TimeManager::getEvalMultiplier(float evalCp) const {
-  float absEval = std::abs(evalCp);
+float TimeManager::getEvalMultiplier(float evalCp, float longGameFactor) const {
+  const float absEval = std::abs(evalCp);
+  const float decidedMult =
+      (evalCp >= 0.0f) ? config_.winningMultiplier : config_.losingMultiplier;
+  const float critMult = 1.50f - 0.25f * longGameFactor;
+  const float edgeMult = 1.20f - 0.10f * longGameFactor;
 
-  // Dead equal: most critical - tiny margins matter
-  if (absEval < 30.0f) {
-    return config_.criticalMultiplier;
+  if (absEval <= 50.0f) {
+    const float t = absEval / 50.0f;
+    return critMult + (edgeMult - critMult) * t;
   }
-
-  // Slight edge either way: still important decisions
-  if (absEval < 100.0f) {
-    return config_.edgeMultiplier;
+  if (absEval <= 200.0f) {
+    const float t = (absEval - 50.0f) / 150.0f;
+    return edgeMult + (1.00f - edgeMult) * t;
   }
-
-  // Crushing or crushed: reduce slightly, but still verify tactics
-  if (absEval > 750.0f) {
-    return 0.70f;
+  if (absEval <= 500.0f) {
+    const float t = (absEval - 200.0f) / 300.0f;
+    return 1.00f + (decidedMult - 1.00f) * t;
   }
-
-  // Clearly winning: convert safely without rushing into blunders
-  if (evalCp > 300.0f) {
-    return config_.winningMultiplier; // 0.85
+  if (absEval < 900.0f) {
+    const float t = (absEval - 500.0f) / 400.0f;
+    return decidedMult + (0.70f - decidedMult) * t;
   }
-
-  // Clearly losing: find swindle resources
-  if (evalCp < -300.0f) {
-    return config_.losingMultiplier; // 0.90
-  }
-
-  // Middle ground (100-200cp either way): normal thinking
-  return 1.0f;
+  return 0.70f;
 }
 
 float TimeManager::getControlMultiplier(TimeControl control) const {
@@ -114,32 +120,29 @@ float TimeManager::getControlMultiplier(TimeControl control) const {
 }
 
 int TimeManager::estimateMovesRemaining(int moveNumber, float phase,
-                                        int movestogo) const {
-  // If movestogo is specified, use it with a small buffer
+                                        int movestogo, bool hasInc,
+                                        float longGameFactor) const {
+  // If movestogo is specified, use it directly when 1, else with a small buffer
   if (movestogo > 0) {
-    return movestogo + (movestogo > 4 ? 2 : 1);
+    return (movestogo == 1) ? 1 : (movestogo + (movestogo > 4 ? 2 : 1));
   }
 
-  // Estimate based on phase and move number
-  // Average game is ~40 moves, but can vary
+  // Bullet endpoint: aggressive middlegame/early curve (28/24/18 - move/4, floor 14).
+  const float baseBullet =
+      (phase < 0.2f) ? 28.0f : ((phase < 0.6f) ? 24.0f : 18.0f);
+  const float bulletRem =
+      std::max(14.0f, baseBullet - static_cast<float>(moveNumber) * 0.25f);
 
-  // Opening (phase < 0.2): assume 35-40 moves left
-  // Middlegame (0.2-0.6): assume 25-35 moves left
-  // Endgame (> 0.6): assume 15-25 moves left
+  // Rapid/Classical endpoint: steady pacing reserving clock for long endgames.
+  const int clampedMove = std::clamp(moveNumber, 1, 40);
+  const float rapidRem =
+      !hasInc
+          ? std::max(20.0f, 34.0f - 0.35f * static_cast<float>(clampedMove))
+          : std::max(18.0f, 36.0f - 0.45f * static_cast<float>(clampedMove));
 
-  int baseEstimate;
-  if (phase < 0.2f) {
-    baseEstimate = 28;
-  } else if (phase < 0.6f) {
-    baseEstimate = 24;
-  } else {
-    baseEstimate = 18;
-  }
-
-  // Adjust by actual move number (don't double-count)
-  int remaining = std::max(14, baseEstimate - moveNumber / 4);
-
-  return remaining;
+  return std::max(
+      14, static_cast<int>(
+              std::lround(bulletRem + (rapidRem - bulletRem) * longGameFactor)));
 }
 
 // =============================================================================
@@ -171,8 +174,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   if (params.movetime > 0) {
     int64_t overhead = std::min(static_cast<int64_t>(config_.moveOverheadMs),
                                 static_cast<int64_t>(params.movetime / 5));
-    int64_t available = std::max(static_cast<int64_t>(config_.minTimeMs),
-                                 params.movetime - overhead);
+    int64_t available = std::max<int64_t>(1, params.movetime - overhead);
     result.softLimit = available;
     result.hardLimit = available;
     result.emergencyHardLimit = result.hardLimit;
@@ -189,9 +191,13 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   int64_t myTime = (side == Color::WHITE) ? params.wtime : params.btime;
   int64_t myInc = (side == Color::WHITE) ? params.winc : params.binc;
   const int64_t oppTime = (side == Color::WHITE) ? params.btime : params.wtime;
+  const bool hasMyTime =
+      (side == Color::WHITE) ? params.hasWTime : params.hasBTime;
+  const bool hasOppTime =
+      (side == Color::WHITE) ? params.hasBTime : params.hasWTime;
 
-  // No time control (depth/nodes/unclocked search)
-  if (!params.hasTime && myInc <= 0) {
+  // No time control for our side (depth/nodes/unclocked search)
+  if (!hasMyTime && myInc <= 0) {
     result.softLimit = 0;
     result.hardLimit = 0;
     result.emergencyHardLimit = 0;
@@ -202,7 +208,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   }
 
   // Clock explicitly at <= 0ms: emergency instant move
-  if (params.hasTime && myTime <= 0) {
+  if (hasMyTime && myTime <= 0) {
     result.softLimit = 1;
     result.hardLimit = 1;
     result.emergencyHardLimit = 1;
@@ -217,8 +223,12 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     myTime = myInc;
   }
 
-  // Detect time control
-  result.control = detectTimeControl(myTime, myInc);
+  // Detect time control from game's true effective clock when known
+  const int64_t gameBaseMs = std::max(myTime, params.initialTimeMs);
+  result.control = detectTimeControl(gameBaseMs, myInc);
+  const float longGameFactor =
+      computeLongGameFactor(myTime, myInc, params.initialTimeMs);
+  result.longGameFactor = longGameFactor;
 
   // =============================================
   // Correspondence game handling
@@ -242,13 +252,19 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   // Estimate moves remaining
   // =============================================
-  int movesRemaining =
-      estimateMovesRemaining(moveNumber, phase, params.movestogo);
+  int movesRemaining = estimateMovesRemaining(moveNumber, phase, params.movestogo,
+                                              myInc > 0, longGameFactor);
 
   // =============================================
-  // Base time allocation
+  // Base time allocation (with TC-scaled sudden-death reserve)
   // =============================================
-  int64_t baseTime = availableTime / movesRemaining;
+  const int64_t maxReserve =
+      static_cast<int64_t>(std::lround(1200.0f * longGameFactor));
+  const int64_t sdReserve = (myInc == 0 && params.movestogo == 0)
+                                ? std::min<int64_t>(maxReserve, availableTime / 12)
+                                : 0;
+  const int64_t pacedTime = std::max<int64_t>(1, availableTime - sdReserve);
+  int64_t baseTime = pacedTime / movesRemaining;
 
   // =============================================
   // Increment contribution
@@ -266,10 +282,10 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   int64_t incBonus = static_cast<int64_t>(myInc * incUsage);
 
   // =============================================
-  // Apply multipliers
+  // Apply multipliers (to baseTime only, never inflating incBonus)
   // =============================================
-  float phaseMultiplier = getPhaseMultiplier(phase);
-  float evalMultiplier = getEvalMultiplier(evalCp);
+  float phaseMultiplier = getPhaseMultiplier(phase, longGameFactor);
+  float evalMultiplier = getEvalMultiplier(evalCp, longGameFactor);
   float controlMultiplier =
       (params.movestogo > 0) ? 1.0f : getControlMultiplier(result.control);
 
@@ -283,28 +299,37 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // =============================================
   // Calculate optimal time
   // =============================================
+  const float openBase = 0.45f;
+  const float openRate = 0.08f - 0.01f * longGameFactor;
   const float openDamp =
       (params.movestogo > 0 || moveNumber <= 0)
           ? 1.0f
           : std::clamp(
-                0.45f + 0.55f * (1.0f - std::exp(-0.08f * static_cast<float>(moveNumber))),
-                0.45f, 1.0f);
+                openBase + (1.0f - openBase) *
+                               (1.0f - std::exp(-openRate * static_cast<float>(moveNumber))),
+                openBase, 1.0f);
+  const float incOpenDamp =
+      (params.movestogo > 0) ? 1.0f : std::min(1.0f, openDamp + 0.20f);
 
   float behindFactor = 1.0f;
-  if (params.hasTime && myTime > 0 && oppTime > 0 && myTime < oppTime) {
+  if (hasMyTime && hasOppTime && myTime > 0 && oppTime > 0 &&
+      myTime < oppTime && (myInc == 0 || myTime < 60000 + 20 * myInc)) {
     const float ratio = static_cast<float>(myTime) / static_cast<float>(oppTime);
-    const float deficit = 0.95f - ratio;
+    const float deficit = 0.92f - ratio;
     if (deficit > 0.0f) {
-      behindFactor = std::clamp(1.0f - 0.8f * deficit, 0.55f, 1.0f);
+      behindFactor = std::clamp(1.0f - 0.55f * deficit, 0.75f, 1.0f);
     }
   }
 
   const int64_t undampedOpt =
-      static_cast<int64_t>((baseTime + incBonus) * totalMultiplier);
+      static_cast<int64_t>(static_cast<float>(baseTime) * totalMultiplier) +
+      incBonus;
   const int64_t behindDampedOpt =
-      static_cast<int64_t>(undampedOpt * behindFactor);
-  result.optimalTime =
-      static_cast<int64_t>(undampedOpt * openDamp * behindFactor);
+      static_cast<int64_t>(static_cast<float>(undampedOpt) * behindFactor);
+  result.optimalTime = static_cast<int64_t>(
+      (static_cast<float>(baseTime) * totalMultiplier * openDamp +
+       static_cast<float>(incBonus) * incOpenDamp) *
+      behindFactor);
 
   // =============================================
   // Calculate limits
@@ -386,13 +411,13 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     result.hardLimit = std::min(result.hardLimit, ultraHard);
   }
 
-  // Enforce safe bounds: never exceed availableTime
+  // Enforce safe bounds: never exceed availableTime and preserve soft <= optimal <= hard
   const int64_t safeMin = std::min<int64_t>(config_.minTimeMs, availableTime);
   result.softLimit = std::clamp(result.softLimit, safeMin, availableTime);
   result.hardLimit = std::clamp(std::max(result.hardLimit, result.softLimit),
                                 safeMin, availableTime);
-  result.optimalTime = std::clamp(
-      std::max(result.optimalTime, result.softLimit), safeMin, availableTime);
+  result.optimalTime =
+      std::clamp(result.optimalTime, result.softLimit, result.hardLimit);
 
   if (myTime < config_.panicThresholdMs) {
     // Never extend past hardLimit in panic/ultra-panic mode.

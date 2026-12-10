@@ -37,7 +37,7 @@ struct UciOptions {
   int evalScaleWeight = 25;      ///< Weight scalar for evaluation.
   bool enableEvalNormalization = true; ///< Normalizes scores.
   int nativeRebuildEveryNEvals = 10000; ///< Incremental MoE rebuild interval.
-  int syzygyProbeDepth = 5;            ///< Minimum search depth to probe Syzygy tablebases in-tree.
+  int syzygyProbeDepth = 1;            ///< Minimum search depth to probe Syzygy tablebases in-tree.
 #if defined(__ARM_NEON) && defined(__aarch64__) &&                             \
     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) &&                           \
     defined(__ARM_FEATURE_FP16_FML)

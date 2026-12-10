@@ -209,10 +209,19 @@ void EvalContextMoECache::ensureCompactBuffers() {
   }
 #if IO_CHESS_HAS_NEON_FP16
   if (useHybridFP16_) {
+    compactSlots_.reset();
+    compactSlotBits_.reset();
+    compactScratch_.reset();
+    branchOutputCache_.reset();
+    compactValidMask_ = {0, 0};
     if (!compactSlotsF16_) {
       compactSlotsF16_ = std::make_unique<
           std::array<std::array<MoECompactStateF16F32Acc, kPlySlots>, 2>>();
       compactValidMaskF16_ = {0, 0};
+    }
+    if (!compactSlotBitsF16_) {
+      compactSlotBitsF16_ = std::make_unique<SlotBranchBitsArray>();
+      compactSlotBitsF16_->fill({});
     }
     if (!compactScratchF16_) {
       compactScratchF16_ = std::make_unique<MoECompactScratchF16>();
@@ -222,11 +231,20 @@ void EvalContextMoECache::ensureCompactBuffers() {
     }
     return;
   }
+  compactSlotsF16_.reset();
+  compactSlotBitsF16_.reset();
+  compactScratchF16_.reset();
+  branchOutputCacheF16_.reset();
+  compactValidMaskF16_ = {0, 0};
 #endif
   if (!compactSlots_) {
     compactSlots_ =
         std::make_unique<std::array<std::array<MoECompactState, kPlySlots>, 2>>();
     compactValidMask_ = {0, 0};
+  }
+  if (!compactSlotBits_) {
+    compactSlotBits_ = std::make_unique<SlotBranchBitsArray>();
+    compactSlotBits_->fill({});
   }
   if (!compactScratch_) {
     compactScratch_ = std::make_unique<MoECompactScratch>();
@@ -250,10 +268,12 @@ void EvalContextMoECache::init_from_shared_model(
     ensureCompactBuffers();
   } else {
     compactSlots_.reset();
+    compactSlotBits_.reset();
     compactScratch_.reset();
     branchOutputCache_.reset();
 #if IO_CHESS_HAS_NEON_FP16
     compactSlotsF16_.reset();
+    compactSlotBitsF16_.reset();
     compactScratchF16_.reset();
     branchOutputCacheF16_.reset();
 #endif
@@ -297,11 +317,11 @@ EvalContextMoECache::EvalContextMoECache(
 }
 
 namespace {
-inline bool compact_branch_changed(const CompactFactorizedInput &a,
-                                   const CompactFactorizedInput &b,
-                                   int branchIdx) {
+inline bool compact_branch_changed_bits(
+    const CompactFactorizedInput &a,
+    const std::array<std::array<uint64_t, 5>, 12> &sb, int branchIdx) {
   const uint64_t *pa = a.branchBits[branchIdx];
-  const uint64_t *pb = b.branchBits[branchIdx];
+  const uint64_t *pb = sb[branchIdx].data();
   if ((pa[0] ^ pb[0]) | (pa[1] ^ pb[1]) | (pa[2] ^ pb[2]) | (pa[3] ^ pb[3]))
     return true;
   return is_slider_branch_rich(branchIdx) && (pa[4] ^ pb[4]) != 0ULL;
@@ -344,13 +364,16 @@ inline void copy_compact_state_fields(StateT &dst, const StateT &src,
 template <typename StateT, int PlySlots, typename BranchElemT,
           typename UpdateFn, typename RebuildFn>
 inline StateT *evaluate_compact_slots(
-    std::array<std::array<StateT, PlySlots>, 2> &slots, uint32_t &validMask,
-    const CompactFactorizedInput &cur, int stm, int ply,
+    std::array<std::array<StateT, PlySlots>, 2> &slots,
+    std::array<std::array<std::array<std::array<uint64_t, 5>, 12>, PlySlots>, 2>
+        &slotBits,
+    uint32_t &validMask, const CompactFactorizedInput &cur, int stm, int ply,
     uint32_t effectiveRebuildInterval, const int *active_experts,
     int activeExpertCount, std::atomic<uint64_t> &totalRebuilds,
     UpdateFn &&updateFn, RebuildFn &&rebuildFn) {
   static_assert(PlySlots <= 32, "PlySlots must fit in uint32_t bitmask");
   auto &stmSlots = slots[(size_t)stm];
+  auto &stmSlotBits = slotBits[(size_t)stm];
   const int dstIdx = std::clamp(ply >> 1, 0, PlySlots - 1);
   StateT &dst = stmSlots[(size_t)dstIdx];
 
@@ -360,17 +383,18 @@ inline StateT *evaluate_compact_slots(
             s.evalsSinceFull < effectiveRebuildInterval);
   };
 
-  auto countDirty = [&](const StateT &s) {
+  auto countDirty = [&](int sIdx) {
+    const auto &sb = stmSlotBits[(size_t)sIdx];
     int cnt = 0;
     for (int b = 0; b < 12; ++b) {
-      if (compact_branch_changed(cur, s.prevInput, b))
+      if (compact_branch_changed_bits(cur, sb, b))
         ++cnt;
     }
     return cnt;
   };
 
   const bool dstEligible = isEligible(dst);
-  const int dstDirty = dstEligible ? countDirty(dst) : 99;
+  const int dstDirty = dstEligible ? countDirty(dstIdx) : 99;
 
   int bestSrc = dstEligible ? dstIdx : -1;
   int bestDirty = dstDirty;
@@ -389,9 +413,11 @@ inline StateT *evaluate_compact_slots(
 #endif
       scanMask &= (scanMask - 1u);
       const StateT &cand = stmSlots[(size_t)sIdx];
-      if (!isEligible(cand))
+      if (!isEligible(cand)) {
+        validMask &= ~(1u << sIdx);
         continue;
-      const int d = countDirty(cand);
+      }
+      const int d = countDirty(sIdx);
       if (d < bestDirty || (d == bestDirty && cand.evalsSinceFull < bestAge)) {
         bestDirty = d;
         bestSrc = sIdx;
@@ -400,10 +426,38 @@ inline StateT *evaluate_compact_slots(
     }
   }
 
-  auto collectDirty = [&](const StateT &src, std::array<int, 12> &dirty) {
+  if (bestSrc >= 0 && bestDirty == 0) {
+    StateT &src = stmSlots[(size_t)bestSrc];
+    const bool metaExact =
+        (src.prevInput.usKingSq == cur.usKingSq &&
+         src.prevInput.themKingSq == cur.themKingSq &&
+         src.prevInput.chebIdx == cur.chebIdx &&
+         std::memcmp(src.prevInput.bypassBits + 2, cur.bypassBits + 2,
+                     10 * sizeof(uint64_t)) == 0 &&
+         std::memcmp(src.prevInput.global, cur.global, sizeof(cur.global)) ==
+             0);
+    if (metaExact) {
+      bool expertsReady = true;
+      for (int k = 0; k < activeExpertCount; ++k) {
+        if (src.exValid[(size_t)active_experts[k]] == 0) {
+          expertsReady = false;
+          break;
+        }
+      }
+      if (expertsReady) {
+        if (!dstEligible && bestSrc != dstIdx) {
+          validMask &= ~(1u << dstIdx);
+        }
+        return &src;
+      }
+    }
+  }
+
+  auto collectDirty = [&](int sIdx, std::array<int, 12> &dirty) {
+    const auto &sb = stmSlotBits[(size_t)sIdx];
     int cnt = 0;
     for (int b = 0; b < 12; ++b) {
-      if (compact_branch_changed(cur, src.prevInput, b))
+      if (compact_branch_changed_bits(cur, sb, b))
         dirty[(size_t)cnt++] = b;
     }
     return cnt;
@@ -411,22 +465,28 @@ inline StateT *evaluate_compact_slots(
 
   if (dstEligible && dstDirty <= bestDirty + 1 && dstDirty <= 8) {
     std::array<int, 12> dirty{};
-    const int dirtyCount = collectDirty(dst, dirty);
+    const int dirtyCount = collectDirty(dstIdx, dirty);
     updateFn(dst, dirty.data(), dirtyCount);
     ++dst.evalsSinceFull;
+    std::memcpy(stmSlotBits[(size_t)dstIdx].data(), cur.branchBits,
+                sizeof(cur.branchBits));
     validMask |= (1u << dstIdx);
   } else if (bestSrc >= 0 && bestDirty <= 7) {
     const StateT &src = stmSlots[(size_t)bestSrc];
     std::array<int, 12> dirty{};
-    const int dirtyCount = collectDirty(src, dirty);
+    const int dirtyCount = collectDirty(bestSrc, dirty);
     copy_compact_state_fields<StateT, BranchElemT>(dst, src, active_experts,
                                                    activeExpertCount);
     updateFn(dst, dirty.data(), dirtyCount);
     dst.evalsSinceFull = src.evalsSinceFull + 1;
+    std::memcpy(stmSlotBits[(size_t)dstIdx].data(), cur.branchBits,
+                sizeof(cur.branchBits));
     validMask |= (1u << dstIdx);
   } else {
     rebuildFn(dst);
     dst.evalsSinceFull = 0;
+    std::memcpy(stmSlotBits[(size_t)dstIdx].data(), cur.branchBits,
+                sizeof(cur.branchBits));
     validMask |= (1u << dstIdx);
     totalRebuilds.fetch_add(1, std::memory_order_relaxed);
   }
@@ -465,8 +525,9 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
                                      kMaxF16RebuildInterval);
       MoECompactStateF16F32Acc *usedSlot =
           evaluate_compact_slots<MoECompactStateF16F32Acc, kPlySlots, float16_t>(
-              *compactSlotsF16_, compactValidMaskF16_[(size_t)stm], cur, stm,
-              ply, effectiveRebuild, active_experts, activeExpertCount,
+              *compactSlotsF16_, *compactSlotBitsF16_,
+              compactValidMaskF16_[(size_t)stm], cur, stm, ply,
+              effectiveRebuild, active_experts, activeExpertCount,
               totalRebuilds_,
               [&](MoECompactStateF16F32Acc &dst, const int *dirty, int dc) {
                 update_incremental_f16_f32acc(
@@ -499,9 +560,9 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 #endif
     MoECompactState *usedSlot =
         evaluate_compact_slots<MoECompactState, kPlySlots, float>(
-            *compactSlots_, compactValidMask_[(size_t)stm], cur, stm, ply,
-            static_cast<uint32_t>(rebuildEveryNEvals_), active_experts,
-            activeExpertCount, totalRebuilds_,
+            *compactSlots_, *compactSlotBits_, compactValidMask_[(size_t)stm],
+            cur, stm, ply, static_cast<uint32_t>(rebuildEveryNEvals_),
+            active_experts, activeExpertCount, totalRebuilds_,
             [&](MoECompactState &dst, const int *dirty, int dc) {
               update_incremental_compact(
                   sharedModel_->weights, sharedModel_->packedWeights, dst,
@@ -626,6 +687,24 @@ float EvalContextMoECache::applyEvalNormalization(float raw_eval,
     multiplier -= 0.1f;
   }
 
+  // Opposite-colored bishop endgame dampening (pure K+B+P vs K+B+P)
+  const int wBishops = board.pieces(PieceType::BISHOP, Color::WHITE).count();
+  const int bBishops = board.pieces(PieceType::BISHOP, Color::BLACK).count();
+  if (wBishops == 1 && bBishops == 1 &&
+      board.pieces(PieceType::QUEEN).empty() &&
+      board.pieces(PieceType::ROOK).empty() &&
+      board.pieces(PieceType::KNIGHT).empty()) {
+    const Square wb = board.pieces(PieceType::BISHOP, Color::WHITE).lsb();
+    const Square bb = board.pieces(PieceType::BISHOP, Color::BLACK).lsb();
+    const int wbColor =
+        (static_cast<int>(wb.file()) + static_cast<int>(wb.rank())) & 1;
+    const int bbColor =
+        (static_cast<int>(bb.file()) + static_cast<int>(bb.rank())) & 1;
+    if (wbColor != bbColor) {
+      multiplier *= 0.65f;
+    }
+  }
+
   multiplier = std::max(0.10f, multiplier);
   const float scaled = raw_eval * multiplier;
   return std::clamp(scaled, -15000.0f, 15000.0f);
@@ -642,13 +721,42 @@ int EvalContextMoECache::drawScore(const Board &board) const {
 }
 
 namespace {
-inline float computeEndgameMopup(const Board &board) {
+inline float computeEndgameMopup(const Board &board, float normEval) {
   const int wCount = board.us(Color::WHITE).count();
   const int bCount = board.us(Color::BLACK).count();
-  if (!((wCount == 1 && bCount > 1) || (bCount == 1 && wCount > 1)))
-    return 0.0f;
+  const bool bareKingMode =
+      ((wCount == 1 && bCount > 1) || (bCount == 1 && wCount > 1));
+  bool lonePawnMode = false;
+  Color winner = Color::WHITE;
+  if (bareKingMode) {
+    winner = (bCount == 1) ? Color::WHITE : Color::BLACK;
+  } else {
+    auto nonPawnMat = [&](Color c) {
+      return board.pieces(PieceType::KNIGHT, c).count() * 320 +
+             board.pieces(PieceType::BISHOP, c).count() * 330 +
+             board.pieces(PieceType::ROOK, c).count() * 500 +
+             board.pieces(PieceType::QUEEN, c).count() * 900;
+    };
+    const int wNp = nonPawnMat(Color::WHITE);
+    const int bNp = nonPawnMat(Color::BLACK);
+    const int wP = board.pieces(PieceType::PAWN, Color::WHITE).count();
+    const int bP = board.pieces(PieceType::PAWN, Color::BLACK).count();
+    if (bCount == 2 && bNp == 0 && bP == 1 && wNp >= 500) {
+      winner = Color::WHITE;
+      lonePawnMode = true;
+    } else if (wCount == 2 && wNp == 0 && wP == 1 && bNp >= 500) {
+      winner = Color::BLACK;
+      lonePawnMode = true;
+    } else {
+      return 0.0f;
+    }
+    const float winnerEval =
+        (winner == board.sideToMove()) ? normEval : -normEval;
+    if (winnerEval <= 400.0f) {
+      return 0.0f;
+    }
+  }
 
-  const Color winner = (bCount == 1) ? Color::WHITE : Color::BLACK;
   const Color loser = ~winner;
   const int winnerCount = (winner == Color::WHITE) ? wCount : bCount;
 
@@ -681,6 +789,10 @@ inline float computeEndgameMopup(const Board &board) {
     term += 80 * (7 - dmin);
   }
 
+  if (lonePawnMode) {
+    term /= 2;
+  }
+
   return static_cast<float>((winner == board.sideToMove()) ? term : -term);
 }
 } // namespace
@@ -690,7 +802,19 @@ float EvalContextMoECache::evaluate(const Board &board, int ply) {
   const float aggSign = (board.sideToMove() == rootColor_) ? 1.0f : -1.0f;
   const float raw_eval = static_cast<float>(
       wdlConverter_.convert(wdl.win, wdl.draw, wdl.loss, aggSign));
-  const float norm = applyEvalNormalization(raw_eval, board);
-  const float mopup = computeEndgameMopup(board);
+  float norm = applyEvalNormalization(raw_eval, board);
+  if (std::abs(raw_eval) > 2000.0f) {
+    auto sideMat = [&](Color c) {
+      return board.pieces(PieceType::PAWN, c).count() * 100 +
+             board.pieces(PieceType::KNIGHT, c).count() * 320 +
+             board.pieces(PieceType::BISHOP, c).count() * 330 +
+             board.pieces(PieceType::ROOK, c).count() * 500 +
+             board.pieces(PieceType::QUEEN, c).count() * 900;
+    };
+    const Color us = board.sideToMove();
+    const int matDiff = sideMat(us) - sideMat(~us);
+    norm += std::clamp(static_cast<float>(matDiff) * 0.05f, -300.0f, 300.0f);
+  }
+  const float mopup = computeEndgameMopup(board, norm);
   return std::clamp(norm + mopup, -15000.0f, 15000.0f);
 }

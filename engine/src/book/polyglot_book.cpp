@@ -42,17 +42,22 @@ PolyglotBook::~PolyglotBook() {}
 
 bool PolyglotBook::load() {
   entry_count_ = 0;
-  std::ifstream stream(book_path_, std::ios::binary | std::ios::ate);
-  if (!stream) {
+  if (stream_.is_open()) {
+    stream_.close();
+  }
+  stream_.clear();
+  stream_.open(book_path_, std::ios::binary | std::ios::ate);
+  if (!stream_) {
     std::cout << "info string Could not open book file: " << book_path_
               << std::endl;
     return false;
   }
 
-  std::streamsize size = stream.tellg();
+  std::streamsize size = stream_.tellg();
   if (size <= 0 ||
       (static_cast<uint64_t>(size) % sizeof(PolyglotEntry)) != 0) {
     std::cout << "info string Book file has invalid size." << std::endl;
+    stream_.close();
     return false;
   }
 
@@ -184,9 +189,13 @@ chess::Move PolyglotBook::probe(const chess::Board &board,
     return chess::Move::NULL_MOVE;
   }
 
-  std::ifstream stream(book_path_, std::ios::binary);
-  if (!stream) {
-    return chess::Move::NULL_MOVE;
+  if (!stream_.is_open()) {
+    stream_.open(book_path_, std::ios::binary);
+    if (!stream_) {
+      return chess::Move::NULL_MOVE;
+    }
+  } else {
+    stream_.clear();
   }
 
   uint64_t key = compute_polyglot_key(board);
@@ -197,9 +206,9 @@ chess::Move PolyglotBook::probe(const chess::Board &board,
   PolyglotEntry entry{};
   while (lo < hi) {
     const uint64_t mid = lo + (hi - lo) / 2;
-    stream.seekg(static_cast<std::streamoff>(mid * sizeof(PolyglotEntry)),
-                 std::ios::beg);
-    if (!stream.read(reinterpret_cast<char *>(&entry), sizeof(PolyglotEntry))) {
+    stream_.seekg(static_cast<std::streamoff>(mid * sizeof(PolyglotEntry)),
+                  std::ios::beg);
+    if (!stream_.read(reinterpret_cast<char *>(&entry), sizeof(PolyglotEntry))) {
       return chess::Move::NULL_MOVE;
     }
     if (bswap_64(entry.key) < key) {
@@ -213,11 +222,11 @@ chess::Move PolyglotBook::probe(const chess::Board &board,
     return chess::Move::NULL_MOVE;
   }
 
-  stream.seekg(static_cast<std::streamoff>(lo * sizeof(PolyglotEntry)),
-               std::ios::beg);
+  stream_.seekg(static_cast<std::streamoff>(lo * sizeof(PolyglotEntry)),
+                std::ios::beg);
   std::vector<PolyglotEntry> matches;
   for (uint64_t idx = lo; idx < entry_count_; ++idx) {
-    if (!stream.read(reinterpret_cast<char *>(&entry), sizeof(PolyglotEntry))) {
+    if (!stream_.read(reinterpret_cast<char *>(&entry), sizeof(PolyglotEntry))) {
       break;
     }
     if (bswap_64(entry.key) != key) {
@@ -299,4 +308,66 @@ chess::Move PolyglotBook::probe(const chess::Board &board,
 
   // Numerical fallback (should be unreachable): pick the first legal move.
   return candidates.front().move;
+}
+
+chess::Move PolyglotBook::probeBest(const chess::Board &board) const {
+  if (entry_count_ == 0) {
+    return chess::Move::NULL_MOVE;
+  }
+
+  if (!stream_.is_open()) {
+    stream_.open(book_path_, std::ios::binary);
+    if (!stream_) {
+      return chess::Move::NULL_MOVE;
+    }
+  } else {
+    stream_.clear();
+  }
+
+  const uint64_t key = compute_polyglot_key(board);
+
+  uint64_t lo = 0;
+  uint64_t hi = entry_count_;
+  PolyglotEntry entry{};
+  while (lo < hi) {
+    const uint64_t mid = lo + (hi - lo) / 2;
+    stream_.seekg(static_cast<std::streamoff>(mid * sizeof(PolyglotEntry)),
+                  std::ios::beg);
+    if (!stream_.read(reinterpret_cast<char *>(&entry), sizeof(PolyglotEntry))) {
+      return chess::Move::NULL_MOVE;
+    }
+    if (bswap_64(entry.key) < key) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  if (lo >= entry_count_) {
+    return chess::Move::NULL_MOVE;
+  }
+
+  stream_.seekg(static_cast<std::streamoff>(lo * sizeof(PolyglotEntry)),
+                std::ios::beg);
+  chess::Move bestMove = chess::Move::NULL_MOVE;
+  uint16_t bestWeight = 0;
+  for (uint64_t idx = lo; idx < entry_count_; ++idx) {
+    if (!stream_.read(reinterpret_cast<char *>(&entry), sizeof(PolyglotEntry))) {
+      break;
+    }
+    if (bswap_64(entry.key) != key) {
+      break;
+    }
+    const uint16_t w = bswap_16(entry.weight);
+    if (w <= bestWeight) {
+      continue;
+    }
+    const chess::Move move = polyglot_to_move(bswap_16(entry.move), board);
+    if (move != chess::Move::NULL_MOVE) {
+      bestWeight = w;
+      bestMove = move;
+    }
+  }
+
+  return bestMove;
 }

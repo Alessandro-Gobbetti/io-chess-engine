@@ -9,6 +9,12 @@
  */
 
 #include "chess.hpp"
+#include <mutex>
+
+inline std::mutex &uciStdoutMutex() {
+  static std::mutex mtx;
+  return mtx;
+}
 
 // Type aliases for cleaner code
 using Board = chess::Board;         ///< Alias for chess::Board

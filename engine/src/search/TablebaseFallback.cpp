@@ -89,8 +89,14 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
       }
 
       if (wdl == Tablebase::WDL::LOSS) {
-        std::cout << "info string TB: root LOSS, searching for maximum resistance"
-                  << std::endl;
+        if (shared) {
+          shared->disableTablebase.store(true, std::memory_order_relaxed);
+        }
+        {
+          std::lock_guard<std::mutex> lk(uciStdoutMutex());
+          std::cout << "info string TB: root LOSS, searching for maximum resistance"
+                    << std::endl;
+        }
         return std::nullopt;
       }
 
@@ -248,10 +254,12 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
     }
 
     // Note: DTZ does not distinguish mate speed.
-    // For promotion moves, check all 4 promotion types, keep winning ones,
-    // then use NN eval to pick the best (fastest mate).
+    // For promotion moves, prefer Queen promotion whenever it is TB-winning
+    // (avoiding noisy underpromotions when NN WDL saturates), and only fall
+    // back to NN eval across winning underpromotions if Queen does not win.
     if (wdl == Tablebase::WDL::WIN && tbMove.typeOf() == Move::PROMOTION) {
       std::vector<std::pair<Move, int>> winningPromos; // (move, eval)
+      Move queenWinMove = Move(0);
 
       const PieceType promoTypes[] = {PieceType::QUEEN, PieceType::ROOK,
                                       PieceType::BISHOP, PieceType::KNIGHT};
@@ -267,6 +275,9 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
           MoveGen::generateLegalMoves(oppMoves, testBoard);
           if (oppMoves.empty()) {
             winningPromos.push_back({promo, SearchConstants::MATE_SCORE});
+            if (pt == PieceType::QUEEN && queenWinMove == Move(0)) {
+              queenWinMove = promo;
+            }
             continue;
           }
         }
@@ -276,25 +287,46 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
 
         // If winning (opponent's view = LOSS), add to candidates
         if (promoWdl && *promoWdl == Tablebase::WDL::LOSS) {
-          // Evaluate with NN to find best
-          int eval = evalCtx.evaluate(testBoard);
-          // Negate since it's opponent's turn after our move
-          winningPromos.push_back({promo, -eval});
+          if (pt == PieceType::QUEEN && queenWinMove == Move(0)) {
+            queenWinMove = promo;
+          }
+          // Evaluate with NN as tie-breaker if Queen does not win
+          int eval = static_cast<int>(std::lround(-evalCtx.evaluate(testBoard)));
+          winningPromos.push_back({promo, eval});
         }
       }
 
-      // Pick promotion with best eval (highest = fastest mate typically)
       if (!winningPromos.empty()) {
-        auto best = std::max_element(
+        Move chosenPromo = tbMove;
+        auto mateIt = std::find_if(
             winningPromos.begin(), winningPromos.end(),
-            [](const auto &a, const auto &b) { return a.second < b.second; });
-
-        if (best->first != tbMove) {
-          std::cout << "info string TB: eval picked "
-                    << chess::uci::moveToUci(best->first) << " (eval "
-                    << best->second << ") over TB suggestion" << std::endl;
+            [](const auto &p) { return p.second == SearchConstants::MATE_SCORE; });
+        if (mateIt != winningPromos.end()) {
+          chosenPromo = mateIt->first;
+        } else if (queenWinMove != Move(0)) {
+          chosenPromo = queenWinMove;
+        } else {
+          auto best = std::max_element(
+              winningPromos.begin(), winningPromos.end(),
+              [](const auto &a, const auto &b) { return a.second < b.second; });
+          chosenPromo = best->first;
         }
-        tbMove = best->first;
+
+        if (chosenPromo != tbMove) {
+          {
+            std::lock_guard<std::mutex> lk(uciStdoutMutex());
+            std::cout << "info string TB: picked "
+                      << chess::uci::moveToUci(chosenPromo)
+                      << " over TB promotion suggestion" << std::endl;
+          }
+          tbMove = chosenPromo;
+          for (const auto &cand : allRootMoves) {
+            if (cand.move == tbMove) {
+              dtz = cand.dtz;
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -334,26 +366,43 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         }
 
         if (foundAlternative) {
-          std::cout << "info string TB: Root move "
-                    << chess::uci::moveToUci(tbMove)
-                    << " repeats; using non-repeating TB move "
-                    << chess::uci::moveToUci(bestAlt.move) << std::endl;
+          {
+            std::lock_guard<std::mutex> lk(uciStdoutMutex());
+            std::cout << "info string TB: Root move "
+                      << chess::uci::moveToUci(tbMove)
+                      << " repeats; using non-repeating TB move "
+                      << chess::uci::moveToUci(bestAlt.move) << std::endl;
+          }
           tbMove = bestAlt.move;
           wdl = bestAlt.wdl;
           dtz = bestAlt.dtz;
         } else {
-          std::cout << "info string TB: Root move "
-                    << chess::uci::moveToUci(tbMove)
-                    << " leads to repetition. Rejecting to search."
-                    << std::endl;
+          {
+            std::lock_guard<std::mutex> lk(uciStdoutMutex());
+            std::cout << "info string TB: Root move "
+                      << chess::uci::moveToUci(tbMove)
+                      << " leads to repetition. Rejecting to search."
+                      << std::endl;
+          }
+          if (filterMoves) {
+            filterMoves->clear();
+            for (const auto &cand : allRootMoves) {
+              if (cand.wdl == Tablebase::WDL::WIN) {
+                filterMoves->push_back(cand.move);
+              }
+            }
+          }
           acceptTbMove = false;
         }
       }
     }
 
     if (acceptTbMove) {
-      std::cout << "info string TB: hit at root, WDL="
-                << static_cast<int>(wdl) << " DTZ=" << dtz << std::endl;
+      {
+        std::lock_guard<std::mutex> lk(uciStdoutMutex());
+        std::cout << "info string TB: hit at root, WDL="
+                  << static_cast<int>(wdl) << " DTZ=" << dtz << std::endl;
+      }
 
       if (infoCallback) {
         std::vector<Move> pv = {tbMove};
@@ -458,9 +507,12 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         if (shared) {
           shared->disableTablebase.store(true, std::memory_order_relaxed);
         }
-        std::cout
-            << "info string TB: WDL fallback incomplete (missing child probe for zeroing move); disabling TB for this search"
-            << std::endl;
+        {
+          std::lock_guard<std::mutex> lk(uciStdoutMutex());
+          std::cout
+              << "info string TB: WDL fallback incomplete (missing child probe for zeroing move); disabling TB for this search"
+              << std::endl;
+        }
       } else {
         const Move chosenTbMove = (bestZeroingMove != Move(0))
                                       ? bestZeroingMove
@@ -469,6 +521,7 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         if (chosenTbMove != Move(0)) {
           Piece piece = root.at(chosenTbMove.from());
           if (piece == Piece::NONE || piece.color() != root.sideToMove()) {
+            std::lock_guard<std::mutex> lk(uciStdoutMutex());
             std::cout
                 << "info string CRITICAL: TB Fallback selected illegal move "
                 << chess::uci::moveToUci(chosenTbMove)
@@ -479,10 +532,13 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
             if (shared) {
               shared->tbHits.fetch_add(1, std::memory_order_relaxed);
             }
-            std::cout << "info string TB: WDL fallback found "
-                      << chess::uci::moveToUci(chosenTbMove)
-                      << ((bestZeroingMove != Move(0)) ? " (zeroing)" : "")
-                      << std::endl;
+            {
+              std::lock_guard<std::mutex> lk(uciStdoutMutex());
+              std::cout << "info string TB: WDL fallback found "
+                        << chess::uci::moveToUci(chosenTbMove)
+                        << ((bestZeroingMove != Move(0)) ? " (zeroing)" : "")
+                        << std::endl;
+            }
 
             int tbScore = Tablebase::wdlToScore(*wdl, 0);
             if (infoCallback) {
