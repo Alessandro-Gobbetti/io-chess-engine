@@ -1449,14 +1449,21 @@ int Negamax::applyCorrHist(int rawEval, const Board &board, int ply,
   uint16_t pKey = 0, npKeyW = 0, npKeyB = 0, majKey = 0, minKey = 0;
   getCorrKeys(board, ply, pKey, npKeyW, npKeyB, majKey, minKey);
 
-  int correction =
-      corrHist_->pawnCorrHist[pc][pKey].load(std::memory_order_relaxed) +
-      corrHist_->nonPawnCorrHist[pc][0][npKeyW].load(
-          std::memory_order_relaxed) +
-      corrHist_->nonPawnCorrHist[pc][1][npKeyB].load(
-          std::memory_order_relaxed) +
-      corrHist_->majorCorrHist[pc][majKey].load(std::memory_order_relaxed) +
-      corrHist_->minorCorrHist[pc][minKey].load(std::memory_order_relaxed);
+  constexpr int kPrimaryWeight = 2;
+  constexpr int kSecondaryWeight = 1;
+
+  int weightedCorr =
+      kPrimaryWeight *
+          (corrHist_->pawnCorrHist[pc][pKey].load(std::memory_order_relaxed) +
+           corrHist_->nonPawnCorrHist[pc][0][npKeyW].load(
+               std::memory_order_relaxed) +
+           corrHist_->nonPawnCorrHist[pc][1][npKeyB].load(
+               std::memory_order_relaxed)) +
+      kSecondaryWeight *
+          (corrHist_->majorCorrHist[pc][majKey].load(
+               std::memory_order_relaxed) +
+           corrHist_->minorCorrHist[pc][minKey].load(
+               std::memory_order_relaxed));
 
   if (ply >= 2 && prevMove_[ply - 1] != Move(0) &&
       prevMove_[ply - 2] != Move(0) && prevPiece_[ply - 1] != Piece::NONE &&
@@ -1465,7 +1472,8 @@ int Negamax::applyCorrHist(int rawEval, const Board &board, int ply,
     int pTo2 = prevMove_[ply - 2].to().index();
     int pPiece1 = static_cast<int>(prevPiece_[ply - 1]);
     int pTo1 = prevMove_[ply - 1].to().index();
-    correction += h_->contCorrHist_[pPiece2][pTo2][pPiece1][pTo1];
+    weightedCorr +=
+        kPrimaryWeight * h_->contCorrHist_[pPiece2][pTo2][pPiece1][pTo1];
   }
   if (ply >= 3 && prevMove_[ply - 1] != Move(0) &&
       prevMove_[ply - 3] != Move(0) && prevPiece_[ply - 1] != Piece::NONE &&
@@ -1474,17 +1482,21 @@ int Negamax::applyCorrHist(int rawEval, const Board &board, int ply,
     int pTo3 = prevMove_[ply - 3].to().index();
     int pPiece1 = static_cast<int>(prevPiece_[ply - 1]);
     int pTo1 = prevMove_[ply - 1].to().index();
-    correction += h_->contCorrHist_[pPiece3][pTo3][pPiece1][pTo1];
+    weightedCorr +=
+        kPrimaryWeight * h_->contCorrHist_[pPiece3][pTo3][pPiece1][pTo1];
   }
   if (ply >= 1 && prevMove_[ply - 1] != Move(0) && searchKeys_[ply] != 0 &&
       searchKeys_[ply - 1] != 0) {
     const uint16_t transKey = static_cast<uint16_t>(
         (searchKeys_[ply] ^ searchKeys_[ply - 1]) & 16383ULL);
-    correction +=
+    weightedCorr +=
+        kSecondaryWeight *
         corrHist_->transCorrHist[pc][transKey].load(std::memory_order_relaxed);
   }
 
-  const int cpCorr = shared_->config.corrWeight * correction / 128;
+  // Default corrWeight=10 and entry cap ±1024 => ±20 cp per primary table,
+  // ±10 cp per secondary table (±130 cp max across all 8 tables).
+  const int cpCorr = (shared_->config.corrWeight * weightedCorr) / 1024;
   if (outCorrVal)
     *outCorrVal = cpCorr;
 
@@ -2645,6 +2657,17 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     }
   }
 
+  // Clamp backed-up score to proven TB bounds when applicable
+  if (maxValue < INFINITE && bestScore >= maxValue) {
+    bestScore = maxValue;
+    ttFlag = Bound::UPPER;
+  } else if (minTbScore > -INFINITE && bestScore <= minTbScore) {
+    bestScore = minTbScore;
+    if (ttFlag == Bound::UPPER) {
+      ttFlag = Bound::LOWER;
+    }
+  }
+
   // --- Eval Correction History Update ---
   if (!singularSearch && (ply > 0 || excludedRootMoves_.empty()) &&
       staticEval != SearchConstants::INVALID_EVAL &&
@@ -2658,7 +2681,7 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
     if (bestScore > -SearchConstants::TB_WIN_IN_MAX &&
         bestScore < SearchConstants::TB_WIN_IN_MAX) {
 
-      int bonus = std::clamp((bestScore - staticEval) * depth / 8, -256, 256);
+      int bonus = std::clamp((bestScore - staticEval) * depth / 2, -256, 256);
 
       int pc = static_cast<int>(board.sideToMove());
       uint16_t npKeyW = 0, npKeyB = 0, majKey = 0, minKey = 0;
@@ -2703,17 +2726,6 @@ int Negamax::alphaBeta(Board &board, int depth, int alpha, int beta, int ply,
             (searchKeys_[ply] ^ searchKeys_[ply - 1]) & 16383ULL);
         update_atomic_corr(corrHist_->transCorrHist[pc][transKey], bonus);
       }
-    }
-  }
-
-  // Clamp backed-up score to proven TB bounds when applicable
-  if (maxValue < INFINITE && bestScore >= maxValue) {
-    bestScore = maxValue;
-    ttFlag = Bound::UPPER;
-  } else if (minTbScore > -INFINITE && bestScore <= minTbScore) {
-    bestScore = minTbScore;
-    if (ttFlag == Bound::UPPER) {
-      ttFlag = Bound::LOWER;
     }
   }
 
