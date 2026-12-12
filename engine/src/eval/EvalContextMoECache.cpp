@@ -434,7 +434,7 @@ inline StateT *evaluate_compact_slots(
          src.prevInput.chebIdx == cur.chebIdx &&
          std::memcmp(src.prevInput.bypassBits + 2, cur.bypassBits + 2,
                      10 * sizeof(uint64_t)) == 0 &&
-         std::memcmp(src.prevInput.global, cur.global, sizeof(cur.global)) ==
+         std::memcmp(src.oldGlobalV.data(), cur.global, sizeof(cur.global)) ==
              0);
     if (metaExact) {
       bool expertsReady = true;

@@ -240,7 +240,9 @@ Move UciProtocol::parseLegalUciMove(const Board &board,
 }
 
 void UciProtocol::stopSearchIfRunning() {
-  if (searchThread_.joinable()) {
+  if (searchThread_.joinable() ||
+      pondering_.load(std::memory_order_acquire) ||
+      ponderResultReady_.load(std::memory_order_acquire)) {
     handleStop();
   }
 }
@@ -593,10 +595,8 @@ void UciProtocol::handlePosition(std::istringstream &is) {
 }
 
 void UciProtocol::handleGo(std::istringstream &is) {
-  // Wait for any previous search to finish
-  if (searchThread_.joinable()) {
-    handleStop();
-  }
+  // Wait for any previous search or buffered ponder to finish
+  stopSearchIfRunning();
 
   // Initialize engine if needed (same SimpleEval-aware check as handleIsReady)
   bool needsInit =
@@ -796,15 +796,16 @@ void UciProtocol::handleGo(std::istringstream &is) {
                              std::memory_order_relaxed);
 
   // Check for book move:
-  // - Standard timed/game play: probe and immediately return book move
-  //   (skip ponder, Chess960, depth/nodes/mate/movetime/infinite/searchmoves).
+  // - Standard timed/game play (including ponder): probe book so in-book
+  //   positions never waste search time/clock.
+  // - Skip Chess960, depth/nodes/mate/movetime/infinite/searchmoves.
   // - UCI_AnalyseMode: probe books to emit candidates for book-move
   //   classification, then fall through to normal search for full evaluation.
   const bool allowBookPlay = !params.infinite && !params.hasDepth &&
                              params.movetime == 0 && params.nodes == 0 &&
                              params.mate == 0;
   const bool allowBook = options_.useBook && !options_.chess960 &&
-                         !params.ponder && params.searchMoves.empty() &&
+                         params.searchMoves.empty() &&
                          (options_.analyseMode || allowBookPlay);
   if (allowBook) {
     // Stop searching books if we have missed too many times consecutively
@@ -836,8 +837,8 @@ void UciProtocol::handleGo(std::istringstream &is) {
       if (bookMove != chess::Move::NULL_MOVE) {
         consecutiveBookMisses_ = 0; // Reset on hit
         if (!options_.analyseMode && params.multiPV <= 1) {
-          // Normal play: log book source and probe predicted reply for
-          // pondering
+          // Normal play: only emit a ponder move when the predicted reply
+          // leaves the opening book, so we don't ponder in-book positions.
           Move bookPonderMove = Move(Move::NO_MOVE);
           if (options_.ponder) {
             Board afterBook = currentBoard_;
@@ -850,8 +851,32 @@ void UciProtocol::handleGo(std::istringstream &is) {
               candPonder = book2_->probeBest(afterBook);
             }
             if (candPonder != chess::Move::NULL_MOVE) {
-              bookPonderMove = candPonder;
+              Board afterPonder = afterBook;
+              afterPonder.makeMove(candPonder);
+              chess::Move ourNextBook = chess::Move::NULL_MOVE;
+              if (book_) {
+                ourNextBook = book_->probeBest(afterPonder);
+              }
+              if (ourNextBook == chess::Move::NULL_MOVE && book2_) {
+                ourNextBook = book2_->probeBest(afterPonder);
+              }
+              if (ourNextBook == chess::Move::NULL_MOVE) {
+                bookPonderMove = candPonder;
+              }
             }
+          }
+          if (params.ponder) {
+            std::lock_guard<std::mutex> lk(ponderMutex_);
+            ponderParams_ = params;
+            ponderResultMove_ = bookMove;
+            ponderMoveRaw_.store(bookPonderMove.move(),
+                                 std::memory_order_relaxed);
+            ponderResultReady_.store(true, std::memory_order_release);
+            pondering_.store(true, std::memory_order_release);
+            writeLine("info string Book move buffered during ponder (" +
+                      bookSource + "): " +
+                      chess::uci::moveToSan(currentBoard_, bookMove));
+            return;
           }
           writeLine("info string Book move found in " + bookSource + ": " +
                     chess::uci::moveToSan(currentBoard_, bookMove));
@@ -862,7 +887,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
         // Fall through to the normal search for proper evaluation.
       } else {
         // Both books missed
-        if (!options_.analyseMode) {
+        if (!options_.analyseMode && !params.ponder) {
           consecutiveBookMisses_++;
           if (consecutiveBookMisses_ >= MAX_BOOK_MISSES) {
             writeLine("info string Book moves exhausted. Stopping book "
