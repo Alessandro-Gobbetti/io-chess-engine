@@ -141,9 +141,16 @@ else()
 
     function(enable_native_perf_flags target_name)
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+            if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+                set(_gnu_extra_opt "-fno-plt")
+            else()
+                set(_gnu_extra_opt "")
+            endif()
             target_compile_options(${target_name} PRIVATE
-                $<$<NOT:$<CONFIG:Debug>>:-O3;${NATIVE_ARCH_FLAG};-fno-math-errno;-fno-trapping-math;-fno-signed-zeros;-freciprocal-math;-ffp-contract=fast>)
-            target_link_options(${target_name} PRIVATE )
+                $<$<NOT:$<CONFIG:Debug>>:-O3;${NATIVE_ARCH_FLAG};-fno-math-errno;-fno-trapping-math;-fno-signed-zeros;-freciprocal-math;-ffp-contract=fast;-funroll-loops;-flto;${_gnu_extra_opt}>
+                $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CONFIG:Debug>>>:-fno-rtti>)
+            target_link_options(${target_name} PRIVATE
+                $<$<NOT:$<CONFIG:Debug>>:-flto>)
             if(IO_PGO_MODE STREQUAL "GENERATE")
                 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
                     target_compile_options(${target_name} PRIVATE -fprofile-instr-generate)
@@ -172,19 +179,7 @@ else()
         endif()
     endfunction()
 
-    # IPO/LTO
-    include(CheckIPOSupported)
-    check_ipo_supported(RESULT result OUTPUT output)
-    if(result)
-        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-    endif()
-
-    # Optimization flags (Native)
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast ${NATIVE_ARCH_FLAG} -fno-plt -funroll-loops -DNDEBUG")
-    else()
-        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast ${NATIVE_ARCH_FLAG} -funroll-loops -DNDEBUG")
-    endif()
+    # Full LTO and native optimization flags are applied per target in enable_native_perf_flags.
     set(CMAKE_CXX_FLAGS_DEBUG "-g -O0")
 
     # OpenMP (Optional, for non-Apple platforms)

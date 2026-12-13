@@ -19,8 +19,9 @@ using chess::Color;
 
 TimeManager::TimeControl TimeManager::detectTimeControl(int64_t baseTimeMs,
                                                         int64_t incrementMs) const {
-  // Correspondence: > 1 hour base with no/tiny increment
-  if (baseTimeMs > 3600000 && incrementMs < 5000) {
+  // Correspondence: > 24 hours base with no/tiny increment (avoids triggering
+  // on >60m Classical time controls)
+  if (baseTimeMs > 86400000LL && incrementMs < 5000) {
     return TimeControl::CORRESPONDENCE;
   }
 
@@ -234,13 +235,15 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // Correspondence game handling
   // =============================================
   if (result.control == TimeControl::CORRESPONDENCE) {
-    // Cap at reasonable time
+    // Cap at reasonable time while strictly respecting remaining clock
+    const int64_t availableTime =
+        std::max<int64_t>(1, myTime - config_.moveOverheadMs);
     constexpr int64_t MAX_CORR_TIME = 60000; // 60 seconds
-    result.softLimit = MAX_CORR_TIME / 2;
-    result.hardLimit = MAX_CORR_TIME;
+    result.hardLimit = std::min(MAX_CORR_TIME, availableTime);
+    result.softLimit = std::min(MAX_CORR_TIME / 2, result.hardLimit);
     result.emergencyHardLimit = result.hardLimit;
-    result.optimalTime = MAX_CORR_TIME * 2 / 3;
-    result.panicTime = MAX_CORR_TIME / 4;
+    result.optimalTime = std::min(MAX_CORR_TIME * 2 / 3, result.softLimit);
+    result.panicTime = std::min(MAX_CORR_TIME / 4, result.softLimit);
     return result;
   }
 
@@ -256,14 +259,23 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
                                               myInc > 0, longGameFactor);
 
   // =============================================
-  // Base time allocation (with TC-scaled sudden-death reserve)
+  // Base time allocation (multi-move overhead + TC-scaled sudden-death reserve)
   // =============================================
-  const int64_t maxReserve =
-      static_cast<int64_t>(std::lround(1200.0f * longGameFactor));
+  const int64_t netOverheadPerMove =
+      std::max<int64_t>(0, static_cast<int64_t>(config_.moveOverheadMs) - myInc);
+  const int64_t futureOverhead =
+      (params.movestogo == 1)
+          ? 0
+          : std::min<int64_t>((availableTime * 20) / 100,
+                              netOverheadPerMove *
+                                  std::min(15, std::max(0, movesRemaining - 1)));
+  const int64_t maxReserve = std::max<int64_t>(
+      400, static_cast<int64_t>(std::lround(1200.0f * longGameFactor)));
   const int64_t sdReserve = (myInc == 0 && params.movestogo == 0)
                                 ? std::min<int64_t>(maxReserve, availableTime / 12)
                                 : 0;
-  const int64_t pacedTime = std::max<int64_t>(1, availableTime - sdReserve);
+  const int64_t pacedTime =
+      std::max<int64_t>(1, availableTime - futureOverhead - sdReserve);
   int64_t baseTime = pacedTime / movesRemaining;
 
   // =============================================
@@ -321,15 +333,21 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     }
   }
 
-  const int64_t undampedOpt =
+  int64_t undampedOpt =
       static_cast<int64_t>(static_cast<float>(baseTime) * totalMultiplier) +
       incBonus;
-  const int64_t behindDampedOpt =
-      static_cast<int64_t>(static_cast<float>(undampedOpt) * behindFactor);
-  result.optimalTime = static_cast<int64_t>(
+  int64_t rawOpt = static_cast<int64_t>(
       (static_cast<float>(baseTime) * totalMultiplier * openDamp +
        static_cast<float>(incBonus) * incOpenDamp) *
       behindFactor);
+  if (params.ponderEnabled && params.movestogo == 0 &&
+      myTime > config_.panicThresholdMs) {
+    undampedOpt = (undampedOpt * 5) / 4;
+    rawOpt = (rawOpt * 5) / 4;
+  }
+  const int64_t behindDampedOpt =
+      static_cast<int64_t>(static_cast<float>(undampedOpt) * behindFactor);
+  result.optimalTime = rawOpt;
 
   // =============================================
   // Calculate limits

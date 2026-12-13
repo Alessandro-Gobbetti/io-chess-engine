@@ -29,7 +29,7 @@ struct UciOptions {
   bool useBook = true;           ///< True to use opening books.
   bool analyseMode = false;      ///< True if analyzing (disables time management).
   bool chess960 = false;         ///< True if playing Chess960 (Fischer Random).
-  bool ponder = true;            ///< True if pondering is enabled by GUI.
+  bool ponder = false;           ///< True if pondering is enabled by GUI.
   float aggression = 0.0f;       ///< Playstyle aggression modifier.
 
   // Eval normalization

@@ -367,6 +367,7 @@ inline StateT *evaluate_compact_slots(
     std::array<std::array<StateT, PlySlots>, 2> &slots,
     std::array<std::array<std::array<std::array<uint64_t, 5>, 12>, PlySlots>, 2>
         &slotBits,
+    std::array<std::array<uint32_t, PlySlots>, 2> &slotAges,
     uint32_t &validMask, const CompactFactorizedInput &cur, int stm, int ply,
     uint32_t effectiveRebuildInterval, const int *active_experts,
     int activeExpertCount, std::atomic<uint64_t> &totalRebuilds,
@@ -374,13 +375,14 @@ inline StateT *evaluate_compact_slots(
   static_assert(PlySlots <= 32, "PlySlots must fit in uint32_t bitmask");
   auto &stmSlots = slots[(size_t)stm];
   auto &stmSlotBits = slotBits[(size_t)stm];
+  auto &stmSlotAge = slotAges[(size_t)stm];
   const int dstIdx = std::clamp(ply >> 1, 0, PlySlots - 1);
   StateT &dst = stmSlots[(size_t)dstIdx];
 
-  auto isEligible = [&](const StateT &s) {
-    return s.valid &&
+  auto isEligible = [&](int sIdx) {
+    return (validMask & (1u << sIdx)) != 0u &&
            (effectiveRebuildInterval == 0 ||
-            s.evalsSinceFull < effectiveRebuildInterval);
+            stmSlotAge[(size_t)sIdx] < effectiveRebuildInterval);
   };
 
   auto countDirty = [&](int sIdx) {
@@ -393,12 +395,12 @@ inline StateT *evaluate_compact_slots(
     return cnt;
   };
 
-  const bool dstEligible = isEligible(dst);
+  const bool dstEligible = isEligible(dstIdx);
   const int dstDirty = dstEligible ? countDirty(dstIdx) : 99;
 
   int bestSrc = dstEligible ? dstIdx : -1;
   int bestDirty = dstDirty;
-  uint32_t bestAge = dstEligible ? dst.evalsSinceFull : UINT32_MAX;
+  uint32_t bestAge = dstEligible ? stmSlotAge[(size_t)dstIdx] : UINT32_MAX;
 
   if (!(dstEligible && dstDirty <= 1)) {
     uint32_t scanMask = validMask & ~(1u << dstIdx);
@@ -412,16 +414,16 @@ inline StateT *evaluate_compact_slots(
       }
 #endif
       scanMask &= (scanMask - 1u);
-      const StateT &cand = stmSlots[(size_t)sIdx];
-      if (!isEligible(cand)) {
+      const uint32_t age = stmSlotAge[(size_t)sIdx];
+      if (effectiveRebuildInterval != 0 && age >= effectiveRebuildInterval) {
         validMask &= ~(1u << sIdx);
         continue;
       }
       const int d = countDirty(sIdx);
-      if (d < bestDirty || (d == bestDirty && cand.evalsSinceFull < bestAge)) {
+      if (d < bestDirty || (d == bestDirty && age < bestAge)) {
         bestDirty = d;
         bestSrc = sIdx;
-        bestAge = cand.evalsSinceFull;
+        bestAge = age;
       }
     }
   }
@@ -434,8 +436,8 @@ inline StateT *evaluate_compact_slots(
          src.prevInput.chebIdx == cur.chebIdx &&
          std::memcmp(src.prevInput.bypassBits + 2, cur.bypassBits + 2,
                      10 * sizeof(uint64_t)) == 0 &&
-         std::memcmp(src.oldGlobalV.data(), cur.global, sizeof(cur.global)) ==
-             0);
+         std::memcmp(src.oldGlobalV.data(), cur.global,
+                     sizeof(float) * NET_GLOBALS) == 0);
     if (metaExact) {
       bool expertsReady = true;
       for (int k = 0; k < activeExpertCount; ++k) {
@@ -463,15 +465,16 @@ inline StateT *evaluate_compact_slots(
     return cnt;
   };
 
-  if (dstEligible && dstDirty <= bestDirty + 1 && dstDirty <= 8) {
+  if (dstEligible && dstDirty <= bestDirty + 1 && dstDirty <= 10) {
     std::array<int, 12> dirty{};
     const int dirtyCount = collectDirty(dstIdx, dirty);
     updateFn(dst, dirty.data(), dirtyCount);
     ++dst.evalsSinceFull;
+    stmSlotAge[(size_t)dstIdx] = dst.evalsSinceFull;
     std::memcpy(stmSlotBits[(size_t)dstIdx].data(), cur.branchBits,
                 sizeof(cur.branchBits));
     validMask |= (1u << dstIdx);
-  } else if (bestSrc >= 0 && bestDirty <= 7) {
+  } else if (bestSrc >= 0 && bestDirty <= 9) {
     const StateT &src = stmSlots[(size_t)bestSrc];
     std::array<int, 12> dirty{};
     const int dirtyCount = collectDirty(bestSrc, dirty);
@@ -479,12 +482,14 @@ inline StateT *evaluate_compact_slots(
                                                    activeExpertCount);
     updateFn(dst, dirty.data(), dirtyCount);
     dst.evalsSinceFull = src.evalsSinceFull + 1;
+    stmSlotAge[(size_t)dstIdx] = dst.evalsSinceFull;
     std::memcpy(stmSlotBits[(size_t)dstIdx].data(), cur.branchBits,
                 sizeof(cur.branchBits));
     validMask |= (1u << dstIdx);
   } else {
     rebuildFn(dst);
     dst.evalsSinceFull = 0;
+    stmSlotAge[(size_t)dstIdx] = 0;
     std::memcpy(stmSlotBits[(size_t)dstIdx].data(), cur.branchBits,
                 sizeof(cur.branchBits));
     validMask |= (1u << dstIdx);
@@ -517,7 +522,11 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 
 #if IO_CHESS_HAS_NEON_FP16
     if (useHybridFP16_ && compactSlotsF16_ && compactScratchF16_) {
+#if defined(__ARM_FEATURE_FP16_FML)
+      constexpr uint32_t kMaxF16RebuildInterval = 256u;
+#else
       constexpr uint32_t kMaxF16RebuildInterval = 64u;
+#endif
       const uint32_t effectiveRebuild =
           (rebuildEveryNEvals_ == 0)
               ? kMaxF16RebuildInterval
@@ -525,7 +534,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
                                      kMaxF16RebuildInterval);
       MoECompactStateF16F32Acc *usedSlot =
           evaluate_compact_slots<MoECompactStateF16F32Acc, kPlySlots, float16_t>(
-              *compactSlotsF16_, *compactSlotBitsF16_,
+              *compactSlotsF16_, *compactSlotBitsF16_, compactSlotAgeF16_,
               compactValidMaskF16_[(size_t)stm], cur, stm, ply,
               effectiveRebuild, active_experts, activeExpertCount,
               totalRebuilds_,
@@ -560,7 +569,8 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 #endif
     MoECompactState *usedSlot =
         evaluate_compact_slots<MoECompactState, kPlySlots, float>(
-            *compactSlots_, *compactSlotBits_, compactValidMask_[(size_t)stm],
+            *compactSlots_, *compactSlotBits_, compactSlotAge_,
+            compactValidMask_[(size_t)stm],
             cur, stm, ply, static_cast<uint32_t>(rebuildEveryNEvals_),
             active_experts, activeExpertCount, totalRebuilds_,
             [&](MoECompactState &dst, const int *dirty, int dc) {
@@ -705,7 +715,34 @@ float EvalContextMoECache::applyEvalNormalization(float raw_eval,
     }
   }
 
-  multiplier = std::max(0.10f, multiplier);
+  // Insufficient winning chances dampening in pawnless/queenless endgames
+  if (std::abs(raw_eval) > 5.0f && board.pieces(PieceType::QUEEN).empty()) {
+    const Color winner = weAreWinning ? us : ~us;
+    const Color loser = ~winner;
+    const int wP = board.pieces(PieceType::PAWN, winner).count();
+    if (wP == 0) {
+      const int wN = board.pieces(PieceType::KNIGHT, winner).count();
+      const int wB = board.pieces(PieceType::BISHOP, winner).count();
+      const int wR = board.pieces(PieceType::ROOK, winner).count();
+      const int lP = board.pieces(PieceType::PAWN, loser).count();
+      const int lN = board.pieces(PieceType::KNIGHT, loser).count();
+      const int lB = board.pieces(PieceType::BISHOP, loser).count();
+      const int lR = board.pieces(PieceType::ROOK, loser).count();
+      if (wR == 0 && wB == 0 && wN <= 2 && (lP + lN + lB + lR) == 0) {
+        multiplier *= 0.05f;
+      } else if (wR == 0 && (wN + wB) <= 1) {
+        multiplier *= 0.10f;
+      } else if (lP == 0 && wR == 1 && (wN + wB) == 0 && lR == 0 &&
+                 (lN + lB) == 1) {
+        multiplier *= 0.35f;
+      } else if (lP == 0 && wR == 1 && lR == 1 &&
+                 (wN + wB + lN + lB) == 0) {
+        multiplier *= 0.15f;
+      }
+    }
+  }
+
+  multiplier = std::max(0.05f, multiplier);
   const float scaled = raw_eval * multiplier;
   return std::clamp(scaled, -15000.0f, 15000.0f);
 }
@@ -724,9 +761,13 @@ namespace {
 inline float computeEndgameMopup(const Board &board, float normEval) {
   const int wCount = board.us(Color::WHITE).count();
   const int bCount = board.us(Color::BLACK).count();
+  if (wCount > 2 && bCount > 2) {
+    return 0.0f;
+  }
   const bool bareKingMode =
       ((wCount == 1 && bCount > 1) || (bCount == 1 && wCount > 1));
   bool lonePawnMode = false;
+  float loneScale = 1.0f;
   Color winner = Color::WHITE;
   if (bareKingMode) {
     winner = (bCount == 1) ? Color::WHITE : Color::BLACK;
@@ -752,9 +793,10 @@ inline float computeEndgameMopup(const Board &board, float normEval) {
     }
     const float winnerEval =
         (winner == board.sideToMove()) ? normEval : -normEval;
-    if (winnerEval <= 400.0f) {
+    if (winnerEval <= 350.0f) {
       return 0.0f;
     }
+    loneScale = 0.5f * std::clamp((winnerEval - 350.0f) / 300.0f, 0.0f, 1.0f);
   }
 
   const Color loser = ~winner;
@@ -790,7 +832,7 @@ inline float computeEndgameMopup(const Board &board, float normEval) {
   }
 
   if (lonePawnMode) {
-    term /= 2;
+    term = static_cast<int>(std::lround(static_cast<float>(term) * loneScale));
   }
 
   return static_cast<float>((winner == board.sideToMove()) ? term : -term);
@@ -803,7 +845,8 @@ float EvalContextMoECache::evaluate(const Board &board, int ply) {
   const float raw_eval = static_cast<float>(
       wdlConverter_.convert(wdl.win, wdl.draw, wdl.loss, aggSign));
   float norm = applyEvalNormalization(raw_eval, board);
-  if (std::abs(raw_eval) > 2000.0f) {
+  const float absRaw = std::abs(raw_eval);
+  if (absRaw > 1800.0f) {
     auto sideMat = [&](Color c) {
       return board.pieces(PieceType::PAWN, c).count() * 100 +
              board.pieces(PieceType::KNIGHT, c).count() * 320 +
@@ -813,7 +856,12 @@ float EvalContextMoECache::evaluate(const Board &board, int ply) {
     };
     const Color us = board.sideToMove();
     const int matDiff = sideMat(us) - sideMat(~us);
-    norm += std::clamp(static_cast<float>(matDiff) * 0.05f, -300.0f, 300.0f);
+    if ((raw_eval > 0.0f && matDiff > 0) ||
+        (raw_eval < 0.0f && matDiff < 0)) {
+      const float ramp = std::clamp((absRaw - 1800.0f) / 800.0f, 0.0f, 1.0f);
+      norm +=
+          ramp * std::clamp(static_cast<float>(matDiff) * 0.05f, -300.0f, 300.0f);
+    }
   }
   const float mopup = computeEndgameMopup(board, norm);
   return std::clamp(norm + mopup, -15000.0f, 15000.0f);

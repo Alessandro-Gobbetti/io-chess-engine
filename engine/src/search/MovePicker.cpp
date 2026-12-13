@@ -174,7 +174,9 @@ Move MovePicker::nextMove(const Board &board, const Negamax *search,
         if (attacker < 12 && capType < 7) {
           const int capHist =
               (*captureHist_)[attacker][move.to().index()][capType];
-          seeThreshold = -std::clamp(capHist / 18, -250, 250);
+          // Negative capture history reorders among captures without demoting
+          // equal or winning exchanges (SEE >= 0) into badCaptures_.
+          seeThreshold = std::clamp(-capHist / 18, -250, 0);
         }
       }
 
@@ -400,10 +402,19 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
 
   if (enemyAttacksPtr_ && hasEnemyAttacksPtr_) {
     if (!*hasEnemyAttacksPtr_) {
-      *enemyAttacksPtr_ = Negamax::computeEnemyAttacks(board, board.sideToMove());
+      *enemyAttacksPtr_ = Negamax::computeEnemyAttacks(
+          board, board.sideToMove(), enemyPawnAttacksPtr_);
       *hasEnemyAttacksPtr_ = true;
     }
     enemyPawnThreats_ = *enemyAttacksPtr_;
+  }
+  const uint64_t enemyPawnAtt =
+      enemyPawnAttacksPtr_
+          ? *enemyPawnAttacksPtr_
+          : Negamax::computeEnemyPawnAttacks(board, board.sideToMove());
+  auto *checkInfo = static_cast<Negamax::CheckInfo *>(checkInfoPtr_);
+  if (checkInfo && !checkInfo->initialized) {
+    checkInfo->init(board);
   }
   if (pawnKeyPtr_ && hasPawnKeyPtr_) {
     if (!*hasPawnKeyPtr_) {
@@ -449,9 +460,6 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
                                 [search->prevMove_[ply_ - 6].to().index()];
   }
 
-  const uint64_t enemyPawnAtt =
-      Negamax::computeEnemyPawnAttacks(board, board.sideToMove());
-
   for (int i = 0; i < quietCount_; ++i) {
     const Move m = quiets_[i];
     const int fromSq = m.from().index();
@@ -492,8 +500,10 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
         tacticalBonus -= 4000;
       }
     }
-    if (board.givesCheck(m) != chess::CheckType::NO_CHECK &&
-        (toThreat == 0 || search->seeGe(board, m, -80))) {
+    const bool moveChecks =
+        checkInfo ? checkInfo->givesCheck(board, m)
+                  : (board.givesCheck(m) != chess::CheckType::NO_CHECK);
+    if (moveChecks && (toThreat == 0 || search->seeGe(board, m, -80))) {
       tacticalBonus += 12000;
     }
 

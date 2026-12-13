@@ -27,10 +27,121 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
+#if defined(__APPLE__) || defined(__linux__)
+#include <pthread.h>
+#endif
 
 // Engine constant for versioning
 static constexpr const char *ENGINE_VERSION = "1.0";
+
+/**
+ * @class EngineThread
+ * @brief Thread wrapper ensuring an 8 MB stack on macOS/Linux (avoids 512 KB default stack limits).
+ */
+class EngineThread {
+private:
+#if defined(__APPLE__) || defined(__linux__)
+  pthread_t handle_{};
+  bool active_ = false;
+
+  struct TaskBase {
+    virtual ~TaskBase() = default;
+    virtual void run() = 0;
+  };
+
+  template <typename F> struct Task final : TaskBase {
+    F fn;
+    explicit Task(F &&f) : fn(std::forward<F>(f)) {}
+    void run() override { fn(); }
+  };
+
+  static void *threadEntry(void *arg) {
+    std::unique_ptr<TaskBase> task(static_cast<TaskBase *>(arg));
+    task->run();
+    return nullptr;
+  }
+
+public:
+  EngineThread() = default;
+
+  template <typename F,
+            typename = std::enable_if_t<
+                !std::is_same_v<std::decay_t<F>, EngineThread>>>
+  explicit EngineThread(F &&fn) {
+    auto *task = new Task<std::decay_t<F>>(std::forward<F>(fn));
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    constexpr size_t kStackSize = 8u * 1024u * 1024u;
+    pthread_attr_setstacksize(&attr, kStackSize);
+    const int rc =
+        pthread_create(&handle_, &attr, &EngineThread::threadEntry, task);
+    pthread_attr_destroy(&attr);
+    if (rc == 0) {
+      active_ = true;
+    } else {
+      delete task;
+      std::terminate();
+    }
+  }
+
+  ~EngineThread() {
+    if (active_) {
+      std::terminate();
+    }
+  }
+
+  EngineThread(const EngineThread &) = delete;
+  EngineThread &operator=(const EngineThread &) = delete;
+
+  EngineThread(EngineThread &&other) noexcept
+      : handle_(other.handle_), active_(other.active_) {
+    other.active_ = false;
+  }
+
+  EngineThread &operator=(EngineThread &&other) noexcept {
+    if (this != &other) {
+      if (active_) {
+        std::terminate();
+      }
+      handle_ = other.handle_;
+      active_ = other.active_;
+      other.active_ = false;
+    }
+    return *this;
+  }
+
+  bool joinable() const noexcept { return active_; }
+
+  void join() {
+    if (active_) {
+      pthread_join(handle_, nullptr);
+      active_ = false;
+    }
+  }
+#else
+  std::thread thread_;
+
+public:
+  EngineThread() = default;
+
+  template <typename F,
+            typename = std::enable_if_t<
+                !std::is_same_v<std::decay_t<F>, EngineThread>>>
+  explicit EngineThread(F &&fn) : thread_(std::forward<F>(fn)) {}
+
+  EngineThread(const EngineThread &) = delete;
+  EngineThread &operator=(const EngineThread &) = delete;
+  EngineThread(EngineThread &&) noexcept = default;
+  EngineThread &operator=(EngineThread &&) noexcept = default;
+  ~EngineThread() = default;
+
+  bool joinable() const noexcept { return thread_.joinable(); }
+  void join() { thread_.join(); }
+#endif
+};
 
 /**
  * @class UciProtocol
@@ -52,7 +163,7 @@ private:
   std::unique_ptr<PolyglotBook> book_;
 
   // Persistent Lazy SMP Helper Thread Pool and Shared Search State
-  std::vector<std::thread> helperThreads_;
+  std::vector<EngineThread> helperThreads_;
   std::mutex helperPoolMutex_;
   std::condition_variable helperWakeCv_;
   std::condition_variable helperDoneCv_;
@@ -63,19 +174,20 @@ private:
   SearchParams helperJobParams_{};
   std::vector<Negamax *> helperJobWorkers_;
   std::shared_ptr<SearchSharedData> searchData_;
-  std::shared_ptr<SharedCorrectionHistory> sharedCorrHist_;
 
   // The active search algorithm
   std::unique_ptr<ISearch> searcher_;
   std::unique_ptr<Negamax> mainSearcher_;
   std::vector<std::unique_ptr<Negamax>> helperSearchers_;
-  std::thread searchThread_;
+  EngineThread searchThread_;
   std::atomic<bool> searchRunning_{false};
   std::atomic<bool> searchMayRunForever_{false};
   std::atomic<bool> pondering_{false};
   std::atomic<bool> infiniteWaiting_{false};
   std::atomic<bool> ponderResultReady_{false};
   Move ponderResultMove_{};
+  Board ponderBoard_{};
+  bool ponderResultIsBook_ = false;
   std::atomic<uint16_t> ponderMoveRaw_{Move::NO_MOVE}; ///< Expected opponent reply (2nd move in PV)
   SearchParams ponderParams_{}; ///< Time params from go ponder for ponderhit use
   std::mutex ponderMutex_;
@@ -206,6 +318,10 @@ private:
                 const std::vector<Move> &pv, const Board &board,
                 int multiPVIndex = 0);
                 
+  /** @brief Validates a candidate ponder move after bestMove, falling back to TT. */
+  Move resolvePonderMove(const Board &rootBoard, Move bestMove,
+                         Move candidatePonder) const;
+
   /** @brief Sends the 'bestmove' UCI string to conclude a search. */
   void sendBestMove(Move move, Move ponderMove = Move(Move::NO_MOVE));
   

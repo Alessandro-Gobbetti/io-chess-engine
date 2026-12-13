@@ -54,10 +54,12 @@ private:
   int ply_;          ///< Current distance from root.
   uint64_t enemyPawnThreats_ = 0ULL; ///< Bitboard of squares attacked by enemy pieces.
   uint64_t *enemyAttacksPtr_ = nullptr;
+  uint64_t *enemyPawnAttacksPtr_ = nullptr;
   bool *hasEnemyAttacksPtr_ = nullptr;
   uint16_t pawnKey_ = 0; ///< 14-bit pawn-structure key for pawn history lookup.
   uint16_t *pawnKeyPtr_ = nullptr;
   bool *hasPawnKeyPtr_ = nullptr;
+  void *checkInfoPtr_ = nullptr; ///< Optional precomputed CheckInfo from Negamax.
 
   int nextCapture_ = 0;          ///< Index of the next capture to return.
   int nextKiller_ = 0;           ///< Index of the next killer to return.
@@ -111,9 +113,11 @@ public:
       std::array<int, MAX_MOVES> &quietHistScores,
       std::array<Move, MAX_MOVES> &badCaptures,
       int ply, int threadId = 0, Move countermove = Move(0),
-      uint64_t *enemyAttacksPtr = nullptr, bool *hasEnemyAttacksPtr = nullptr,
-      bool allMovesGenerated = true, uint16_t *pawnKeyPtr = nullptr,
-      bool *hasPawnKeyPtr = nullptr)
+      uint64_t *enemyAttacksPtr = nullptr,
+      uint64_t *enemyPawnAttacksPtr = nullptr,
+      bool *hasEnemyAttacksPtr = nullptr, bool allMovesGenerated = true,
+      uint16_t *pawnKeyPtr = nullptr, bool *hasPawnKeyPtr = nullptr,
+      void *checkInfoPtr = nullptr)
       : allMoves_(moves), allMovesGenerated_(allMovesGenerated),
         captures_(captures), captureScores_(captureScores),
         quiets_(quiets), quietScores_(quietScores),
@@ -125,9 +129,11 @@ public:
                               ? *enemyAttacksPtr
                               : 0ULL),
         enemyAttacksPtr_(enemyAttacksPtr),
+        enemyPawnAttacksPtr_(enemyPawnAttacksPtr),
         hasEnemyAttacksPtr_(hasEnemyAttacksPtr),
         pawnKey_((pawnKeyPtr && hasPawnKeyPtr && *hasPawnKeyPtr) ? *pawnKeyPtr : 0),
         pawnKeyPtr_(pawnKeyPtr), hasPawnKeyPtr_(hasPawnKeyPtr),
+        checkInfoPtr_(checkInfoPtr),
         badCaptures_(badCaptures) {
     (void)threadId;
   }

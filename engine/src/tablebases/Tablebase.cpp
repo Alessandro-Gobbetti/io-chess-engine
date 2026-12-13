@@ -2,7 +2,7 @@
  * @file Tablebase.cpp
  * @brief Syzygy Endgame Tablebase probe interface.
  *
- * Wraps the Fathom library to probe Syzygy tablebases (WDL and DTZ) for perfect 
+ * Wraps the Fathom library to probe Syzygy tablebases (WDL and DTZ) for perfect
  * play in endgames with a limited number of pieces.
  * @ingroup engine
  */
@@ -140,8 +140,7 @@ bool available(const Board &board) {
 
   const Color us = board.sideToMove();
   const Square enemyKing = board.kingSq(~us);
-  if (enemyKing == Square::underlying::NO_SQ ||
-      board.isAttacked(enemyKing, us)) {
+  if (enemyKing == Square::underlying::NO_SQ) {
     return false;
   }
 
@@ -197,12 +196,16 @@ std::optional<WDL> probeWDL(const Board &board) {
   }
 }
 
-std::optional<std::tuple<Move, WDL, int>> probeRoot(
-    const Board &board, std::vector<RootMoveResult> *allMoves) {
+std::optional<std::tuple<Move, WDL, int>>
+probeRoot(const Board &board, std::vector<RootMoveResult> *allMoves) {
   if (allMoves)
     allMoves->clear();
 
   if (!available(board))
+    return std::nullopt;
+
+  const Color us = board.sideToMove();
+  if (board.isAttacked(board.kingSq(~us), us))
     return std::nullopt;
 
   // Fathom's tb_probe_root is not thread-safe

@@ -54,6 +54,10 @@ private:
   TimeManager timeManager_;                  ///< Manages time limits and soft/hard stops.
   TimeManager::TimeAllocation timeAlloc_{};  ///< Pre-calculated time allocation constraints.
   float lastEvalCp_ = 0.0f;                  ///< Last evaluation score in centipawns (used for time decisions).
+  bool hasLastEvalCp_ = false;               ///< True once lastEvalCp_ reflects a completed timed search.
+  float prevMoveEvalCp_ = 0.0f;              ///< Previous move's completed evaluation (for cross-move fallingEval).
+  bool hasPrevMoveEval_ = false;             ///< True when prevMoveEvalCp_ is valid for fallingEval.
+  int64_t lastIterDurationMs_ = 0;           ///< Wall-clock duration of the latest completed root iteration (ms).
 
   // Iteration state tracking
   Move lastBestMove_;                ///< Best move found in the previous iterative deepening iteration.
@@ -67,7 +71,6 @@ private:
   uint64_t threadTotalNodes_ = 0;    ///< Cumulative nodes visited by this thread during the current search.
 
   std::unique_ptr<SearchHeuristics> h_; ///< Heap-allocated structure containing large arrays for search heuristics.
-  std::shared_ptr<SharedCorrectionHistory> corrHist_; ///< Shared atomic correction history across Lazy SMP threads.
 
   /**
    * @brief Computes a hash key based on the pawn structure.
@@ -154,12 +157,7 @@ public:
    */
   Negamax(IEvaluator &eval, TranspositionTable &table,
           std::shared_ptr<SearchSharedData> shared, bool isMainThread,
-          int threadId = 0,
-          std::shared_ptr<SharedCorrectionHistory> corrHist = nullptr);
-
-  void setCorrHist(std::shared_ptr<SharedCorrectionHistory> corrHist) {
-    corrHist_ = std::move(corrHist);
-  }
+          int threadId = 0);
 
   /**
    * @brief Initializes main-thread shared search state, TT generation, time
@@ -206,7 +204,10 @@ public:
    */
   float lastEvalCp() const { return lastEvalCp_; }
 
-  void setLastEvalCp(float cp) { lastEvalCp_ = cp; }
+  void setLastEvalCp(float cp) {
+    lastEvalCp_ = cp;
+    hasLastEvalCp_ = true;
+  }
 
   /**
    * @brief Returns the last completed single-PV root iteration result.
@@ -239,12 +240,22 @@ public:
    */
   bool seeGe(const Board &board, Move move, int threshold) const;
 
+  struct CheckInfo {
+    std::array<Bitboard, 6> checkSq{};
+    Bitboard discoveredCheckers{0ULL};
+    bool initialized = false;
+
+    void init(const Board &board);
+    bool givesCheck(const Board &board, Move m) const;
+  };
+
   /**
    * @brief Fast legality validator for TT/killer/countermove candidates.
    */
   static bool isLegalMove(const Board &board, Move move, bool inCheck);
   static uint64_t computeEnemyPawnAttacks(const Board &board, Color us);
-  static uint64_t computeEnemyAttacks(const Board &board, Color us);
+  static uint64_t computeEnemyAttacks(const Board &board, Color us,
+                                      uint64_t *enemyPawnAttacksOut = nullptr);
 
 private:
   /**
@@ -365,6 +376,16 @@ private:
    * @return True if the search should be terminated.
    */
   bool shouldStopIteration(int depth, int score, Move bestMove) const;
+
+  /**
+   * @brief Updates root best-move stability, score drops, and SMP helper instability counters.
+   */
+  void updateRootStability(int depth, Move newBestMove, int newScore);
+
+  /**
+   * @brief Interior draw value with +-1 cp jitter when Aggression == 0 to avoid draw-blindness.
+   */
+  int drawValue(const Board &board) const;
 
   // --- General Utilities ---
 

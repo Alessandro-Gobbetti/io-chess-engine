@@ -78,7 +78,7 @@ public:
 
     // Instability extension
     float maxInstabilityExtension = 2.0f; ///< Max extension factor.
-    int instabilityThreshold = 3;         ///< Changes before extending.
+    int instabilityThreshold = 2;         ///< Changes before extending.
 
     // Increment handling
     float incrementUsage = 0.85f;   ///< Use 85% of increment per move.

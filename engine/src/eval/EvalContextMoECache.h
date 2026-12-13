@@ -87,6 +87,8 @@ public:
     hasPrevByStm_ = {false, false};
     evalsSinceFullByStm_ = {0, 0};
     compactValidMask_ = {0, 0};
+    compactSlotAge_[0].fill(0);
+    compactSlotAge_[1].fill(0);
     if (compactSlots_) {
       for (auto &stmSlots : *compactSlots_) {
         for (auto &slot : stmSlots) {
@@ -104,6 +106,8 @@ public:
     }
 #if IO_CHESS_HAS_NEON_FP16
     compactValidMaskF16_ = {0, 0};
+    compactSlotAgeF16_[0].fill(0);
+    compactSlotAgeF16_[1].fill(0);
     if (compactSlotsF16_) {
       for (auto &stmSlots : *compactSlotsF16_) {
         for (auto &slot : stmSlots) {
@@ -126,7 +130,7 @@ private:
   float applyEvalNormalization(float rawEval, const Board &board) const;
   static constexpr uint32_t kMagicWeights = 0x32454F4D; // MOE2
   static constexpr uint32_t kVersion = 1;
-  static constexpr int kPlySlots = 32;
+  static constexpr int kPlySlots = 16;
 
   /**
    * @brief Initializes the thread-local context from the pre-loaded shared
@@ -159,6 +163,7 @@ private:
   std::unique_ptr<MoECompactScratch> compactScratch_{};
   std::unique_ptr<BranchOutputCache> branchOutputCache_{};
   std::array<uint32_t, 2> compactValidMask_{{0, 0}};
+  std::array<std::array<uint32_t, kPlySlots>, 2> compactSlotAge_{};
   bool useHybridFP16_ = (IO_CHESS_HAS_HYBRID_FP16 != 0);
 #if IO_CHESS_HAS_NEON_FP16
   std::unique_ptr<
@@ -168,6 +173,7 @@ private:
   std::unique_ptr<MoECompactScratchF16> compactScratchF16_{};
   std::unique_ptr<BranchOutputCacheF16> branchOutputCacheF16_{};
   std::array<uint32_t, 2> compactValidMaskF16_{{0, 0}};
+  std::array<std::array<uint32_t, kPlySlots>, 2> compactSlotAgeF16_{};
 #endif
 
   std::array<bool, 2> hasPrevByStm_{{false, false}};

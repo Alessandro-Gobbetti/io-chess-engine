@@ -25,38 +25,22 @@
  * threads, manage time limits, and collect statistics across the entire engine.
  */
 struct SearchSharedData {
-  std::atomic<bool> stop{
+  // Region 1: Read-mostly search control & time limits
+  alignas(64) std::atomic<bool> stop{
       false}; ///< Global flag to immediately stop all search threads.
   std::atomic<bool> disableTablebase{
       false}; ///< Disables tablebase probing (e.g., when Syzygy coverage is
               ///< incomplete).
+  std::atomic<bool> isPonder{false}; ///< True if currently in ponder mode
+                                     ///< (waiting for ponderhit or stop).
+  std::atomic<bool> isFixedMoveTime{
+      false}; ///< True when active budget comes from fixed 'go movetime'.
   int syzygyProbeDepth =
-      1; ///< Minimum search depth to probe Syzygy tablebases in-tree.
-  std::atomic<uint64_t> totalNodes{
-      0}; ///< Global node count across all threads.
-  std::atomic<int> selDepth{
-      0}; ///< Maximum selective depth reached by any thread.
-  std::atomic<uint64_t> tbHits{0}; ///< Total tablebase hits across all threads.
-  std::atomic<uint64_t> ttHits{
-      0}; ///< Total transposition table hits across all threads.
-
-  // =========================================================================
-  // LAZY SMP: Shared state for thread coordination
-  // =========================================================================
-
-  std::atomic<int> mainThreadScore{0}; ///< Main thread's current score (used by
-                                       ///< helpers for aspiration windows).
-  std::atomic<int> mainThreadDepth{0}; ///< Main thread's completed depth (used
-                                       ///< by helpers for early termination).
-  std::atomic<int> mainStableIters{
-      0}; ///< Main thread's consecutive iterations with unchanged best move.
-  std::atomic<bool> mainRootFailLow{
-      false}; ///< True while main thread is resolving an active root fail-low.
-  std::atomic<int> targetDepth{
-      0}; ///< Target search depth (set by main thread at search start).
+      1;             ///< Minimum search depth to probe Syzygy tablebases in-tree.
   int numThreads{1}; ///< Total number of active search threads.
-
-  // Time management (written by Main/UCI, read by Helpers/Search)
+  int moveOverheadMs = 20;    ///< Move overhead margin in milliseconds.
+  float initialEvalCp = 0.0f; ///< Baseline evaluation before depth 1 completes
+                              ///< (fallback for immediate ponderhit).
   std::atomic<int64_t> startTimeNs{0}; ///< Budget start time in steady_clock
                                        ///< nanoseconds (reset on ponderhit).
   std::atomic<int64_t> searchStartTimeNs{
@@ -66,32 +50,50 @@ struct SearchSharedData {
   std::atomic<int64_t> hardLimit{0}; ///< Hard time limit in milliseconds.
   std::atomic<int64_t> emergencyHardLimit{
       0}; ///< Extended hard limit (ms) allowed during an active root fail-low.
-  std::atomic<bool> isFixedMoveTime{
-      false}; ///< True when active budget comes from fixed 'go movetime'.
-  std::atomic<bool> isPonder{false}; ///< True if currently in ponder mode
-                                     ///< (waiting for ponderhit or stop).
+  std::atomic<float> longGameFactor{
+      0.0f}; ///< TC-blended long-game factor (updated on prepareSearch & ponderhit).
   std::atomic<uint64_t> maxNodes{
-      0};                     ///< Node limit across search (0 = unlimited).
-  int moveOverheadMs = 20;    ///< Move overhead margin in milliseconds.
-  float initialEvalCp = 0.0f; ///< Baseline evaluation before depth 1 completes
-                              ///< (fallback for immediate ponderhit).
+      0}; ///< Node limit across search (0 = unlimited).
+
+  // Region 2: Worker-contended atomic counters
+  alignas(64) std::atomic<uint64_t> totalNodes{
+      0}; ///< Global node count across all threads.
+  std::atomic<int> selDepth{
+      0}; ///< Maximum selective depth reached by any thread.
+  std::atomic<uint64_t> tbHits{0}; ///< Total tablebase hits across all threads.
+  std::atomic<uint64_t> ttHits{
+      0}; ///< Total transposition table hits across all threads.
+
+  // Region 3: Main-thread Lazy SMP coordination state
+  alignas(64) std::atomic<int> mainThreadScore{
+      0}; ///< Main thread's current score (used by helpers for aspiration windows).
+  std::atomic<int> mainThreadDepth{
+      0}; ///< Main thread's completed depth (used by helpers for early termination).
+  std::atomic<int> mainStableIters{
+      0}; ///< Main thread's consecutive iterations with unchanged best move.
+  std::atomic<bool> mainRootFailLow{
+      false}; ///< True while main thread is resolving an active root fail-low.
+  std::atomic<int> helperBestMoveChanges{
+      0}; ///< Sum of best-move changes across helper threads (SMP instability).
+  std::atomic<int> targetDepth{
+      0}; ///< Target search depth (set by main thread at search start).
 
   /**
    * @struct SearchConfig
    * @brief Runtime tunable parameters for the search algorithm.
    */
   struct SearchConfig {
-    int razorMarginD1 = 340;  ///< Razoring margin at depth 1.
-    int razorMarginD2 = 600;  ///< Razoring margin at depth 2.
-    int razorMarginD3 = 850;  ///< Razoring margin at depth 3.
-    int futilityMargin = 200; ///< Futility pruning margin.
+    int razorMarginD1 = 200;  ///< Razoring margin at depth 1.
+    int razorMarginD2 = 360;  ///< Razoring margin at depth 2.
+    int razorMarginD3 = 520;  ///< Razoring margin at depth 3.
+    int futilityMargin = 140; ///< Futility pruning margin.
     int reverseFutilityMargin =
-        75;                  ///< Reverse futility (static null move) margin.
+        60;                  ///< Reverse futility (static null move) margin.
     int lmpBase = 3;         ///< Late Move Pruning base threshold.
     int lmrThreshold = 2;    ///< Late Move Reduction threshold.
     int nullMoveR = 4;       ///< Null Move Pruning depth reduction factor.
-    int deltaMargin = 200;   ///< Delta pruning margin.
-    int singularMargin = 50; ///< Singular extension margin.
+    int deltaMargin = 160;   ///< Delta pruning margin.
+    int singularMargin = 40; ///< Singular extension margin.
     int singularMinDepth =
         6; ///< Minimum depth required for singular extensions.
     int corrWeight =
@@ -173,6 +175,8 @@ struct SearchParams {
       false;           ///< True if search should run until explicitly stopped.
   bool ponder = false; ///< True if thinking during the opponent's time (wait
                        ///< for ponderhit/stop).
+  bool ponderEnabled =
+      false; ///< True when UCI Ponder option is enabled (pre-funds optimal time).
   int multiPV = 1; ///< Number of principal variations to search (1 = normal, >1
                    ///< = analysis mode).
 

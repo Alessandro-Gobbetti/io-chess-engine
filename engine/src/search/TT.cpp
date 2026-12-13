@@ -2,8 +2,9 @@
  * @file TT.cpp
  * @brief Transposition Table (TT) implementation.
  *
- * A lock-less, aging-based hash table that caches previously evaluated positions
- * to dramatically reduce the search tree size. Includes methods for saving, probing, and prefetching.
+ * A lock-less, aging-based hash table that caches previously evaluated
+ * positions to dramatically reduce the search tree size. Includes methods for
+ * saving, probing, and prefetching.
  * @ingroup engine
  */
 #include "TT.h"
@@ -20,8 +21,8 @@
 #endif
 
 namespace {
-constexpr std::array<char, 8> kTTFileMagic = {'I', 'O', 'T', 'T', 'F', 'U',
-                                               'L', 'L'};
+constexpr std::array<char, 8> kTTFileMagic = {'I', 'O', 'T', 'T',
+                                              'F', 'U', 'L', 'L'};
 constexpr uint32_t kTTFileVersion = 2;
 
 struct TTFileHeader {
@@ -37,8 +38,7 @@ struct TTDiskCluster {
   uint64_t entrySignature[3];
   uint64_t evalSlots[2];
 };
-static_assert(sizeof(TTDiskCluster) == 64,
-              "TTDiskCluster must stay 64 bytes");
+static_assert(sizeof(TTDiskCluster) == 64, "TTDiskCluster must stay 64 bytes");
 } // namespace
 
 TranspositionTable::~TranspositionTable() {
@@ -187,8 +187,7 @@ bool TranspositionTable::probe(uint64_t key, int depth, int &score,
 bool TranspositionTable::probeWithEval(uint64_t key, int depth, int &score,
                                        Move &bestMove, int &entryDepth,
                                        Bound &entryBound, bool wantEval,
-                                       int16_t &staticEval,
-                                       bool &hasStaticEval,
+                                       int16_t &staticEval, bool &hasStaticEval,
                                        bool *outTtPv) const {
   hasStaticEval = false;
   if (outTtPv)
@@ -361,13 +360,11 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
   if (disableTT_.load(std::memory_order_relaxed) || !table_)
     return;
 
-  Bound baseNewBound =
-      static_cast<Bound>(static_cast<uint8_t>(bound) & 0x3);
-  Bound packedBound = ttPv
-                          ? static_cast<Bound>(
-                                static_cast<uint8_t>(baseNewBound) |
+  Bound baseNewBound = static_cast<Bound>(static_cast<uint8_t>(bound) & 0x3);
+  Bound packedBound =
+      ttPv ? static_cast<Bound>(static_cast<uint8_t>(baseNewBound) |
                                 static_cast<uint8_t>(Bound::PV_MASK))
-                          : baseNewBound;
+           : baseNewBound;
 
   Cluster &cluster = table_[index(key)];
   TTEntry *replaceTarget = &cluster.entries[0];
@@ -388,29 +385,27 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
       const bool oldPv = (static_cast<uint8_t>(oldBoundRaw) &
                           static_cast<uint8_t>(Bound::PV_MASK)) != 0;
       if (oldPv) {
-        packedBound = static_cast<Bound>(
-            static_cast<uint8_t>(packedBound) |
-            static_cast<uint8_t>(Bound::PV_MASK));
+        packedBound = static_cast<Bound>(static_cast<uint8_t>(packedBound) |
+                                         static_cast<uint8_t>(Bound::PV_MASK));
       }
       const bool sameGen = (ageDiff(oldAge) == 0);
       const bool protectDeep =
           sameGen &&
           ((depth == 0 && static_cast<int>(oldDepth) > 0) ||
-           (newBound != Bound::EXACT &&
-            (depth < static_cast<int>(oldDepth) ||
-             (depth == static_cast<int>(oldDepth) && oldBound == Bound::EXACT))) ||
-           (newBound == Bound::EXACT && depth + 3 < static_cast<int>(oldDepth)));
+           (newBound != Bound::EXACT && depth + 2 * static_cast<int>(ttPv) <=
+                                            static_cast<int>(oldDepth) - 4));
       if (protectDeep) {
-        if ((TTEntry::getMove(d) == 0 && bestMove.move() != 0) ||
+        const uint16_t oldMove = TTEntry::getMove(d);
+        const uint16_t newMove = static_cast<uint16_t>(bestMove.move());
+        if ((newMove != 0 &&
+             (oldMove == 0 || (depth > 0 && newMove != oldMove))) ||
             (ttPv && !oldPv)) {
-          uint16_t keepMove = TTEntry::getMove(d);
-          if (keepMove == 0)
-            keepMove = static_cast<uint16_t>(bestMove.move());
-          Bound keepBound = ttPv
-                                ? static_cast<Bound>(
-                                      static_cast<uint8_t>(oldBoundRaw) |
-                                      static_cast<uint8_t>(Bound::PV_MASK))
-                                : oldBoundRaw;
+          uint16_t keepMove =
+              (newMove != 0 && (oldMove == 0 || depth > 0)) ? newMove : oldMove;
+          Bound keepBound =
+              ttPv ? static_cast<Bound>(static_cast<uint8_t>(oldBoundRaw) |
+                                        static_cast<uint8_t>(Bound::PV_MASK))
+                   : oldBoundRaw;
           cluster.entries[i].save(key, TTEntry::getScore(d),
                                   TTEntry::getStaticEval(d), oldDepth,
                                   keepBound, keepMove, oldAge);
@@ -436,7 +431,8 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
       break;
     }
 
-    // Calculate replaceability score: prefer empty slots, then shallow/stale entries
+    // Calculate replaceability score: prefer empty slots, then shallow/stale
+    // entries
     d = __atomic_load_n(&cluster.entries[i].data, __ATOMIC_RELAXED);
     Bound storedBound = TTEntry::getBound(d);
     Bound storedBoundBase =
@@ -449,8 +445,8 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
       uint8_t entryDepth = TTEntry::getDepth(d);
 
       int ageDelta = ageDiff(entryAge);
-      priority =
-          static_cast<int>(entryDepth) - (ageDelta * 4); // Stale = lower priority
+      priority = static_cast<int>(entryDepth) -
+                 (ageDelta * 8); // Stale = lower priority
 
       // Bonus for EXACT entries (more valuable)
       if (storedBoundBase == Bound::EXACT)
@@ -475,10 +471,15 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
   // Store the entry
   // Clamp score and staticEval to int16_t range to prevent overflow
   // but preserve INVALID_EVAL (32001) since it acts as a sentinel.
-  int16_t clampedScore = static_cast<int16_t>(score == SearchConstants::INVALID_EVAL ? score : std::clamp(score, -32000, 32000));
-  int16_t clampedEval = static_cast<int16_t>(staticEval == SearchConstants::INVALID_EVAL ? staticEval : std::clamp(staticEval, -32000, 32000));
-  replaceTarget->save(key, clampedScore,
-                      clampedEval,
+  int16_t clampedScore =
+      static_cast<int16_t>(score == SearchConstants::INVALID_EVAL
+                               ? score
+                               : std::clamp(score, -32000, 32000));
+  int16_t clampedEval =
+      static_cast<int16_t>(staticEval == SearchConstants::INVALID_EVAL
+                               ? staticEval
+                               : std::clamp(staticEval, -32000, 32000));
+  replaceTarget->save(key, clampedScore, clampedEval,
                       static_cast<uint8_t>(std::max(0, depth)), packedBound,
                       static_cast<uint16_t>(bestMove.move()),
                       currentAge_.load(std::memory_order_relaxed));
@@ -601,9 +602,10 @@ bool TranspositionTable::loadFullFromFile(const std::string &filename) {
     return false;
   }
   if (header.clusterCount != static_cast<uint64_t>(clusterCount_)) {
-    std::cerr << "info string TT load failed: hash size mismatch (file clusters="
-              << header.clusterCount << ", engine clusters=" << clusterCount_
-              << ")" << std::endl;
+    std::cerr
+        << "info string TT load failed: hash size mismatch (file clusters="
+        << header.clusterCount << ", engine clusters=" << clusterCount_ << ")"
+        << std::endl;
     return false;
   }
 
