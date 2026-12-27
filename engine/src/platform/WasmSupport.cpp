@@ -29,12 +29,12 @@ bool waitForStdin() {
   // signal new data via notify_stdin() instead of polling.
   std::cin.clear();
   clearerr(stdin);
-  // Wait on futex until JS signals data is available.
-  // Timeout after 5s as a safety net (e.g. if notify missed).
-  while (__atomic_load_n(&g_stdinReady, __ATOMIC_SEQ_CST) == 0) {
+  // Wait once on futex until JS signals data is available (or 5s safety
+  // timeout expires so caller can retry std::getline if a notify was missed).
+  if (__atomic_exchange_n(&g_stdinReady, 0, __ATOMIC_SEQ_CST) == 0) {
     emscripten_futex_wait(&g_stdinReady, 0, 5000.0);
+    __atomic_store_n(&g_stdinReady, 0, __ATOMIC_SEQ_CST);
   }
-  __atomic_store_n(&g_stdinReady, 0, __ATOMIC_SEQ_CST);
   return true;
 }
 } // namespace platform

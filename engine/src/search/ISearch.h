@@ -171,6 +171,7 @@ struct SearchParams {
   uint64_t nodes = 0;    ///< Node limit (0 = unlimited).
   int mate = 0;          ///< Search for mate in N moves (0 = disabled).
   int64_t movetime = 0;  ///< Fixed time per move in ms.
+  bool hasMovetime = false; ///< True if 'movetime' was explicitly specified.
   bool infinite =
       false;           ///< True if search should run until explicitly stopped.
   bool ponder = false; ///< True if thinking during the opponent's time (wait

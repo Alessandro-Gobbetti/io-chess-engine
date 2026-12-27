@@ -2540,14 +2540,18 @@ static inline void run_expert_head_simd(const float *HOT_RESTRICT hacc,
     wdl_prob[o] = std::exp(wdl_logits[o] - mx);
     s += wdl_prob[o];
   }
-  if (s > 1e-20f) {
+  if (std::isfinite(s) && s > 1e-20f) {
     const float inv = 1.0f / s;
     for (float &p : wdl_prob)
       p *= inv;
+    out_wdl[0] = wdl_prob[0];
+    out_wdl[1] = wdl_prob[1];
+    out_wdl[2] = wdl_prob[2];
+  } else {
+    out_wdl[0] = 0.25f;
+    out_wdl[1] = 0.50f;
+    out_wdl[2] = 0.25f;
   }
-  out_wdl[0] = wdl_prob[0];
-  out_wdl[1] = wdl_prob[1];
-  out_wdl[2] = wdl_prob[2];
 }
 
 // Rebuilds Flat-mode expert pre-accumulators and collects non-zero ReLU
@@ -3425,6 +3429,8 @@ struct PackedCompactWeights {
   alignas(64) std::array<
       std::array<float, (size_t)NET_MIXER_OUT * NET_EXPERT_BOTTLENECK>,
       NET_EXPERTS> exWConvT{}; // [e][nf][ebo]
+  alignas(64) std::array<float, (size_t)NET_GLOBALS *
+                                    NET_MIXER_OUT> globalWT{}; // [nGlobals][nf]
 
   void build(const SharedMoEWeights &w) {
     constexpr int nf = NET_MIXER_OUT;
@@ -3456,6 +3462,12 @@ struct PackedCompactWeights {
           exWConvT[(size_t)e][(size_t)ic * ebo + bo] =
               w.experts[(size_t)e].wConv[(size_t)bo * nf + ic];
         }
+      }
+    }
+    for (int i = 0; i < NET_GLOBALS; ++i) {
+      for (int oc = 0; oc < nf; ++oc) {
+        globalWT[(size_t)i * nf + oc] =
+            w.globalW[(size_t)oc * NET_GLOBALS + i];
       }
     }
   }
@@ -3513,8 +3525,7 @@ struct alignas(64) MoECompactScratch {
   alignas(64) std::array<float, (size_t)5 * 64> branchPlanes{};
   alignas(64) std::array<float, (size_t)NET_BRANCH_DIM * 64> t0{};
   alignas(64) std::array<float, (size_t)NET_BRANCH_DIM * 64> t1{};
-  alignas(64) std::array<std::array<float, (size_t)NET_BRANCH_DIM * 64>,
-                         12> newBranches{};
+  alignas(64) std::array<float, (size_t)NET_BRANCH_DIM * 64> newBranch{};
   alignas(
       64) std::array<float, (size_t)12 * NET_BRANCH_DIM * 64> branchDeltas{};
   alignas(64) std::array<float, (size_t)NET_BYPASS * 64> bypassPlanes{};
@@ -3591,8 +3602,8 @@ struct alignas(64) BranchOutputCache {
     return nullptr;
   }
 
-  inline void store(int branchIdx, const uint64_t branchBits[5], int ic,
-                    uint64_t hash, const float *out) {
+  inline float *allocate_slot(int branchIdx, const uint64_t branchBits[5],
+                              int ic, uint64_t hash) {
     BranchSet &set = branches[(size_t)branchIdx][(size_t)(hash & (kSets - 1))];
     int targetWay = -1;
     for (int w = 0; w < kWays; ++w) {
@@ -3611,9 +3622,14 @@ struct alignas(64) BranchOutputCache {
       slot.bits[c] = branchBits[c];
     for (int c = ic; c < 5; ++c)
       slot.bits[c] = 0ULL;
-    std::memcpy(slot.out.data(), out,
-                (size_t)NET_BRANCH_DIM * 64 * sizeof(float));
     slot.valid = 1;
+    return slot.out.data();
+  }
+
+  inline void store(int branchIdx, const uint64_t branchBits[5], int ic,
+                    uint64_t hash, const float *out) {
+    float *dst = allocate_slot(branchIdx, branchBits, ic, hash);
+    std::memcpy(dst, out, (size_t)NET_BRANCH_DIM * 64 * sizeof(float));
   }
 };
 
@@ -3664,6 +3680,111 @@ static inline void compute_global_projs(const SharedMoEWeights &shared,
       s += w[i] * g[i];
     outGproj[oc] = s;
   }
+}
+
+static inline void compute_global_projs_simd(const float *HOT_RESTRICT globalB,
+                                             const float *HOT_RESTRICT globalWT,
+                                             const float *HOT_RESTRICT g,
+                                             float *HOT_RESTRICT outGproj) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+  float32x4_t a0 = vld1q_f32(&globalB[0]);
+  float32x4_t a1 = vld1q_f32(&globalB[4]);
+  float32x4_t a2 = vld1q_f32(&globalB[8]);
+  float32x4_t a3 = vld1q_f32(&globalB[12]);
+  float32x4_t a4 = vld1q_f32(&globalB[16]);
+  float32x4_t a5 = vld1q_f32(&globalB[20]);
+  float32x4_t a6 = vld1q_f32(&globalB[24]);
+  float32x4_t a7 = vld1q_f32(&globalB[28]);
+  float32x4_t a8 = vld1q_f32(&globalB[32]);
+  float32x4_t a9 = vld1q_f32(&globalB[36]);
+  float32x4_t a10 = vld1q_f32(&globalB[40]);
+  float32x4_t a11 = vld1q_f32(&globalB[44]);
+  float32x4_t a12 = vld1q_f32(&globalB[48]);
+  float32x4_t a13 = vld1q_f32(&globalB[52]);
+  float32x4_t a14 = vld1q_f32(&globalB[56]);
+  float32x4_t a15 = vld1q_f32(&globalB[60]);
+  for (int i = 0; i < NET_GLOBALS; ++i) {
+    const float gv = g[i];
+    if (gv == 0.0f)
+      continue;
+    const float *w = &globalWT[(size_t)i * NET_MIXER_OUT];
+    a0 = vfmaq_n_f32(a0, vld1q_f32(w + 0), gv);
+    a1 = vfmaq_n_f32(a1, vld1q_f32(w + 4), gv);
+    a2 = vfmaq_n_f32(a2, vld1q_f32(w + 8), gv);
+    a3 = vfmaq_n_f32(a3, vld1q_f32(w + 12), gv);
+    a4 = vfmaq_n_f32(a4, vld1q_f32(w + 16), gv);
+    a5 = vfmaq_n_f32(a5, vld1q_f32(w + 20), gv);
+    a6 = vfmaq_n_f32(a6, vld1q_f32(w + 24), gv);
+    a7 = vfmaq_n_f32(a7, vld1q_f32(w + 28), gv);
+    a8 = vfmaq_n_f32(a8, vld1q_f32(w + 32), gv);
+    a9 = vfmaq_n_f32(a9, vld1q_f32(w + 36), gv);
+    a10 = vfmaq_n_f32(a10, vld1q_f32(w + 40), gv);
+    a11 = vfmaq_n_f32(a11, vld1q_f32(w + 44), gv);
+    a12 = vfmaq_n_f32(a12, vld1q_f32(w + 48), gv);
+    a13 = vfmaq_n_f32(a13, vld1q_f32(w + 52), gv);
+    a14 = vfmaq_n_f32(a14, vld1q_f32(w + 56), gv);
+    a15 = vfmaq_n_f32(a15, vld1q_f32(w + 60), gv);
+  }
+  vst1q_f32(&outGproj[0], a0);
+  vst1q_f32(&outGproj[4], a1);
+  vst1q_f32(&outGproj[8], a2);
+  vst1q_f32(&outGproj[12], a3);
+  vst1q_f32(&outGproj[16], a4);
+  vst1q_f32(&outGproj[20], a5);
+  vst1q_f32(&outGproj[24], a6);
+  vst1q_f32(&outGproj[28], a7);
+  vst1q_f32(&outGproj[32], a8);
+  vst1q_f32(&outGproj[36], a9);
+  vst1q_f32(&outGproj[40], a10);
+  vst1q_f32(&outGproj[44], a11);
+  vst1q_f32(&outGproj[48], a12);
+  vst1q_f32(&outGproj[52], a13);
+  vst1q_f32(&outGproj[56], a14);
+  vst1q_f32(&outGproj[60], a15);
+#elif defined(__AVX2__)
+  __m256 a0 = _mm256_load_ps(&globalB[0]);
+  __m256 a1 = _mm256_load_ps(&globalB[8]);
+  __m256 a2 = _mm256_load_ps(&globalB[16]);
+  __m256 a3 = _mm256_load_ps(&globalB[24]);
+  __m256 a4 = _mm256_load_ps(&globalB[32]);
+  __m256 a5 = _mm256_load_ps(&globalB[40]);
+  __m256 a6 = _mm256_load_ps(&globalB[48]);
+  __m256 a7 = _mm256_load_ps(&globalB[56]);
+  for (int i = 0; i < NET_GLOBALS; ++i) {
+    const float gv = g[i];
+    if (gv == 0.0f)
+      continue;
+    const __m256 vg = _mm256_set1_ps(gv);
+    const float *w = &globalWT[(size_t)i * NET_MIXER_OUT];
+    a0 = avx2_fmadd_ps(_mm256_load_ps(w + 0), vg, a0);
+    a1 = avx2_fmadd_ps(_mm256_load_ps(w + 8), vg, a1);
+    a2 = avx2_fmadd_ps(_mm256_load_ps(w + 16), vg, a2);
+    a3 = avx2_fmadd_ps(_mm256_load_ps(w + 24), vg, a3);
+    a4 = avx2_fmadd_ps(_mm256_load_ps(w + 32), vg, a4);
+    a5 = avx2_fmadd_ps(_mm256_load_ps(w + 40), vg, a5);
+    a6 = avx2_fmadd_ps(_mm256_load_ps(w + 48), vg, a6);
+    a7 = avx2_fmadd_ps(_mm256_load_ps(w + 56), vg, a7);
+  }
+  _mm256_store_ps(&outGproj[0], a0);
+  _mm256_store_ps(&outGproj[8], a1);
+  _mm256_store_ps(&outGproj[16], a2);
+  _mm256_store_ps(&outGproj[24], a3);
+  _mm256_store_ps(&outGproj[32], a4);
+  _mm256_store_ps(&outGproj[40], a5);
+  _mm256_store_ps(&outGproj[48], a6);
+  _mm256_store_ps(&outGproj[56], a7);
+#else
+  std::memcpy(outGproj, globalB, sizeof(float) * NET_MIXER_OUT);
+  for (int i = 0; i < NET_GLOBALS; ++i) {
+    const float gv = g[i];
+    if (gv == 0.0f)
+      continue;
+    const float *w = &globalWT[(size_t)i * NET_MIXER_OUT];
+    FORCE_VECTORIZE
+    for (int oc = 0; oc < NET_MIXER_OUT; ++oc)
+      outGproj[oc] += w[oc] * gv;
+  }
+#endif
 }
 
 static inline void
@@ -3795,7 +3916,8 @@ full_rebuild_compact(const SharedMoEWeights &shared,
     }
   }
 
-  compute_global_projs(shared, inp.global, st.oldGproj.data());
+  compute_global_projs_simd(shared.globalB.data(), packed.globalWT.data(),
+                            inp.global, st.oldGproj.data());
   std::memcpy(st.oldGlobalV.data(), inp.global, sizeof(float) * NET_GLOBALS);
 
   mixer_full_accum_relu_simd(shared.mixerB.data(), st.oldGproj.data(), planes,
@@ -3883,15 +4005,14 @@ static inline void update_incremental_compact(
           BranchOutputCache::hash_branch_bits(cur.branchBits[b], ic);
       newB = branchCache->lookup(b, cur.branchBits[b], ic, h);
       if (!newB) {
-        float *scratchB = sc.newBranches[(size_t)i].data();
+        float *slotOut = branchCache->allocate_slot(b, cur.branchBits[b], ic, h);
         branch_forward_compact(shared.branches[(size_t)b], cur.branchBits[b],
-                               sc.branchPlanes.data(), scratchB, sc.t0.data(),
+                               sc.branchPlanes.data(), slotOut, sc.t0.data(),
                                sc.t1.data());
-        branchCache->store(b, cur.branchBits[b], ic, h, scratchB);
-        newB = scratchB;
+        newB = slotOut;
       }
     } else {
-      float *scratchB = sc.newBranches[(size_t)i].data();
+      float *scratchB = sc.newBranch.data();
       branch_forward_compact(shared.branches[(size_t)b], cur.branchBits[b],
                              sc.branchPlanes.data(), scratchB, sc.t0.data(),
                              sc.t1.data());
@@ -4047,7 +4168,8 @@ static inline void update_incremental_compact(
   const bool rawGlobalsMatch = (std::memcmp(cur.global, st.oldGlobalV.data(),
                                             sizeof(float) * NET_GLOBALS) == 0);
   if (!rawGlobalsMatch) {
-    compute_global_projs(shared, cur.global, sc.newGproj.data());
+    compute_global_projs_simd(shared.globalB.data(), packed.globalWT.data(),
+                              cur.global, sc.newGproj.data());
   }
 
   uint64_t dirty_oc_mask = 0ULL;
@@ -4249,6 +4371,8 @@ struct PackedWeightsF16 {
   alignas(64) std::array<std::array<float16_t, (size_t)65 * 64>,
                          2> kingDistF16{}; // index 64 is zero plane for missing
                                            // king fallback
+  alignas(64) std::array<float, (size_t)NET_GLOBALS *
+                                    NET_MIXER_OUT> globalWT{}; // [nGlobals][nf]
 
   struct ExpertF16 {
     alignas(64) std::array<float16_t, (size_t)nf * ebo> wConvT{};
@@ -4317,6 +4441,7 @@ struct PackedWeightsF16 {
       cvt_arr(se.wConv.data(), de.wConv.data(), de.wConv.size());
       cvt_arr(se.wHT.data(), de.wHT.data(), de.wHT.size());
     }
+    globalWT = packed.globalWT;
   }
 };
 
@@ -4345,8 +4470,7 @@ struct alignas(64) MoECompactScratchF16 {
   alignas(64) std::array<float16_t, (size_t)5 * 64> f16BranchPlanes{};
   alignas(64) std::array<float16_t, (size_t)NET_BRANCH_DIM * 64> f16T0{};
   alignas(64) std::array<float16_t, (size_t)NET_BRANCH_DIM * 64> f16T1{};
-  alignas(64) std::array<std::array<float16_t, (size_t)NET_BRANCH_DIM * 64>,
-                         12> newBranches{};
+  alignas(64) std::array<float16_t, (size_t)NET_BRANCH_DIM * 64> newBranch{};
   alignas(64)
       std::array<float16_t, (size_t)12 * NET_BRANCH_DIM * 64> branchDeltas{};
   alignas(64) std::array<float16_t, (size_t)NET_BYPASS * 64> bypassPlanes{};
@@ -4357,7 +4481,7 @@ struct alignas(64) MoECompactScratchF16 {
 };
 
 struct alignas(64) BranchOutputCacheF16 {
-  static constexpr int kSets = 32;
+  static constexpr int kSets = 64;
   static constexpr int kWays = 2;
   struct alignas(64) Slot {
     uint64_t hash = 0;
@@ -4403,8 +4527,8 @@ struct alignas(64) BranchOutputCacheF16 {
     return nullptr;
   }
 
-  inline void store(int branchIdx, const uint64_t branchBits[5], int ic,
-                    uint64_t hash, const float16_t *out) {
+  inline float16_t *allocate_slot(int branchIdx, const uint64_t branchBits[5],
+                                  int ic, uint64_t hash) {
     BranchSet &set = branches[(size_t)branchIdx][(size_t)(hash & (kSets - 1))];
     int targetWay = -1;
     for (int w = 0; w < kWays; ++w) {
@@ -4423,9 +4547,14 @@ struct alignas(64) BranchOutputCacheF16 {
       slot.bits[c] = branchBits[c];
     for (int c = ic; c < 5; ++c)
       slot.bits[c] = 0ULL;
-    std::memcpy(slot.out.data(), out,
-                (size_t)NET_BRANCH_DIM * 64 * sizeof(float16_t));
     slot.valid = 1;
+    return slot.out.data();
+  }
+
+  inline void store(int branchIdx, const uint64_t branchBits[5], int ic,
+                    uint64_t hash, const float16_t *out) {
+    float16_t *dst = allocate_slot(branchIdx, branchBits, ic, hash);
+    std::memcpy(dst, out, (size_t)NET_BRANCH_DIM * 64 * sizeof(float16_t));
   }
 };
 
@@ -4665,206 +4794,221 @@ static inline void branch_forward_f16(const F16Branch &f16br,
                         outF16);
 }
 
-static inline void mixer_accum_planes_quad_f16_to_f32_simd(
+static inline void mixer_accum_planes_half_f16_to_f32_simd(
     float *HOT_RESTRICT mixerLinearAccum, const float16_t *const *planes,
-    const float16_t *const *wRows, const uint8_t *planeQuadMasks, int numPlanes,
+    const float16_t *const *wRows, const uint8_t *planeHalfMasks, int numPlanes,
     int nf) {
   const float16x8_t vzero16 = vdupq_n_f16(static_cast<float16_t>(0.0f));
-  const float16_t *qPlanes[12 * NET_BRANCH_DIM + NET_BYPASS];
-  const float16_t *qWRows[12 * NET_BRANCH_DIM + NET_BYPASS];
+  const float16_t *hPlanes[12 * NET_BRANCH_DIM + NET_BYPASS];
+  const float16_t *hWRows[12 * NET_BRANCH_DIM + NET_BYPASS];
+  alignas(64) float16_t tile[4][32];
 
-  for (int q = 0; q < 4; ++q) {
-    const int sq0 = q * 16;
-    const uint8_t qBit = static_cast<uint8_t>(1u << q);
-    int qCount = 0;
+  for (int h = 0; h < 2; ++h) {
+    const int sq0 = h * 32;
+    const uint8_t hBit = static_cast<uint8_t>(1u << h);
+    int hCount = 0;
     for (int p = 0; p < numPlanes; ++p) {
-      if (planeQuadMasks[p] & qBit) {
-        qPlanes[qCount] = planes[p] + sq0;
-        qWRows[qCount] = wRows[p];
-        ++qCount;
+      if (planeHalfMasks[p] & hBit) {
+        hPlanes[hCount] = planes[p] + sq0;
+        hWRows[hCount] = wRows[p];
+        ++hCount;
       }
     }
-    if (qCount == 0)
+    if (hCount == 0)
       continue;
 
-    for (int oc = 0; oc < nf; oc += 8) {
-      float16x8_t d00 = vzero16, d01 = vzero16, d10 = vzero16, d11 = vzero16;
-      float16x8_t d20 = vzero16, d21 = vzero16, d30 = vzero16, d31 = vzero16;
-      float16x8_t d40 = vzero16, d41 = vzero16, d50 = vzero16, d51 = vzero16;
-      float16x8_t d60 = vzero16, d61 = vzero16, d70 = vzero16, d71 = vzero16;
+    // 32 squares (4 float16x8_t) x 4 output channels: keeps a single float16x4_t
+    // weight register in v0..v15 (AArch64 FMLA-by-element constraint) and writes
+    // full 128B cache lines per channel, decoupled via tile[4][32] to prevent spills.
+    for (int oc = 0; oc < nf; oc += 4) {
+      float16x8_t d00 = vzero16, d01 = vzero16, d02 = vzero16, d03 = vzero16;
+      float16x8_t d10 = vzero16, d11 = vzero16, d12 = vzero16, d13 = vzero16;
+      float16x8_t d20 = vzero16, d21 = vzero16, d22 = vzero16, d23 = vzero16;
+      float16x8_t d30 = vzero16, d31 = vzero16, d32 = vzero16, d33 = vzero16;
 
-      for (int p = 0; p < qCount; ++p) {
-        const float16_t *inP = qPlanes[p];
+      for (int p = 0; p < hCount; ++p) {
+        const float16_t *inP = hPlanes[p];
         const float16x8_t x0 = vld1q_f16(inP + 0);
         const float16x8_t x1 = vld1q_f16(inP + 8);
-        const float16x8_t vw = vld1q_f16(qWRows[p] + oc);
+        const float16x8_t x2 = vld1q_f16(inP + 16);
+        const float16x8_t x3 = vld1q_f16(inP + 24);
+        const float16x4_t vw = vld1_f16(hWRows[p] + oc);
 
-        d00 = vfmaq_laneq_f16(d00, x0, vw, 0);
-        d01 = vfmaq_laneq_f16(d01, x1, vw, 0);
-        d10 = vfmaq_laneq_f16(d10, x0, vw, 1);
-        d11 = vfmaq_laneq_f16(d11, x1, vw, 1);
-        d20 = vfmaq_laneq_f16(d20, x0, vw, 2);
-        d21 = vfmaq_laneq_f16(d21, x1, vw, 2);
-        d30 = vfmaq_laneq_f16(d30, x0, vw, 3);
-        d31 = vfmaq_laneq_f16(d31, x1, vw, 3);
-        d40 = vfmaq_laneq_f16(d40, x0, vw, 4);
-        d41 = vfmaq_laneq_f16(d41, x1, vw, 4);
-        d50 = vfmaq_laneq_f16(d50, x0, vw, 5);
-        d51 = vfmaq_laneq_f16(d51, x1, vw, 5);
-        d60 = vfmaq_laneq_f16(d60, x0, vw, 6);
-        d61 = vfmaq_laneq_f16(d61, x1, vw, 6);
-        d70 = vfmaq_laneq_f16(d70, x0, vw, 7);
-        d71 = vfmaq_laneq_f16(d71, x1, vw, 7);
+        d00 = vfmaq_lane_f16(d00, x0, vw, 0);
+        d01 = vfmaq_lane_f16(d01, x1, vw, 0);
+        d02 = vfmaq_lane_f16(d02, x2, vw, 0);
+        d03 = vfmaq_lane_f16(d03, x3, vw, 0);
+        d10 = vfmaq_lane_f16(d10, x0, vw, 1);
+        d11 = vfmaq_lane_f16(d11, x1, vw, 1);
+        d12 = vfmaq_lane_f16(d12, x2, vw, 1);
+        d13 = vfmaq_lane_f16(d13, x3, vw, 1);
+        d20 = vfmaq_lane_f16(d20, x0, vw, 2);
+        d21 = vfmaq_lane_f16(d21, x1, vw, 2);
+        d22 = vfmaq_lane_f16(d22, x2, vw, 2);
+        d23 = vfmaq_lane_f16(d23, x3, vw, 2);
+        d30 = vfmaq_lane_f16(d30, x0, vw, 3);
+        d31 = vfmaq_lane_f16(d31, x1, vw, 3);
+        d32 = vfmaq_lane_f16(d32, x2, vw, 3);
+        d33 = vfmaq_lane_f16(d33, x3, vw, 3);
       }
 
-      auto add_widen = [&](int o, float16x8_t v0, float16x8_t v1) {
-        float *dst = &mixerLinearAccum[(size_t)o * 64 + sq0];
-        vst1q_f32(dst + 0, vaddq_f32(vld1q_f32(dst + 0),
-                                     vcvt_f32_f16(vget_low_f16(v0))));
-        vst1q_f32(dst + 4, vaddq_f32(vld1q_f32(dst + 4),
-                                     vcvt_f32_f16(vget_high_f16(v0))));
-        vst1q_f32(dst + 8, vaddq_f32(vld1q_f32(dst + 8),
-                                     vcvt_f32_f16(vget_low_f16(v1))));
-        vst1q_f32(dst + 12, vaddq_f32(vld1q_f32(dst + 12),
-                                      vcvt_f32_f16(vget_high_f16(v1))));
-      };
-      add_widen(oc + 0, d00, d01);
-      add_widen(oc + 1, d10, d11);
-      add_widen(oc + 2, d20, d21);
-      add_widen(oc + 3, d30, d31);
-      add_widen(oc + 4, d40, d41);
-      add_widen(oc + 5, d50, d51);
-      add_widen(oc + 6, d60, d61);
-      add_widen(oc + 7, d70, d71);
+      vst1q_f16(tile[0] + 0, d00);
+      vst1q_f16(tile[0] + 8, d01);
+      vst1q_f16(tile[0] + 16, d02);
+      vst1q_f16(tile[0] + 24, d03);
+      vst1q_f16(tile[1] + 0, d10);
+      vst1q_f16(tile[1] + 8, d11);
+      vst1q_f16(tile[1] + 16, d12);
+      vst1q_f16(tile[1] + 24, d13);
+      vst1q_f16(tile[2] + 0, d20);
+      vst1q_f16(tile[2] + 8, d21);
+      vst1q_f16(tile[2] + 16, d22);
+      vst1q_f16(tile[2] + 24, d23);
+      vst1q_f16(tile[3] + 0, d30);
+      vst1q_f16(tile[3] + 8, d31);
+      vst1q_f16(tile[3] + 16, d32);
+      vst1q_f16(tile[3] + 24, d33);
+
+      for (int j = 0; j < 4; ++j) {
+        float *dst = &mixerLinearAccum[(size_t)(oc + j) * 64 + sq0];
+        for (int s = 0; s < 32; s += 8) {
+          const float16x8_t v = vld1q_f16(tile[j] + s);
+          vst1q_f32(dst + s + 0, vaddq_f32(vld1q_f32(dst + s + 0),
+                                           vcvt_f32_f16(vget_low_f16(v))));
+          vst1q_f32(dst + s + 4, vaddq_f32(vld1q_f32(dst + s + 4),
+                                           vcvt_f32_f16(vget_high_f16(v))));
+        }
+      }
     }
   }
 }
 
-static inline int expert_bottleneck_quad_f16_to_f32_simd(
-    const float16_t *HOT_RESTRICT deltaRelu, uint64_t dirtyOcMask,
-    const uint8_t *ocQuadMasks, const float16_t *HOT_RESTRICT wConvT,
-    float *HOT_RESTRICT exPreAccum, float16_t *HOT_RESTRICT exPropRelu,
-    uint16_t *HOT_RESTRICT nzIdx, float16_t *HOT_RESTRICT nzVal, int ebo) {
-  int allDirtyIcs[64];
-  int nAllDirty = 0;
-  uint64_t m = dirtyOcMask;
-  while (m) {
-    allDirtyIcs[nAllDirty++] = __builtin_ctzll(m);
-    m &= (m - 1);
-  }
-  if (nAllDirty == 0)
-    return 0;
-
+static inline int expert_bottleneck_half_f16_to_f32_simd(
+    const float16_t *HOT_RESTRICT deltaRelu, const uint64_t halfDirtyOc[2],
+    const float16_t *HOT_RESTRICT wConvT, float *HOT_RESTRICT exPreAccum,
+    float16_t *HOT_RESTRICT exPropRelu, uint16_t *HOT_RESTRICT nzIdx,
+    float16_t *HOT_RESTRICT nzVal, int ebo) {
   const float16x8_t vzero16 = vdupq_n_f16(static_cast<float16_t>(0.0f));
   const float16x8_t vdb16 =
       vdupq_n_f16(static_cast<float16_t>(kBottleneckDeadband));
   const float32x4_t vzero32 = vdupq_n_f32(0.0f);
   const uint16x8_t kBitMask = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
   int nzCount = 0;
-  int qDirtyIcs[64];
+  const float16_t *hIn[64];
+  const float16_t *hW[64];
+  alignas(64) float16_t tile[4][32];
+  uint32_t masks[4];
 
-  for (int q = 0; q < 4; ++q) {
-    const uint8_t qBit = static_cast<uint8_t>(1u << q);
-    int nDirtyIcs = 0;
-    for (int k = 0; k < nAllDirty; ++k) {
-      const int ic = allDirtyIcs[k];
-      if (ocQuadMasks[ic] & qBit)
-        qDirtyIcs[nDirtyIcs++] = ic;
-    }
-    if (nDirtyIcs == 0)
+  for (int h = 0; h < 2; ++h) {
+    uint64_t m = halfDirtyOc[h];
+    if (!m)
       continue;
 
-    const int sq0 = q * 16;
-    for (int bo = 0; bo < ebo; bo += 8) {
-      float16x8_t d00 = vzero16, d01 = vzero16, d10 = vzero16, d11 = vzero16;
-      float16x8_t d20 = vzero16, d21 = vzero16, d30 = vzero16, d31 = vzero16;
-      float16x8_t d40 = vzero16, d41 = vzero16, d50 = vzero16, d51 = vzero16;
-      float16x8_t d60 = vzero16, d61 = vzero16, d70 = vzero16, d71 = vzero16;
+    const int sq0 = h * 32;
+    int nDirtyIcs = 0;
+    while (m) {
+      const int ic = __builtin_ctzll(m);
+      m &= (m - 1);
+      hIn[nDirtyIcs] = &deltaRelu[(size_t)ic * 64 + sq0];
+      hW[nDirtyIcs] = &wConvT[(size_t)ic * ebo];
+      ++nDirtyIcs;
+    }
+
+    for (int bo = 0; bo < ebo; bo += 4) {
+      float16x8_t d00 = vzero16, d01 = vzero16, d02 = vzero16, d03 = vzero16;
+      float16x8_t d10 = vzero16, d11 = vzero16, d12 = vzero16, d13 = vzero16;
+      float16x8_t d20 = vzero16, d21 = vzero16, d22 = vzero16, d23 = vzero16;
+      float16x8_t d30 = vzero16, d31 = vzero16, d32 = vzero16, d33 = vzero16;
 
       for (int k = 0; k < nDirtyIcs; ++k) {
-        const int ic = qDirtyIcs[k];
-        const float16_t *inP = &deltaRelu[(size_t)ic * 64 + sq0];
+        const float16_t *inP = hIn[k];
         const float16x8_t x0 = vld1q_f16(inP + 0);
         const float16x8_t x1 = vld1q_f16(inP + 8);
-        const float16x8_t vw = vld1q_f16(&wConvT[(size_t)ic * ebo + bo]);
+        const float16x8_t x2 = vld1q_f16(inP + 16);
+        const float16x8_t x3 = vld1q_f16(inP + 24);
+        const float16x4_t vw = vld1_f16(hW[k] + bo);
 
-        d00 = vfmaq_laneq_f16(d00, x0, vw, 0);
-        d01 = vfmaq_laneq_f16(d01, x1, vw, 0);
-        d10 = vfmaq_laneq_f16(d10, x0, vw, 1);
-        d11 = vfmaq_laneq_f16(d11, x1, vw, 1);
-        d20 = vfmaq_laneq_f16(d20, x0, vw, 2);
-        d21 = vfmaq_laneq_f16(d21, x1, vw, 2);
-        d30 = vfmaq_laneq_f16(d30, x0, vw, 3);
-        d31 = vfmaq_laneq_f16(d31, x1, vw, 3);
-        d40 = vfmaq_laneq_f16(d40, x0, vw, 4);
-        d41 = vfmaq_laneq_f16(d41, x1, vw, 4);
-        d50 = vfmaq_laneq_f16(d50, x0, vw, 5);
-        d51 = vfmaq_laneq_f16(d51, x1, vw, 5);
-        d60 = vfmaq_laneq_f16(d60, x0, vw, 6);
-        d61 = vfmaq_laneq_f16(d61, x1, vw, 6);
-        d70 = vfmaq_laneq_f16(d70, x0, vw, 7);
-        d71 = vfmaq_laneq_f16(d71, x1, vw, 7);
+        d00 = vfmaq_lane_f16(d00, x0, vw, 0);
+        d01 = vfmaq_lane_f16(d01, x1, vw, 0);
+        d02 = vfmaq_lane_f16(d02, x2, vw, 0);
+        d03 = vfmaq_lane_f16(d03, x3, vw, 0);
+        d10 = vfmaq_lane_f16(d10, x0, vw, 1);
+        d11 = vfmaq_lane_f16(d11, x1, vw, 1);
+        d12 = vfmaq_lane_f16(d12, x2, vw, 1);
+        d13 = vfmaq_lane_f16(d13, x3, vw, 1);
+        d20 = vfmaq_lane_f16(d20, x0, vw, 2);
+        d21 = vfmaq_lane_f16(d21, x1, vw, 2);
+        d22 = vfmaq_lane_f16(d22, x2, vw, 2);
+        d23 = vfmaq_lane_f16(d23, x3, vw, 2);
+        d30 = vfmaq_lane_f16(d30, x0, vw, 3);
+        d31 = vfmaq_lane_f16(d31, x1, vw, 3);
+        d32 = vfmaq_lane_f16(d32, x2, vw, 3);
+        d33 = vfmaq_lane_f16(d33, x3, vw, 3);
       }
 
-      auto finish_bo = [&](int bidx, float16x8_t dv0, float16x8_t dv1) {
-        const size_t base = (size_t)bidx * 64 + sq0;
-        const float32x4_t n0 = vaddq_f32(vld1q_f32(&exPreAccum[base + 0]),
-                                         vcvt_f32_f16(vget_low_f16(dv0)));
-        const float32x4_t n1 = vaddq_f32(vld1q_f32(&exPreAccum[base + 4]),
-                                         vcvt_f32_f16(vget_high_f16(dv0)));
-        const float32x4_t n2 = vaddq_f32(vld1q_f32(&exPreAccum[base + 8]),
-                                         vcvt_f32_f16(vget_low_f16(dv1)));
-        const float32x4_t n3 = vaddq_f32(vld1q_f32(&exPreAccum[base + 12]),
-                                         vcvt_f32_f16(vget_high_f16(dv1)));
-        vst1q_f32(&exPreAccum[base + 0], n0);
-        vst1q_f32(&exPreAccum[base + 4], n1);
-        vst1q_f32(&exPreAccum[base + 8], n2);
-        vst1q_f32(&exPreAccum[base + 12], n3);
+      vst1q_f16(tile[0] + 0, d00);
+      vst1q_f16(tile[0] + 8, d01);
+      vst1q_f16(tile[0] + 16, d02);
+      vst1q_f16(tile[0] + 24, d03);
+      vst1q_f16(tile[1] + 0, d10);
+      vst1q_f16(tile[1] + 8, d11);
+      vst1q_f16(tile[1] + 16, d12);
+      vst1q_f16(tile[1] + 24, d13);
+      vst1q_f16(tile[2] + 0, d20);
+      vst1q_f16(tile[2] + 8, d21);
+      vst1q_f16(tile[2] + 16, d22);
+      vst1q_f16(tile[2] + 24, d23);
+      vst1q_f16(tile[3] + 0, d30);
+      vst1q_f16(tile[3] + 8, d31);
+      vst1q_f16(tile[3] + 16, d32);
+      vst1q_f16(tile[3] + 24, d33);
 
-        const float16x8_t r0 =
-            vcombine_f16(vcvt_f16_f32(vmaxq_f32(vzero32, n0)),
-                         vcvt_f16_f32(vmaxq_f32(vzero32, n1)));
-        const float16x8_t r1 =
-            vcombine_f16(vcvt_f16_f32(vmaxq_f32(vzero32, n2)),
-                         vcvt_f16_f32(vmaxq_f32(vzero32, n3)));
-        const float16x8_t p0 = vld1q_f16(&exPropRelu[base + 0]);
-        const float16x8_t p1 = vld1q_f16(&exPropRelu[base + 8]);
-        const float16x8_t d0 = vsubq_f16(r0, p0);
-        const float16x8_t d1 = vsubq_f16(r1, p1);
-        const uint16x8_t e0 =
-            vorrq_u16(vcgtq_f16(vabsq_f16(d0), vdb16),
-                      vandq_u16(vceqq_f16(r0, vzero16),
-                                vmvnq_u16(vceqq_f16(p0, vzero16))));
-        const uint16x8_t e1 =
-            vorrq_u16(vcgtq_f16(vabsq_f16(d1), vdb16),
-                      vandq_u16(vceqq_f16(r1, vzero16),
-                                vmvnq_u16(vceqq_f16(p1, vzero16))));
-        uint32_t mask =
-            vaddvq_u16(vandq_u16(e0, kBitMask)) |
-            (static_cast<uint32_t>(vaddvq_u16(vandq_u16(e1, kBitMask))) << 8);
-        if (mask) {
-          vst1q_f16(&exPropRelu[base + 0], vbslq_f16(e0, r0, p0));
-          vst1q_f16(&exPropRelu[base + 8], vbslq_f16(e1, r1, p1));
-          alignas(16) float16_t dBuf[16];
-          vst1q_f16(dBuf + 0, d0);
-          vst1q_f16(dBuf + 8, d1);
-          while (mask) {
-            const int sqOff = __builtin_ctz(mask);
-            mask &= (mask - 1);
+      uint32_t anyMask = 0;
+      for (int j = 0; j < 4; ++j) {
+        const size_t base = (size_t)(bo + j) * 64 + sq0;
+        uint32_t mk = 0;
+        for (int s = 0; s < 32; s += 8) {
+          const float16x8_t dv = vld1q_f16(tile[j] + s);
+          const float32x4_t n0 = vaddq_f32(vld1q_f32(&exPreAccum[base + s + 0]),
+                                           vcvt_f32_f16(vget_low_f16(dv)));
+          const float32x4_t n1 = vaddq_f32(vld1q_f32(&exPreAccum[base + s + 4]),
+                                           vcvt_f32_f16(vget_high_f16(dv)));
+          vst1q_f32(&exPreAccum[base + s + 0], n0);
+          vst1q_f32(&exPreAccum[base + s + 4], n1);
+
+          const float16x8_t r0 =
+              vcombine_f16(vcvt_f16_f32(vmaxq_f32(vzero32, n0)),
+                           vcvt_f16_f32(vmaxq_f32(vzero32, n1)));
+          const float16x8_t p0 = vld1q_f16(&exPropRelu[base + s]);
+          const float16x8_t dd = vsubq_f16(r0, p0);
+          const uint16x8_t e0 =
+              vorrq_u16(vcgtq_f16(vabsq_f16(dd), vdb16),
+                        vandq_u16(vceqq_f16(r0, vzero16),
+                                  vcgtq_f16(p0, vzero16)));
+          vst1q_f16(&exPropRelu[base + s], vbslq_f16(e0, r0, p0));
+          vst1q_f16(tile[j] + s, dd);
+          mk |= static_cast<uint32_t>(vaddvq_u16(vandq_u16(e0, kBitMask))) << s;
+        }
+        masks[j] = mk;
+        anyMask |= mk;
+      }
+
+      if (anyMask) {
+        for (int j = 0; j < 4; ++j) {
+          uint32_t mk = masks[j];
+          if (!mk)
+            continue;
+          const uint16_t base = static_cast<uint16_t>((bo + j) * 64 + sq0);
+          const float16_t *db = tile[j];
+          while (mk) {
+            const int sqOff = __builtin_ctz(mk);
+            mk &= (mk - 1);
             nzIdx[nzCount] = static_cast<uint16_t>(base + sqOff);
-            nzVal[nzCount] = dBuf[sqOff];
+            nzVal[nzCount] = db[sqOff];
             ++nzCount;
           }
         }
-      };
-      finish_bo(bo + 0, d00, d01);
-      finish_bo(bo + 1, d10, d11);
-      finish_bo(bo + 2, d20, d21);
-      finish_bo(bo + 3, d30, d31);
-      finish_bo(bo + 4, d40, d41);
-      finish_bo(bo + 5, d50, d51);
-      finish_bo(bo + 6, d60, d61);
-      finish_bo(bo + 7, d70, d71);
+      }
     }
   }
 
@@ -4874,59 +5018,10 @@ static inline int expert_bottleneck_quad_f16_to_f32_simd(
 static inline void mixer_accum_planes_f16_to_f32_simd(
     float *HOT_RESTRICT mixerLinearAccum, const float16_t *const *planes,
     const float16_t *const *wRows, int numPlanes, int nf) {
-  const float16x8_t vzero16 = vdupq_n_f16(static_cast<float16_t>(0.0f));
-  for (int sq0 = 0; sq0 < 64; sq0 += 16) {
-    for (int oc = 0; oc < nf; oc += 8) {
-      float16x8_t d00 = vzero16, d01 = vzero16, d10 = vzero16, d11 = vzero16;
-      float16x8_t d20 = vzero16, d21 = vzero16, d30 = vzero16, d31 = vzero16;
-      float16x8_t d40 = vzero16, d41 = vzero16, d50 = vzero16, d51 = vzero16;
-      float16x8_t d60 = vzero16, d61 = vzero16, d70 = vzero16, d71 = vzero16;
-
-      for (int p = 0; p < numPlanes; ++p) {
-        const float16_t *inP = planes[p] + sq0;
-        const float16x8_t x0 = vld1q_f16(inP + 0);
-        const float16x8_t x1 = vld1q_f16(inP + 8);
-        const float16x8_t vw = vld1q_f16(wRows[p] + oc);
-
-        d00 = vfmaq_laneq_f16(d00, x0, vw, 0);
-        d01 = vfmaq_laneq_f16(d01, x1, vw, 0);
-        d10 = vfmaq_laneq_f16(d10, x0, vw, 1);
-        d11 = vfmaq_laneq_f16(d11, x1, vw, 1);
-        d20 = vfmaq_laneq_f16(d20, x0, vw, 2);
-        d21 = vfmaq_laneq_f16(d21, x1, vw, 2);
-        d30 = vfmaq_laneq_f16(d30, x0, vw, 3);
-        d31 = vfmaq_laneq_f16(d31, x1, vw, 3);
-        d40 = vfmaq_laneq_f16(d40, x0, vw, 4);
-        d41 = vfmaq_laneq_f16(d41, x1, vw, 4);
-        d50 = vfmaq_laneq_f16(d50, x0, vw, 5);
-        d51 = vfmaq_laneq_f16(d51, x1, vw, 5);
-        d60 = vfmaq_laneq_f16(d60, x0, vw, 6);
-        d61 = vfmaq_laneq_f16(d61, x1, vw, 6);
-        d70 = vfmaq_laneq_f16(d70, x0, vw, 7);
-        d71 = vfmaq_laneq_f16(d71, x1, vw, 7);
-      }
-
-      auto add_widen = [&](int o, float16x8_t v0, float16x8_t v1) {
-        float *dst = &mixerLinearAccum[(size_t)o * 64 + sq0];
-        vst1q_f32(dst + 0, vaddq_f32(vld1q_f32(dst + 0),
-                                     vcvt_f32_f16(vget_low_f16(v0))));
-        vst1q_f32(dst + 4, vaddq_f32(vld1q_f32(dst + 4),
-                                     vcvt_f32_f16(vget_high_f16(v0))));
-        vst1q_f32(dst + 8, vaddq_f32(vld1q_f32(dst + 8),
-                                     vcvt_f32_f16(vget_low_f16(v1))));
-        vst1q_f32(dst + 12, vaddq_f32(vld1q_f32(dst + 12),
-                                      vcvt_f32_f16(vget_high_f16(v1))));
-      };
-      add_widen(oc + 0, d00, d01);
-      add_widen(oc + 1, d10, d11);
-      add_widen(oc + 2, d20, d21);
-      add_widen(oc + 3, d30, d31);
-      add_widen(oc + 4, d40, d41);
-      add_widen(oc + 5, d50, d51);
-      add_widen(oc + 6, d60, d61);
-      add_widen(oc + 7, d70, d71);
-    }
-  }
+  uint8_t allHalves[12 * NET_BRANCH_DIM + NET_BYPASS];
+  std::memset(allHalves, 0x03u, static_cast<size_t>(numPlanes));
+  mixer_accum_planes_half_f16_to_f32_simd(mixerLinearAccum, planes, wRows,
+                                          allHalves, numPlanes, nf);
 }
 
 static inline void mixer_full_accum_relu_f16_to_f32_simd(
@@ -5219,118 +5314,10 @@ static inline int expert_bottleneck_flat_inc_dense_f16_to_f32_simd(
     const float16_t *HOT_RESTRICT wConvT, float *HOT_RESTRICT exPreAccum,
     float16_t *HOT_RESTRICT exPropRelu, uint16_t *HOT_RESTRICT nzIdx,
     float16_t *HOT_RESTRICT nzVal, int ebo) {
-  int dirtyIcs[64];
-  int nDirtyIcs = 0;
-  uint64_t m = dirtyOcMask;
-  while (m) {
-    dirtyIcs[nDirtyIcs++] = __builtin_ctzll(m);
-    m &= (m - 1);
-  }
-  if (nDirtyIcs == 0)
-    return 0;
-
-  const float16x8_t vzero16 = vdupq_n_f16(static_cast<float16_t>(0.0f));
-  const float16x8_t vdb16 =
-      vdupq_n_f16(static_cast<float16_t>(kBottleneckDeadband));
-  const float32x4_t vzero32 = vdupq_n_f32(0.0f);
-  const uint16x8_t kBitMask = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
-  int nzCount = 0;
-
-  for (int sq0 = 0; sq0 < 64; sq0 += 16) {
-    for (int bo = 0; bo < ebo; bo += 8) {
-      float16x8_t d00 = vzero16, d01 = vzero16, d10 = vzero16, d11 = vzero16;
-      float16x8_t d20 = vzero16, d21 = vzero16, d30 = vzero16, d31 = vzero16;
-      float16x8_t d40 = vzero16, d41 = vzero16, d50 = vzero16, d51 = vzero16;
-      float16x8_t d60 = vzero16, d61 = vzero16, d70 = vzero16, d71 = vzero16;
-
-      for (int k = 0; k < nDirtyIcs; ++k) {
-        const int ic = dirtyIcs[k];
-        const float16_t *inP = &deltaRelu[(size_t)ic * 64 + sq0];
-        const float16x8_t x0 = vld1q_f16(inP + 0);
-        const float16x8_t x1 = vld1q_f16(inP + 8);
-        const float16x8_t vw = vld1q_f16(&wConvT[(size_t)ic * ebo + bo]);
-
-        d00 = vfmaq_laneq_f16(d00, x0, vw, 0);
-        d01 = vfmaq_laneq_f16(d01, x1, vw, 0);
-        d10 = vfmaq_laneq_f16(d10, x0, vw, 1);
-        d11 = vfmaq_laneq_f16(d11, x1, vw, 1);
-        d20 = vfmaq_laneq_f16(d20, x0, vw, 2);
-        d21 = vfmaq_laneq_f16(d21, x1, vw, 2);
-        d30 = vfmaq_laneq_f16(d30, x0, vw, 3);
-        d31 = vfmaq_laneq_f16(d31, x1, vw, 3);
-        d40 = vfmaq_laneq_f16(d40, x0, vw, 4);
-        d41 = vfmaq_laneq_f16(d41, x1, vw, 4);
-        d50 = vfmaq_laneq_f16(d50, x0, vw, 5);
-        d51 = vfmaq_laneq_f16(d51, x1, vw, 5);
-        d60 = vfmaq_laneq_f16(d60, x0, vw, 6);
-        d61 = vfmaq_laneq_f16(d61, x1, vw, 6);
-        d70 = vfmaq_laneq_f16(d70, x0, vw, 7);
-        d71 = vfmaq_laneq_f16(d71, x1, vw, 7);
-      }
-
-      auto finish_bo = [&](int bidx, float16x8_t dv0, float16x8_t dv1) {
-        const size_t base = (size_t)bidx * 64 + sq0;
-        const float32x4_t n0 = vaddq_f32(vld1q_f32(&exPreAccum[base + 0]),
-                                         vcvt_f32_f16(vget_low_f16(dv0)));
-        const float32x4_t n1 = vaddq_f32(vld1q_f32(&exPreAccum[base + 4]),
-                                         vcvt_f32_f16(vget_high_f16(dv0)));
-        const float32x4_t n2 = vaddq_f32(vld1q_f32(&exPreAccum[base + 8]),
-                                         vcvt_f32_f16(vget_low_f16(dv1)));
-        const float32x4_t n3 = vaddq_f32(vld1q_f32(&exPreAccum[base + 12]),
-                                         vcvt_f32_f16(vget_high_f16(dv1)));
-        vst1q_f32(&exPreAccum[base + 0], n0);
-        vst1q_f32(&exPreAccum[base + 4], n1);
-        vst1q_f32(&exPreAccum[base + 8], n2);
-        vst1q_f32(&exPreAccum[base + 12], n3);
-
-        const float16x8_t r0 =
-            vcombine_f16(vcvt_f16_f32(vmaxq_f32(vzero32, n0)),
-                         vcvt_f16_f32(vmaxq_f32(vzero32, n1)));
-        const float16x8_t r1 =
-            vcombine_f16(vcvt_f16_f32(vmaxq_f32(vzero32, n2)),
-                         vcvt_f16_f32(vmaxq_f32(vzero32, n3)));
-        const float16x8_t p0 = vld1q_f16(&exPropRelu[base + 0]);
-        const float16x8_t p1 = vld1q_f16(&exPropRelu[base + 8]);
-        const float16x8_t d0 = vsubq_f16(r0, p0);
-        const float16x8_t d1 = vsubq_f16(r1, p1);
-        const uint16x8_t e0 =
-            vorrq_u16(vcgtq_f16(vabsq_f16(d0), vdb16),
-                      vandq_u16(vceqq_f16(r0, vzero16),
-                                vmvnq_u16(vceqq_f16(p0, vzero16))));
-        const uint16x8_t e1 =
-            vorrq_u16(vcgtq_f16(vabsq_f16(d1), vdb16),
-                      vandq_u16(vceqq_f16(r1, vzero16),
-                                vmvnq_u16(vceqq_f16(p1, vzero16))));
-        uint32_t mask =
-            vaddvq_u16(vandq_u16(e0, kBitMask)) |
-            (static_cast<uint32_t>(vaddvq_u16(vandq_u16(e1, kBitMask))) << 8);
-        if (mask) {
-          vst1q_f16(&exPropRelu[base + 0], vbslq_f16(e0, r0, p0));
-          vst1q_f16(&exPropRelu[base + 8], vbslq_f16(e1, r1, p1));
-          alignas(16) float16_t dBuf[16];
-          vst1q_f16(dBuf + 0, d0);
-          vst1q_f16(dBuf + 8, d1);
-          while (mask) {
-            const int sqOff = __builtin_ctz(mask);
-            mask &= (mask - 1);
-            nzIdx[nzCount] = static_cast<uint16_t>(base + sqOff);
-            nzVal[nzCount] = dBuf[sqOff];
-            ++nzCount;
-          }
-        }
-      };
-      finish_bo(bo + 0, d00, d01);
-      finish_bo(bo + 1, d10, d11);
-      finish_bo(bo + 2, d20, d21);
-      finish_bo(bo + 3, d30, d31);
-      finish_bo(bo + 4, d40, d41);
-      finish_bo(bo + 5, d50, d51);
-      finish_bo(bo + 6, d60, d61);
-      finish_bo(bo + 7, d70, d71);
-    }
-  }
-
-  return nzCount;
+  const uint64_t halfDirtyOc[2] = {dirtyOcMask, dirtyOcMask};
+  return expert_bottleneck_half_f16_to_f32_simd(
+      deltaRelu, halfDirtyOc, wConvT, exPreAccum, exPropRelu, nzIdx, nzVal,
+      ebo);
 }
 
 static inline int expert_bottleneck_flat_inc_sparse_f16_to_f32_simd(
@@ -5436,45 +5423,43 @@ static inline void expert_hidden_accum_from_nz_fhm_simd(
         __builtin_prefetch(&wHT[(size_t)nzIdx[k + 6] * eh + out]);
         __builtin_prefetch(&wHT[(size_t)nzIdx[k + 7] * eh + out]);
       }
-      const float16x8_t vd0 = vdupq_n_f16(nzVal[k + 0]);
-      const float16x8_t vd1 = vdupq_n_f16(nzVal[k + 1]);
-      const float16x8_t vd2 = vdupq_n_f16(nzVal[k + 2]);
-      const float16x8_t vd3 = vdupq_n_f16(nzVal[k + 3]);
+      const float16x4_t vd = vld1_f16(&nzVal[k]);
       const float16_t *w0 = &wHT[(size_t)nzIdx[k + 0] * eh + out];
       const float16_t *w1 = &wHT[(size_t)nzIdx[k + 1] * eh + out];
       const float16_t *w2 = &wHT[(size_t)nzIdx[k + 2] * eh + out];
       const float16_t *w3 = &wHT[(size_t)nzIdx[k + 3] * eh + out];
 
-      auto accum_row = [&](const float16_t *wp, float16x8_t vd) {
+      auto accum_row = [&](const float16_t *wp, auto laneTag) {
+        constexpr int lane = decltype(laneTag)::value;
         const float16x8_t v0 = vld1q_f16(wp + 0);
         const float16x8_t v1 = vld1q_f16(wp + 8);
         const float16x8_t v2 = vld1q_f16(wp + 16);
         const float16x8_t v3 = vld1q_f16(wp + 24);
+        a0 = vfmlalq_lane_low_f16(a0, v0, vd, lane);
+        a1 = vfmlalq_lane_high_f16(a1, v0, vd, lane);
+        a2 = vfmlalq_lane_low_f16(a2, v1, vd, lane);
+        a3 = vfmlalq_lane_high_f16(a3, v1, vd, lane);
+        a4 = vfmlalq_lane_low_f16(a4, v2, vd, lane);
+        a5 = vfmlalq_lane_high_f16(a5, v2, vd, lane);
+        a6 = vfmlalq_lane_low_f16(a6, v3, vd, lane);
+        a7 = vfmlalq_lane_high_f16(a7, v3, vd, lane);
         const float16x8_t v4 = vld1q_f16(wp + 32);
         const float16x8_t v5 = vld1q_f16(wp + 40);
         const float16x8_t v6 = vld1q_f16(wp + 48);
         const float16x8_t v7 = vld1q_f16(wp + 56);
-        a0 = vfmlalq_low_f16(a0, v0, vd);
-        a1 = vfmlalq_high_f16(a1, v0, vd);
-        a2 = vfmlalq_low_f16(a2, v1, vd);
-        a3 = vfmlalq_high_f16(a3, v1, vd);
-        a4 = vfmlalq_low_f16(a4, v2, vd);
-        a5 = vfmlalq_high_f16(a5, v2, vd);
-        a6 = vfmlalq_low_f16(a6, v3, vd);
-        a7 = vfmlalq_high_f16(a7, v3, vd);
-        a8 = vfmlalq_low_f16(a8, v4, vd);
-        a9 = vfmlalq_high_f16(a9, v4, vd);
-        a10 = vfmlalq_low_f16(a10, v5, vd);
-        a11 = vfmlalq_high_f16(a11, v5, vd);
-        a12 = vfmlalq_low_f16(a12, v6, vd);
-        a13 = vfmlalq_high_f16(a13, v6, vd);
-        a14 = vfmlalq_low_f16(a14, v7, vd);
-        a15 = vfmlalq_high_f16(a15, v7, vd);
+        a8 = vfmlalq_lane_low_f16(a8, v4, vd, lane);
+        a9 = vfmlalq_lane_high_f16(a9, v4, vd, lane);
+        a10 = vfmlalq_lane_low_f16(a10, v5, vd, lane);
+        a11 = vfmlalq_lane_high_f16(a11, v5, vd, lane);
+        a12 = vfmlalq_lane_low_f16(a12, v6, vd, lane);
+        a13 = vfmlalq_lane_high_f16(a13, v6, vd, lane);
+        a14 = vfmlalq_lane_low_f16(a14, v7, vd, lane);
+        a15 = vfmlalq_lane_high_f16(a15, v7, vd, lane);
       };
-      accum_row(w0, vd0);
-      accum_row(w1, vd1);
-      accum_row(w2, vd2);
-      accum_row(w3, vd3);
+      accum_row(w0, std::integral_constant<int, 0>{});
+      accum_row(w1, std::integral_constant<int, 1>{});
+      accum_row(w2, std::integral_constant<int, 2>{});
+      accum_row(w3, std::integral_constant<int, 3>{});
     }
     for (; k < nzCount; ++k) {
       const float16x8_t vd = vdupq_n_f16(nzVal[k]);
@@ -5619,7 +5604,8 @@ static inline void full_rebuild_f16_f32acc(
     }
   }
 
-  compute_global_projs(shared, inp.global, st.oldGproj.data());
+  compute_global_projs_simd(shared.globalB.data(), pw.globalWT.data(),
+                            inp.global, st.oldGproj.data());
   std::memcpy(st.oldGlobalV.data(), inp.global, sizeof(float) * NET_GLOBALS);
 
   mixer_full_accum_relu_f16_to_f32_simd(
@@ -5669,11 +5655,9 @@ static inline void update_incremental_f16_f32acc(
 
   const float16_t *planes[12 * bd + nBypass];
   const float16_t *wRows[12 * bd + nBypass];
-  uint8_t planeQuadMasks[12 * bd + nBypass];
+  uint8_t planeHalfMasks[12 * bd + nBypass];
   int numActivePlanes = 0;
-  uint64_t dirty_sq_mask = 0ULL;
-  const float16x8_t vzero = vdupq_n_f16(static_cast<float16_t>(0.0f));
-  const uint16x8_t kBitMask = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
+  uint8_t dirty_quad_mask = 0;
 
   for (int i = 0; i < dirty_count; ++i) {
     const int b = dirty_branches[i];
@@ -5684,14 +5668,14 @@ static inline void update_incremental_f16_f32acc(
           BranchOutputCache::hash_branch_bits(cur.branchBits[b], ic);
       newB = branchCache->lookup(b, cur.branchBits[b], ic, h);
       if (!newB) {
-        float16_t *scratchB = sc.newBranches[(size_t)i].data();
+        float16_t *slotOut =
+            branchCache->allocate_slot(b, cur.branchBits[b], ic, h);
         branch_forward_f16(pw.branches[(size_t)b], cur.branchBits[b], sc,
-                           scratchB);
-        branchCache->store(b, cur.branchBits[b], ic, h, scratchB);
-        newB = scratchB;
+                           slotOut);
+        newB = slotOut;
       }
     } else {
-      float16_t *scratchB = sc.newBranches[(size_t)i].data();
+      float16_t *scratchB = sc.newBranch.data();
       branch_forward_f16(pw.branches[(size_t)b], cur.branchBits[b], sc,
                          scratchB);
       newB = scratchB;
@@ -5701,33 +5685,33 @@ static inline void update_incremental_f16_f32acc(
     float16_t *deltaB = &sc.branchDeltas[(size_t)i * bd * 64];
     for (int c = 0; c < bd; ++c) {
       const float16_t *np = &newB[(size_t)c * 64];
-      const float16_t *op = &oldB[(size_t)c * 64];
+      float16_t *op = &oldB[(size_t)c * 64];
       float16_t *dp = &deltaB[(size_t)c * 64];
-      uint64_t chMask = 0ULL;
-      for (int sq = 0; sq < 64; sq += 16) {
-        const float16x8_t d0 =
-            vsubq_f16(vld1q_f16(np + sq + 0), vld1q_f16(op + sq + 0));
-        const float16x8_t d1 =
-            vsubq_f16(vld1q_f16(np + sq + 8), vld1q_f16(op + sq + 8));
-        vst1q_f16(dp + sq + 0, d0);
-        vst1q_f16(dp + sq + 8, d1);
-        const uint32_t m0 =
-            vaddvq_u16(vandq_u16(vmvnq_u16(vceqq_f16(d0, vzero)), kBitMask));
-        const uint32_t m1 =
-            vaddvq_u16(vandq_u16(vmvnq_u16(vceqq_f16(d1, vzero)), kBitMask));
-        chMask |=
-            ((static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 8))
-             << sq);
+      uint8_t chQuadMask = 0;
+      for (int q = 0; q < 4; ++q) {
+        const int sq = q * 16;
+        const float16x8_t n0 = vld1q_f16(np + sq + 0);
+        const float16x8_t n1 = vld1q_f16(np + sq + 8);
+        const float16x8_t o0 = vld1q_f16(op + sq + 0);
+        const float16x8_t o1 = vld1q_f16(op + sq + 8);
+        vst1q_f16(op + sq + 0, n0);
+        vst1q_f16(op + sq + 8, n1);
+        vst1q_f16(dp + sq + 0, vsubq_f16(n0, o0));
+        vst1q_f16(dp + sq + 8, vsubq_f16(n1, o1));
+        const uint32x4_t eq = vreinterpretq_u32_u16(
+            vandq_u16(vceqq_f16(n0, o0), vceqq_f16(n1, o1)));
+        chQuadMask |=
+            static_cast<uint8_t>((vminvq_u32(eq) != 0xFFFFFFFFu) << q);
       }
-      if (chMask != 0ULL) {
-        dirty_sq_mask |= chMask;
+      if (chQuadMask != 0) {
+        dirty_quad_mask |= chQuadMask;
         planes[numActivePlanes] = dp;
         wRows[numActivePlanes] = &pw.mixerWBrCol[((size_t)b * bd + c) * nf];
-        planeQuadMasks[numActivePlanes] = quad_mask_from_u64(chMask);
+        planeHalfMasks[numActivePlanes] = static_cast<uint8_t>(
+            ((chQuadMask & 0x3u) ? 1u : 0u) | ((chQuadMask & 0xCu) ? 2u : 0u));
         ++numActivePlanes;
       }
     }
-    std::memcpy(oldB, newB, (size_t)bd * 64 * sizeof(float16_t));
   }
 
   for (int bp = 0; bp < 2; ++bp) {
@@ -5738,19 +5722,26 @@ static inline void update_incremental_f16_f32acc(
       const float16_t *cp = pw.king_dist_plane(cur.chebIdx, curSq);
       const float16_t *pp = pw.king_dist_plane(st.prevInput.chebIdx, prevSq);
       float16_t *dp = &sc.bypassPlanes[(size_t)bp * 64];
-      uint64_t chMask = 0ULL;
-      for (int sq = 0; sq < 64; sq += 8) {
-        const float16x8_t d = vsubq_f16(vld1q_f16(cp + sq), vld1q_f16(pp + sq));
-        vst1q_f16(dp + sq, d);
-        const uint32_t m8 =
-            vaddvq_u16(vandq_u16(vmvnq_u16(vceqq_f16(d, vzero)), kBitMask));
-        chMask |= (static_cast<uint64_t>(m8) << sq);
+      uint8_t chQuadMask = 0;
+      for (int q = 0; q < 4; ++q) {
+        const int sq = q * 16;
+        const float16x8_t c0 = vld1q_f16(cp + sq + 0);
+        const float16x8_t c1 = vld1q_f16(cp + sq + 8);
+        const float16x8_t p0 = vld1q_f16(pp + sq + 0);
+        const float16x8_t p1 = vld1q_f16(pp + sq + 8);
+        vst1q_f16(dp + sq + 0, vsubq_f16(c0, p0));
+        vst1q_f16(dp + sq + 8, vsubq_f16(c1, p1));
+        const uint32x4_t eq = vreinterpretq_u32_u16(
+            vandq_u16(vceqq_f16(c0, p0), vceqq_f16(c1, p1)));
+        chQuadMask |=
+            static_cast<uint8_t>((vminvq_u32(eq) != 0xFFFFFFFFu) << q);
       }
-      if (chMask != 0ULL) {
-        dirty_sq_mask |= chMask;
+      if (chQuadMask != 0) {
+        dirty_quad_mask |= chQuadMask;
         planes[numActivePlanes] = dp;
         wRows[numActivePlanes] = &pw.mixerWBpFolded[(size_t)bp * nf];
-        planeQuadMasks[numActivePlanes] = quad_mask_from_u64(chMask);
+        planeHalfMasks[numActivePlanes] = static_cast<uint8_t>(
+            ((chQuadMask & 0x3u) ? 1u : 0u) | ((chQuadMask & 0xCu) ? 2u : 0u));
         ++numActivePlanes;
       }
     }
@@ -5761,39 +5752,41 @@ static inline void update_incremental_f16_f32acc(
       continue;
     const uint64_t diff = cur.bypassBits[bp] ^ st.prevInput.bypassBits[bp];
     if (diff != 0ULL) {
-      dirty_sq_mask |= diff;
+      const uint8_t qMask = quad_mask_from_u64(diff);
+      dirty_quad_mask |= qMask;
       float16_t *dp = &sc.bypassPlanes[(size_t)bp * 64];
       unpack_bitboard_delta_f16(cur.bypassBits[bp], st.prevInput.bypassBits[bp],
                                 dp);
       planes[numActivePlanes] = dp;
       wRows[numActivePlanes] = &pw.mixerWBpFolded[(size_t)bp * nf];
-      planeQuadMasks[numActivePlanes] = quad_mask_from_u64(diff);
+      planeHalfMasks[numActivePlanes] = static_cast<uint8_t>(
+          ((qMask & 0x3u) ? 1u : 0u) | ((qMask & 0xCu) ? 2u : 0u));
       ++numActivePlanes;
     }
   }
 
   if (numActivePlanes > 0) {
-    mixer_accum_planes_quad_f16_to_f32_simd(st.mixerLinearAccum.data(), planes,
-                                            wRows, planeQuadMasks,
+    mixer_accum_planes_half_f16_to_f32_simd(st.mixerLinearAccum.data(), planes,
+                                            wRows, planeHalfMasks,
                                             numActivePlanes, nf);
   }
 
   const bool rawGlobalsMatch = (std::memcmp(cur.global, st.oldGlobalV.data(),
                                             sizeof(float) * NET_GLOBALS) == 0);
   if (!rawGlobalsMatch) {
-    compute_global_projs(shared, cur.global, sc.newGproj.data());
+    compute_global_projs_simd(shared.globalB.data(), pw.globalWT.data(),
+                              cur.global, sc.newGproj.data());
   }
 
   uint64_t dirty_oc_mask = 0ULL;
   uint64_t delta_sq_mask = 0ULL;
-  const uint8_t dirtyQuadMask = quad_mask_from_u64(dirty_sq_mask);
-  uint8_t ocQuadMasks[nf]{};
+  uint64_t halfDirtyOc[2]{};
   for (int oc = 0; oc < nf; ++oc) {
     const bool gChanged =
         !rawGlobalsMatch &&
         (std::abs(sc.newGproj[(size_t)oc] - st.oldGproj[(size_t)oc]) >
          kGlobalProjDeadband);
-    if (!gChanged && dirty_sq_mask == 0ULL) {
+    if (!gChanged && dirty_quad_mask == 0) {
       continue;
     }
     const float gb =
@@ -5804,11 +5797,15 @@ static inline void update_incremental_f16_f32acc(
     const uint64_t chDeltaSq = mixer_relu_dense_channel_f16_from_f32_simd(
         &st.mixerLinearAccum[(size_t)oc * 64], gb,
         &st.mixerReluCache[(size_t)oc * 64], &sc.deltaRelu[(size_t)oc * 64],
-        gChanged ? uint8_t{0xFu} : dirtyQuadMask);
+        gChanged ? uint8_t{0xFu} : dirty_quad_mask);
     if (chDeltaSq != 0ULL) {
-      dirty_oc_mask |= (1ULL << oc);
+      const uint64_t ocBit = (1ULL << oc);
+      dirty_oc_mask |= ocBit;
       delta_sq_mask |= chDeltaSq;
-      ocQuadMasks[oc] = quad_mask_from_u64(chDeltaSq);
+      if (chDeltaSq & 0xFFFFFFFFULL)
+        halfDirtyOc[0] |= ocBit;
+      if (chDeltaSq >> 32)
+        halfDirtyOc[1] |= ocBit;
     }
   }
 
@@ -5849,8 +5846,8 @@ static inline void update_incremental_f16_f32acc(
     const auto &ex = pw.experts[(size_t)e];
     int nzCount = 0;
     if (dense_dirty) {
-      nzCount = expert_bottleneck_quad_f16_to_f32_simd(
-          sc.deltaRelu.data(), dirty_oc_mask, ocQuadMasks, ex.wConvT.data(),
+      nzCount = expert_bottleneck_half_f16_to_f32_simd(
+          sc.deltaRelu.data(), halfDirtyOc, ex.wConvT.data(),
           st.exPreAccum[(size_t)e].data(), st.exPropRelu[(size_t)e].data(),
           sc.nzIdx.data(), sc.nzVal.data(), NET_EXPERT_BOTTLENECK);
     } else {
@@ -6097,7 +6094,7 @@ struct MoEDoubleAccumulator {
       if (expertPoolMode == ExpertPoolMode::Gap)
         add_vec(ex.wHG);
       else if (expertPoolMode == ExpertPoolMode::Flat)
-        add_vec(ex.wH);
+        add_vec(ex.wHT);
       else
         add_vec(ex.wH16);
       add_vec(ex.bH);
@@ -6122,7 +6119,7 @@ struct MoEDoubleAccumulator {
     if (expertPoolMode == ExpertPoolMode::Gap)
       add_vec(ex.wHG);
     else if (expertPoolMode == ExpertPoolMode::Flat)
-      add_vec(ex.wH);
+      add_vec(ex.wHT);
     else
       add_vec(ex.wH16);
     add_vec(ex.bH);
@@ -6143,7 +6140,7 @@ struct MoEDoubleAccumulator {
       if (expertPoolMode == ExpertPoolMode::Gap)
         add_vec(ex.wHG);
       else if (expertPoolMode == ExpertPoolMode::Flat)
-        add_vec(ex.wH);
+        add_vec(ex.wHT);
       else
         add_vec(ex.wH16);
       add_vec(ex.bH);

@@ -18,13 +18,16 @@
 
 #ifdef __EMSCRIPTEN__
 constexpr int kMaxSearchThreads = 7;
+constexpr long long kMaxHashMB = 512;
 #else
 constexpr int kMaxSearchThreads = 128;
+constexpr long long kMaxHashMB = 4096;
 #endif
 
 void UciOptions::printOptions() const {
   // Caller (UciProtocol::handleUci) already holds uciStdoutMutex().
-  std::cout << "option name Hash type spin default 128 min 1 max 4096\n";
+  std::cout << "option name Hash type spin default 128 min 1 max " << kMaxHashMB
+            << "\n";
   std::cout << "option name Clear Hash type button\n";
   std::cout << "option name Threads type spin default 1 min 1 max "
             << kMaxSearchThreads << "\n";
@@ -120,7 +123,7 @@ void UciOptions::setOption(const std::string &optionName,
   try {
     if (nameLower == "hash") {
       hashSizeMB = static_cast<size_t>(
-          std::clamp<long long>(std::stoll(value), 1LL, 4096LL));
+          std::clamp<long long>(std::stoll(value), 1LL, kMaxHashMB));
       if (uci)
         uci->resizeHash(hashSizeMB);
     } else if (nameLower == "clear hash") {

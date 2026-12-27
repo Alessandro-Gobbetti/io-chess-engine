@@ -13,12 +13,20 @@
 
 using chess::Color;
 
+namespace {
+inline int64_t clampMs(int64_t ms) {
+  return std::clamp<int64_t>(ms, 0LL, 1LL << 50);
+}
+} // namespace
+
 // =============================================================================
 // Time Control Detection
 // =============================================================================
 
 TimeManager::TimeControl TimeManager::detectTimeControl(int64_t baseTimeMs,
                                                         int64_t incrementMs) const {
+  baseTimeMs = clampMs(baseTimeMs);
+  incrementMs = clampMs(incrementMs);
   // Correspondence: > 24 hours base with no/tiny increment (avoids triggering
   // on >60m Classical time controls)
   if (baseTimeMs > 86400000LL && incrementMs < 5000) {
@@ -51,8 +59,8 @@ TimeManager::TimeControl TimeManager::detectTimeControl(int64_t baseTimeMs,
 
 float TimeManager::computeLongGameFactor(int64_t myTime, int64_t myInc,
                                           int64_t initialTimeMs) {
-  const int64_t gameBaseMs = std::max(myTime, initialTimeMs);
-  const int64_t effectiveGameMs = gameBaseMs + 40 * myInc;
+  const int64_t gameBaseMs = std::max(clampMs(myTime), clampMs(initialTimeMs));
+  const int64_t effectiveGameMs = gameBaseMs + 40 * clampMs(myInc);
   return std::clamp(
       static_cast<float>(effectiveGameMs - 165000LL) /
           static_cast<float>(480000LL - 165000LL),
@@ -172,10 +180,10 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   }
 
   // Fixed move time
-  if (params.movetime > 0) {
-    int64_t overhead = std::min(static_cast<int64_t>(config_.moveOverheadMs),
-                                static_cast<int64_t>(params.movetime / 5));
-    int64_t available = std::max<int64_t>(1, params.movetime - overhead);
+  if (params.hasMovetime || params.movetime > 0) {
+    const int64_t mt = std::max<int64_t>(1, clampMs(params.movetime));
+    const int64_t available =
+        std::max<int64_t>(1, mt - std::max<int64_t>(0, config_.moveOverheadMs));
     result.softLimit = available;
     result.hardLimit = available;
     result.emergencyHardLimit = result.hardLimit;
@@ -190,8 +198,10 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   // Get our time and increment
   // =============================================
   int64_t myTime = (side == Color::WHITE) ? params.wtime : params.btime;
-  int64_t myInc = (side == Color::WHITE) ? params.winc : params.binc;
-  const int64_t oppTime = (side == Color::WHITE) ? params.btime : params.wtime;
+  int64_t myInc = clampMs((side == Color::WHITE) ? params.winc : params.binc);
+  const int64_t oppTime =
+      clampMs((side == Color::WHITE) ? params.btime : params.wtime);
+  const int64_t initialTimeMs = clampMs(params.initialTimeMs);
   const bool hasMyTime =
       (side == Color::WHITE) ? params.hasWTime : params.hasBTime;
   const bool hasOppTime =
@@ -219,26 +229,29 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
     return result;
   }
 
+  myTime = clampMs(myTime);
+
   // Increment-only (no clock specified)
   if (myTime <= 0) {
     myTime = myInc;
   }
 
   // Detect time control from game's true effective clock when known
-  const int64_t gameBaseMs = std::max(myTime, params.initialTimeMs);
+  const int64_t gameBaseMs = std::max(myTime, initialTimeMs);
   result.control = detectTimeControl(gameBaseMs, myInc);
   const float longGameFactor =
-      computeLongGameFactor(myTime, myInc, params.initialTimeMs);
+      computeLongGameFactor(myTime, myInc, initialTimeMs);
   result.longGameFactor = longGameFactor;
 
   // =============================================
   // Correspondence game handling
   // =============================================
-  if (result.control == TimeControl::CORRESPONDENCE) {
-    // Cap at reasonable time while strictly respecting remaining clock
+  constexpr int64_t MAX_CORR_TIME = 60000; // 60 seconds
+  if (result.control == TimeControl::CORRESPONDENCE && myTime > 600000LL) {
+    // Cap at reasonable time while strictly respecting remaining clock;
+    // when low on time (<= 10 min), fall through to normal pacing/panic.
     const int64_t availableTime =
         std::max<int64_t>(1, myTime - config_.moveOverheadMs);
-    constexpr int64_t MAX_CORR_TIME = 60000; // 60 seconds
     result.hardLimit = std::min(MAX_CORR_TIME, availableTime);
     result.softLimit = std::min(MAX_CORR_TIME / 2, result.hardLimit);
     result.emergencyHardLimit = result.hardLimit;
@@ -271,7 +284,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
                                   std::min(15, std::max(0, movesRemaining - 1)));
   const int64_t maxReserve = std::max<int64_t>(
       400, static_cast<int64_t>(std::lround(1200.0f * longGameFactor)));
-  const int64_t sdReserve = (myInc == 0 && params.movestogo == 0)
+  const int64_t sdReserve = (myInc == 0 && params.movestogo <= 0)
                                 ? std::min<int64_t>(maxReserve, availableTime / 12)
                                 : 0;
   const int64_t pacedTime =
@@ -340,7 +353,7 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
       (static_cast<float>(baseTime) * totalMultiplier * openDamp +
        static_cast<float>(incBonus) * incOpenDamp) *
       behindFactor);
-  if (params.ponderEnabled && params.movestogo == 0 &&
+  if (params.ponderEnabled && params.movestogo <= 0 &&
       myTime > config_.panicThresholdMs) {
     undampedOpt = (undampedOpt * 5) / 4;
     rawOpt = (rawOpt * 5) / 4;
@@ -430,7 +443,14 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
   }
 
   // Enforce safe bounds: never exceed availableTime and preserve soft <= optimal <= hard
-  const int64_t safeMin = std::min<int64_t>(config_.minTimeMs, availableTime);
+  const int64_t safeMin =
+      (myTime < config_.ultraPanicMs)
+          ? 1LL
+          : std::min<int64_t>(config_.minTimeMs, availableTime);
+  if (result.control == TimeControl::CORRESPONDENCE) {
+    result.softLimit = std::min(result.softLimit, MAX_CORR_TIME / 2);
+    result.hardLimit = std::min(result.hardLimit, MAX_CORR_TIME);
+  }
   result.softLimit = std::clamp(result.softLimit, safeMin, availableTime);
   result.hardLimit = std::clamp(std::max(result.hardLimit, result.softLimit),
                                 safeMin, availableTime);
@@ -445,6 +465,10 @@ TimeManager::TimeAllocation TimeManager::calculate(const SearchParams &params,
         std::max(result.hardLimit, std::min(maxTime, (result.hardLimit * 3) / 2));
     result.emergencyHardLimit =
         std::clamp(failLowCap, result.hardLimit, availableTime);
+    if (result.control == TimeControl::CORRESPONDENCE) {
+      result.emergencyHardLimit =
+          std::min(result.emergencyHardLimit, MAX_CORR_TIME);
+    }
   }
 
   return result;

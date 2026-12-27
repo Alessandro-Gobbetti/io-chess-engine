@@ -49,12 +49,14 @@ private:
   uint64_t localTtHits_ = 0;         ///< TT hits by this thread.
   int localSelDepth_ = 0;            ///< Maximum selective depth reached by this thread.
   static constexpr uint64_t NODE_FLUSH_INTERVAL = 1024; ///< How often to flush local stats to the shared global counters.
+  uint64_t nodeFlushInterval_ = NODE_FLUSH_INTERVAL; ///< Cached per-search flush cadence (tighter for small node limits).
+  uint64_t maxNodesLimit_ = 0;       ///< Cached per-search node limit (avoids per-node atomic loads).
 
   // Time management
   TimeManager timeManager_;                  ///< Manages time limits and soft/hard stops.
   TimeManager::TimeAllocation timeAlloc_{};  ///< Pre-calculated time allocation constraints.
-  float lastEvalCp_ = 0.0f;                  ///< Last evaluation score in centipawns (used for time decisions).
-  bool hasLastEvalCp_ = false;               ///< True once lastEvalCp_ reflects a completed timed search.
+  std::atomic<float> lastEvalCp_{0.0f};      ///< Last evaluation score in centipawns (used for time decisions).
+  std::atomic<bool> hasLastEvalCp_{false};   ///< True once lastEvalCp_ reflects a completed timed search.
   float prevMoveEvalCp_ = 0.0f;              ///< Previous move's completed evaluation (for cross-move fallingEval).
   bool hasPrevMoveEval_ = false;             ///< True when prevMoveEvalCp_ is valid for fallingEval.
   int64_t lastIterDurationMs_ = 0;           ///< Wall-clock duration of the latest completed root iteration (ms).
@@ -124,6 +126,7 @@ private:
   bool prepared_ = false; ///< True if prepareSearch() already initialized this search.
   int nmpMinPly_ = 0; ///< Minimum ply allowed for NMP (prevents recursive NMP during verification).
   int nmpVerifPly_ = -1; ///< Active ply performing NMP zugzwang verification (skips TT cutoff at this ply).
+  int lastNullPly_ = -1; ///< Most recent ply where a null move was played (-1 if none on active path).
 
   std::vector<Move> searchMoves_; ///< Restricts the search to only these root moves (used for 'searchmoves' command).
   std::vector<Move> excludedRootMoves_; ///< Root moves already searched for higher-ranked PVs at current depth.
@@ -202,11 +205,13 @@ public:
   /**
    * @brief Returns the last completed root evaluation in centipawns.
    */
-  float lastEvalCp() const { return lastEvalCp_; }
+  float lastEvalCp() const {
+    return lastEvalCp_.load(std::memory_order_relaxed);
+  }
 
   void setLastEvalCp(float cp) {
-    lastEvalCp_ = cp;
-    hasLastEvalCp_ = true;
+    lastEvalCp_.store(cp, std::memory_order_relaxed);
+    hasLastEvalCp_.store(true, std::memory_order_relaxed);
   }
 
   /**
@@ -413,7 +418,7 @@ private:
    * @brief Checks if the given score is within the checkmate score range.
    */
   bool isMateScore(int score) const {
-    return std::abs(score) >= SearchConstants::MATE_IN_MAX - SearchConstants::MAX_PLY;
+    return std::abs(score) >= SearchConstants::MATE_IN_MAX;
   }
 
   /**

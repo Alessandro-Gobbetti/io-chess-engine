@@ -9,10 +9,7 @@
 #include "MovePicker.h"
 #include "Negamax.h"
 #include "SearchHeuristics.h"
-#include "../tablebases/Tablebase.h"
 #include <algorithm>
-#include <cmath>
-#include <cstring>
 
 using namespace SearchConstants;
 using namespace MoveOrderConstants;
@@ -39,101 +36,48 @@ static constexpr int LVA_VALUES[7] = {
 
 int MovePicker::scoreMove(const Move &move, const Board &board,
                           const Negamax *search, bool isCapture) {
-  if (isCapture) {
-    // Promotion bonus: prioritize queen promotions and capture-promotions
-    int promoBonus = 0;
-    if (move.typeOf() == Move::PROMOTION) {
-      PieceType pt = move.promotionType();
-      if (pt == PieceType::QUEEN) {
-        promoBonus = 4096;
-      } else if (pt == PieceType::ROOK) {
-        promoBonus = 2048;
-      } else if (pt == PieceType::BISHOP || pt == PieceType::KNIGHT) {
-        promoBonus = 1024;
-      }
-    }
-
-    // MVV-LVA for captures (using piece values instead of enum indices)
-    Piece attacker = board.at(move.from());
-    int toSq = move.to().index();
-    int capturedType = 6; // NONE
-    if (move.typeOf() == Move::ENPASSANT) {
-      capturedType = static_cast<int>(PieceType::PAWN);
-    } else {
-      Piece captured = board.at(move.to());
-      if (captured != Piece::NONE) {
-        capturedType = static_cast<int>(captured.type());
-      }
-    }
-    int attackerType = static_cast<int>(attacker.type());
-    int attackerPiece = static_cast<int>(attacker);
-
-    int capHistory = 0;
-    if (capturedType < 7 && attackerPiece < 12) {
-      capHistory = (*captureHist_)[attackerPiece][toSq][capturedType];
-    }
-
-    return CAPTURE_BASE + promoBonus + (MVV_LVA_VALUES[capturedType] * 4) +
-           (capHistory / 8) - (LVA_VALUES[attackerType] / 16);
-  } else {
-    // Quiet moves: threat-conditioned history score + continuation history
-    int fromSq = move.from().index();
-    int toSq = move.to().index();
-    int stm = static_cast<int>(board.sideToMove());
-    int fromThreat = (enemyPawnThreats_ & (1ULL << fromSq)) ? 1 : 0;
-    int toThreat = (enemyPawnThreats_ & (1ULL << toSq)) ? 1 : 0;
-    int baseScore = (*history_)[stm][fromThreat][toThreat][fromSq][toSq];
-    Piece movingPiece = board.at(move.from());
-    int piece = static_cast<int>(movingPiece);
-    int pt = static_cast<int>(movingPiece.type());
-
-    if (pt < 6) {
-      baseScore += search->h_->pawnHist_[stm][pawnKey_ & 511][pt][toSq];
-    }
-
-    if (ply_ >= 1) {
-      Move prev1 = search->prevMove_[ply_ - 1];
-      if (prev1 != Move(0) && search->prevPiece_[ply_ - 1] != Piece::NONE) {
-        int pPiece1 = static_cast<int>(search->prevPiece_[ply_ - 1]);
-        int pTo1 = prev1.to().index();
-        baseScore += search->h_->contHist_[pPiece1][pTo1][piece][toSq];
-      }
-    }
-    if (ply_ >= 2) {
-      Move prev2 = search->prevMove_[ply_ - 2];
-      if (prev2 != Move(0) && search->prevPiece_[ply_ - 2] != Piece::NONE) {
-        int pPiece2 = static_cast<int>(search->prevPiece_[ply_ - 2]);
-        int pTo2 = prev2.to().index();
-        baseScore += search->h_->contHist_[pPiece2][pTo2][piece][toSq];
-      }
-    }
-    if (ply_ >= 3) {
-      Move prev3 = search->prevMove_[ply_ - 3];
-      if (prev3 != Move(0) && search->prevPiece_[ply_ - 3] != Piece::NONE) {
-        int pPiece3 = static_cast<int>(search->prevPiece_[ply_ - 3]);
-        int pTo3 = prev3.to().index();
-        baseScore += search->h_->contHist_[pPiece3][pTo3][piece][toSq];
-      }
-    }
-    if (ply_ >= 4) {
-      Move prev4 = search->prevMove_[ply_ - 4];
-      if (prev4 != Move(0) && search->prevPiece_[ply_ - 4] != Piece::NONE) {
-        int pPiece4 = static_cast<int>(search->prevPiece_[ply_ - 4]);
-        int pTo4 = prev4.to().index();
-        baseScore += search->h_->contHist_[pPiece4][pTo4][piece][toSq];
-      }
-    }
-    if (ply_ >= 6) {
-      Move prev6 = search->prevMove_[ply_ - 6];
-      if (prev6 != Move(0) && search->prevPiece_[ply_ - 6] != Piece::NONE) {
-        int pPiece6 = static_cast<int>(search->prevPiece_[ply_ - 6]);
-        int pTo6 = prev6.to().index();
-        baseScore += search->h_->contHist_[pPiece6][pTo6][piece][toSq];
-      }
-    }
-
-    return baseScore;
+  (void)search;
+  if (!isCapture) {
+    return 0;
   }
+
+  // Promotion bonus: QUEEN > KNIGHT > ROOK > BISHOP
+  int promoBonus = 0;
+  if (move.typeOf() == Move::PROMOTION) {
+    PieceType pt = move.promotionType();
+    if (pt == PieceType::QUEEN) {
+      promoBonus = 4096;
+    } else if (pt == PieceType::KNIGHT) {
+      promoBonus = 1536;
+    } else if (pt == PieceType::ROOK) {
+      promoBonus = 512;
+    } else if (pt == PieceType::BISHOP) {
+      promoBonus = 256;
+    }
+  }
+
+  // MVV-LVA for captures (using piece values instead of enum indices)
+  Piece attacker = board.at(move.from());
+  int toSq = move.to().index();
+  int capturedType = 6; // NONE
+  if (move.typeOf() == Move::ENPASSANT) {
+    capturedType = static_cast<int>(PieceType::PAWN);
+  } else {
+    Piece captured = board.at(move.to());
+    if (captured != Piece::NONE) {
+      capturedType = static_cast<int>(captured.type());
+    }
+  }
+  int attackerType = static_cast<int>(attacker.type());
+  int attackerPiece = static_cast<int>(attacker);
+
+  int capHistory = 0;
+  if (captureHist_ && capturedType < 7 && attackerPiece < 12) {
+    capHistory = (*captureHist_)[attackerPiece][toSq][capturedType];
+  }
+
+  return CAPTURE_BASE + promoBonus + (MVV_LVA_VALUES[capturedType] * 4) +
+         (capHistory / 8) - (LVA_VALUES[attackerType] / 16);
 }
 
 Move MovePicker::nextMove(const Board &board, const Negamax *search,
@@ -160,6 +104,14 @@ Move MovePicker::nextMove(const Board &board, const Negamax *search,
 
       if (move == ttMove_)
         continue;
+
+      if (move.typeOf() == Move::PROMOTION) {
+        const PieceType pt = move.promotionType();
+        if (pt == PieceType::ROOK || pt == PieceType::BISHOP) {
+          badCaptures_[badCaptureCount_++] = move;
+          continue;
+        }
+      }
 
       int seeThreshold = 0;
       if (captureHist_ && move.typeOf() != Move::PROMOTION) {
@@ -409,7 +361,7 @@ void MovePicker::generateAndScoreQuiets(const Board &board,
     enemyPawnThreats_ = *enemyAttacksPtr_;
   }
   const uint64_t enemyPawnAtt =
-      enemyPawnAttacksPtr_
+      (enemyAttacksPtr_ && hasEnemyAttacksPtr_ && enemyPawnAttacksPtr_)
           ? *enemyPawnAttacksPtr_
           : Negamax::computeEnemyPawnAttacks(board, board.sideToMove());
   auto *checkInfo = static_cast<Negamax::CheckInfo *>(checkInfoPtr_);

@@ -119,13 +119,25 @@ Move MCTS::startSearch(Board &root, const SearchParams &params) {
     MCTSNode *leaf = selection(root_.get(), boardCopy, pathHashes);
 
     // Expansion & simulation without redundant move generation:
-    // Expand on revisit (visits > 0) so first visit evaluates the leaf once.
+    // Expand on revisit (visits > 0) and descend into the first new child so
+    // the parent leaf is not double-evaluated; reuse cached terminal values.
     float value = 0.5f;
-    if (!leaf->expanded && leaf->visits > 0) {
+    if (leaf->isTerminal) {
+      value = leaf->terminalValue;
+    } else if (!leaf->expanded && leaf->visits > 0) {
       bool terminal = false;
       float termVal = 0.5f;
       expansion(leaf, boardCopy, pathHashes, terminal, termVal);
-      value = terminal ? termVal : simulation(boardCopy, pathHashes, true);
+      if (terminal) {
+        value = termVal;
+      } else if (!leaf->children.empty()) {
+        pathHashes.push_back(boardCopy.hash());
+        leaf = leaf->children[0].get();
+        boardCopy.makeMove(leaf->move);
+        value = simulation(boardCopy, pathHashes, false);
+      } else {
+        value = simulation(boardCopy, pathHashes, true);
+      }
     } else {
       value = simulation(boardCopy, pathHashes, false);
     }
@@ -211,6 +223,8 @@ void MCTS::expansion(MCTSNode *node, Board &board,
     node->expanded = true;
     outTerminal = true;
     outTerminalValue = cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
+    node->isTerminal = true;
+    node->terminalValue = outTerminalValue;
     return;
   }
 
@@ -225,6 +239,8 @@ void MCTS::expansion(MCTSNode *node, Board &board,
         board.inCheck()
             ? 0.0f
             : cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
+    node->isTerminal = true;
+    node->terminalValue = outTerminalValue;
     return;
   }
 
@@ -232,6 +248,8 @@ void MCTS::expansion(MCTSNode *node, Board &board,
     node->expanded = true;
     outTerminal = true;
     outTerminalValue = cpToWinProb(static_cast<float>(evalCtx_.drawScore(board)));
+    node->isTerminal = true;
+    node->terminalValue = outTerminalValue;
     return;
   }
 

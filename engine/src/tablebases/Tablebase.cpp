@@ -10,9 +10,11 @@
 extern "C" {
 #include "../../external/fathom/src/tbprobe.h"
 }
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 
 namespace Tablebase {
@@ -23,9 +25,10 @@ static std::mutex tbRootMutex_;
 
 bool init(const std::string &path) {
   std::lock_guard<std::mutex> lock(tbRootMutex_);
+  initialized_.store(false, std::memory_order_release);
+  maxPieces_.store(0, std::memory_order_release);
+
   if (path.empty() || path == "<empty>") {
-    initialized_.store(false, std::memory_order_release);
-    maxPieces_.store(0, std::memory_order_release);
     tb_free();
     std::cout << "info string TB: disabled (empty path)" << std::endl;
     return false;
@@ -42,8 +45,6 @@ bool init(const std::string &path) {
               << " piece tables from " << path << std::endl;
     return true;
   } else {
-    initialized_.store(false, std::memory_order_release);
-    maxPieces_.store(0, std::memory_order_release);
     tb_free();
     std::cout << "info string TB: failed to initialize from " << path
               << std::endl;
@@ -61,28 +62,10 @@ void free() {
   }
 }
 
-static WDL fathomWdlToEnum(unsigned wdl_raw) {
-  switch (wdl_raw) {
-  case TB_WIN:
-    return WDL::WIN;
-  case TB_CURSED_WIN:
-    return WDL::CURSED_WIN;
-  case TB_DRAW:
-    return WDL::DRAW;
-  case TB_BLESSED_LOSS:
-    return WDL::BLESSED_LOSS;
-  case TB_LOSS:
-    return WDL::LOSS;
-  default:
-    return WDL::DRAW;
-  }
-}
-
-static Move fathomResultToMove(unsigned res, const Board &board) {
-  unsigned from = TB_GET_FROM(res);
-  unsigned to = TB_GET_TO(res);
-  unsigned promotes = TB_GET_PROMOTES(res);
-  unsigned ep = TB_GET_EP(res);
+static Move fathomTbMoveToMove(TbMove tbMove, const Board &board) {
+  unsigned from = TB_MOVE_FROM(tbMove);
+  unsigned to = TB_MOVE_TO(tbMove);
+  unsigned promotes = TB_MOVE_PROMOTES(tbMove);
 
   Square fromSq = Square(static_cast<Square::underlying>(from));
   Square toSq = Square(static_cast<Square::underlying>(to));
@@ -110,9 +93,9 @@ static Move fathomResultToMove(unsigned res, const Board &board) {
   }
 
   Piece movingPiece = board.at(fromSq);
-  if (ep != 0 || (movingPiece.type() == PieceType::PAWN &&
-                  board.enpassantSq() != Square::underlying::NO_SQ &&
-                  toSq == board.enpassantSq())) {
+  if (movingPiece.type() == PieceType::PAWN &&
+      board.enpassantSq() != Square::underlying::NO_SQ &&
+      toSq == board.enpassantSq()) {
     return Move::make<Move::ENPASSANT>(fromSq, toSq);
   }
 
@@ -207,8 +190,12 @@ probeRoot(const Board &board, std::vector<RootMoveResult> *allMoves) {
   const Color us = board.sideToMove();
   if (board.isAttacked(board.kingSq(~us), us))
     return std::nullopt;
+  if (!(board.pieces(PieceType::PAWN) &
+        Bitboard(0xFF000000000000FFULL))
+           .empty())
+    return std::nullopt;
 
-  // Fathom's tb_probe_root is not thread-safe
+  // Fathom's root DTZ probing is not thread-safe
   std::lock_guard<std::mutex> lock(tbRootMutex_);
 
   // Get bitboards - Fathom expects combined bitboards for both colors
@@ -223,44 +210,77 @@ probeRoot(const Board &board, std::vector<RootMoveResult> *allMoves) {
   uint64_t knights = board.pieces(PieceType::KNIGHT).getBits();
   uint64_t pawns = board.pieces(PieceType::PAWN).getBits();
 
-  // Pass the actual 50-move clock so tb_probe_root accounts for cursed wins /
-  // blessed losses and selects DTZ-optimal moves under 50-move pressure.
-  unsigned rule50 = static_cast<unsigned>(board.halfMoveClock());
+  // Clamp rule50 to avoid uint8_t wrap-around inside Fathom (tbprobe.c casts
+  // rule50 to uint8_t).
+  unsigned rule50 =
+      std::min<unsigned>(static_cast<unsigned>(board.halfMoveClock()), 200u);
   unsigned ep = (board.enpassantSq() != Square::underlying::NO_SQ)
                     ? board.enpassantSq().index()
                     : 0;
   bool turn = (board.sideToMove() == Color::WHITE);
 
-  // Get castling rights
   // NOTE: Tablebase positions should NEVER have castling rights available.
   unsigned castling = 0;
 
-  // Results array for probe
-  unsigned results[TB_MAX_MOVES];
+  // Heap-allocate TbRootMoves (~100 KB) to keep thread stack usage small.
+  auto rootMoves = std::make_unique<TbRootMoves>();
+  rootMoves->size = 0;
 
-  unsigned result =
-      tb_probe_root(white, black, kings, queens, rooks, bishops, knights, pawns,
-                    rule50, castling, ep, turn, results);
+  // hasRepeated=true, useRule50=true ranks wins strictly by 1000 - (dtz + cnt50),
+  // separating certain wins (<=99, rank>=901) from borderline wins (==100, rank==900).
+  int ok = tb_probe_root_dtz(white, black, kings, queens, rooks, bishops,
+                             knights, pawns, rule50, castling, ep, turn,
+                             /*hasRepeated=*/true, /*useRule50=*/true,
+                             rootMoves.get());
 
-  if (result == TB_RESULT_FAILED || result == TB_RESULT_CHECKMATE ||
-      result == TB_RESULT_STALEMATE) {
+  if (!ok || rootMoves->size == 0) {
     return std::nullopt;
   }
 
-  Move bestMove = fathomResultToMove(result, board);
-  WDL wdl_result = fathomWdlToEnum(TB_GET_WDL(result));
-  int dtz = static_cast<int>(TB_GET_DTZ(result));
+  const int cnt50 = static_cast<int>(rule50);
+  int32_t bestRank = -100000;
+  Move bestMove = Move(0);
+  WDL bestWdl = WDL::DRAW;
+  int bestDtz = 0;
 
-  if (allMoves) {
-    for (unsigned i = 0; i < TB_MAX_MOVES && results[i] != TB_RESULT_FAILED;
-         ++i) {
-      allMoves->push_back({fathomResultToMove(results[i], board),
-                           fathomWdlToEnum(TB_GET_WDL(results[i])),
-                           static_cast<int>(TB_GET_DTZ(results[i]))});
+  for (unsigned i = 0; i < rootMoves->size && i < TB_MAX_MOVES; ++i) {
+    const TbRootMove &rm = rootMoves->moves[i];
+    const int32_t r = rm.tbRank;
+    WDL moveWdl;
+    int moveDtz = 0;
+
+    if (r >= 900) {
+      moveWdl = WDL::WIN;
+      moveDtz = std::max(1, (1000 - r) - cnt50);
+    } else if (r > 0) {
+      moveWdl = WDL::CURSED_WIN;
+      moveDtz = std::max(1, (1000 - r) - cnt50);
+    } else if (r == 0) {
+      moveWdl = WDL::DRAW;
+      moveDtz = 0;
+    } else if (r > -900) {
+      moveWdl = WDL::BLESSED_LOSS;
+      moveDtz = std::max(1, (r + 1000) - cnt50);
+    } else {
+      moveWdl = WDL::LOSS;
+      moveDtz = (r > -1000) ? std::max(1, (r + 1000) - cnt50)
+                            : std::max(1, (100 - cnt50) / 2);
+    }
+
+    const Move m = fathomTbMoveToMove(rm.move, board);
+    if (allMoves) {
+      allMoves->push_back({m, moveWdl, moveDtz});
+    }
+
+    if (i == 0 || r > bestRank) {
+      bestRank = r;
+      bestMove = m;
+      bestWdl = moveWdl;
+      bestDtz = moveDtz;
     }
   }
 
-  return std::make_tuple(bestMove, wdl_result, dtz);
+  return std::make_tuple(bestMove, bestWdl, bestDtz);
 }
 
 int wdlToScore(WDL wdl, int mate_ply) {

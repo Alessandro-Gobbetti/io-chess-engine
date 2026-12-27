@@ -89,17 +89,39 @@ inline void route_top2_base_experts(const FactorizedInput &inp, int &e0,
   }
 }
 
-/**
- * @brief Bitboard-native overload identifying top 2 experts from CompactFactorizedInput.
- */
-inline void route_top2_base_experts(const CompactFactorizedInput &inp, int &e0,
-                                    int &e1, float &w0, float &w1) {
-  using FE = FactorizedFeatureExtractor;
+namespace detail {
+inline float sigmoid_f(float x) {
+  const float clamped = std::clamp(x, -80.0f, 80.0f);
+  return 1.0f / (1.0f + std::exp(-clamped));
+}
 
-  auto sigmoid_f = [](float x) {
-    const float clamped = std::clamp(x, -80.0f, 80.0f);
-    return 1.0f / (1.0f + std::exp(-clamped));
-  };
+inline const std::array<float, 69> &tactical_strength_lut() {
+  static_assert(ExpertRouter::CCT_WEIGHT_CHECK == 10.0f &&
+                    ExpertRouter::CCT_WEIGHT_MAJOR_THREAT == 3.0f &&
+                    ExpertRouter::PIECE_VALUE_PAWN == 1.0f &&
+                    ExpertRouter::PIECE_VALUE_KNIGHT == 3.0f &&
+                    ExpertRouter::PIECE_VALUE_BISHOP == 3.0f &&
+                    ExpertRouter::PIECE_VALUE_ROOK == 5.0f &&
+                    ExpertRouter::PIECE_VALUE_QUEEN == 9.0f,
+                "CCT integer LUT assumes integer ExpertRouter CCT weights");
+  static const std::array<float, 69> kLut = []() {
+    std::array<float, 69> lut{};
+    for (int cct = 0; cct < 69; ++cct) {
+      lut[(size_t)cct] = sigmoid_f(
+          (static_cast<float>(cct) - ExpertRouter::CCT_STRATEGIC_THRESHOLD) /
+              (ExpertRouter::CCT_TACTICAL_THRESHOLD -
+               ExpertRouter::CCT_STRATEGIC_THRESHOLD) *
+              4.0f -
+          2.0f);
+    }
+    return lut;
+  }();
+  return kLut;
+}
+
+inline void compute_top2_raw_base(const CompactFactorizedInput &inp, int &e0,
+                                  int &e1, float &r0, float &r1) {
+  using FE = FactorizedFeatureExtractor;
 
   const float phase = inp.global[FE::PHASE];
   const float endgame_factor =
@@ -122,53 +144,48 @@ inline void route_top2_base_experts(const CompactFactorizedInput &inp, int &e0,
       inp.branchBits[FE::THEM_QUEEN][FE::ATTACKS] |
       inp.branchBits[FE::THEM_KING][FE::ATTACKS];
 
-  float cct = 0.0f;
+  int cct = 0;
   if ((them_attacks & inp.branchBits[FE::US_KING][FE::PRESENCE]) != 0ULL)
-    cct += ExpertRouter::CCT_WEIGHT_CHECK;
+    cct += 10;
   if ((us_attacks & inp.branchBits[FE::THEM_KING][FE::PRESENCE]) != 0ULL)
-    cct += ExpertRouter::CCT_WEIGHT_CHECK;
+    cct += 10;
 
   if ((us_attacks & inp.branchBits[FE::THEM_PAWN][FE::PRESENCE]) != 0ULL)
-    cct += ExpertRouter::PIECE_VALUE_PAWN;
+    cct += 1;
   if ((us_attacks & inp.branchBits[FE::THEM_KNIGHT][FE::PRESENCE]) != 0ULL)
-    cct += ExpertRouter::PIECE_VALUE_KNIGHT;
+    cct += 3;
   if ((us_attacks & inp.branchBits[FE::THEM_BISHOP][FE::PRESENCE]) != 0ULL)
-    cct += ExpertRouter::PIECE_VALUE_BISHOP;
+    cct += 3;
   const bool them_rook_threatened =
       (us_attacks & inp.branchBits[FE::THEM_ROOK][FE::PRESENCE]) != 0ULL;
   const bool them_queen_threatened =
       (us_attacks & inp.branchBits[FE::THEM_QUEEN][FE::PRESENCE]) != 0ULL;
   if (them_rook_threatened)
-    cct += ExpertRouter::PIECE_VALUE_ROOK;
+    cct += 5;
   if (them_queen_threatened)
-    cct += ExpertRouter::PIECE_VALUE_QUEEN;
+    cct += 9;
 
   if ((them_attacks & inp.branchBits[FE::US_PAWN][FE::PRESENCE]) != 0ULL)
-    cct += ExpertRouter::PIECE_VALUE_PAWN;
+    cct += 1;
   if ((them_attacks & inp.branchBits[FE::US_KNIGHT][FE::PRESENCE]) != 0ULL)
-    cct += ExpertRouter::PIECE_VALUE_KNIGHT;
+    cct += 3;
   if ((them_attacks & inp.branchBits[FE::US_BISHOP][FE::PRESENCE]) != 0ULL)
-    cct += ExpertRouter::PIECE_VALUE_BISHOP;
+    cct += 3;
   const bool us_rook_threatened =
       (them_attacks & inp.branchBits[FE::US_ROOK][FE::PRESENCE]) != 0ULL;
   const bool us_queen_threatened =
       (them_attacks & inp.branchBits[FE::US_QUEEN][FE::PRESENCE]) != 0ULL;
   if (us_rook_threatened)
-    cct += ExpertRouter::PIECE_VALUE_ROOK;
+    cct += 5;
   if (us_queen_threatened)
-    cct += ExpertRouter::PIECE_VALUE_QUEEN;
+    cct += 9;
 
   if (us_rook_threatened || us_queen_threatened)
-    cct += ExpertRouter::CCT_WEIGHT_MAJOR_THREAT;
+    cct += 3;
   if (them_rook_threatened || them_queen_threatened)
-    cct += ExpertRouter::CCT_WEIGHT_MAJOR_THREAT;
+    cct += 3;
 
-  const float tactical_strength = sigmoid_f(
-      (cct - ExpertRouter::CCT_STRATEGIC_THRESHOLD) /
-          (ExpertRouter::CCT_TACTICAL_THRESHOLD -
-           ExpertRouter::CCT_STRATEGIC_THRESHOLD) *
-          4.0f -
-      2.0f);
+  const float tactical_strength = tactical_strength_lut()[(size_t)cct];
 
   const float major_mat =
       (inp.global[FE::US_MAT_ROOK] + inp.global[FE::THEM_MAT_ROOK]) * 2.0f *
@@ -200,8 +217,8 @@ inline void route_top2_base_experts(const CompactFactorizedInput &inp, int &e0,
 
   e0 = 0;
   e1 = 1;
-  float r0 = raw_base[0];
-  float r1 = raw_base[1];
+  r0 = raw_base[0];
+  r1 = raw_base[1];
   if (r1 > r0) {
     std::swap(e0, e1);
     std::swap(r0, r1);
@@ -219,16 +236,47 @@ inline void route_top2_base_experts(const CompactFactorizedInput &inp, int &e0,
       e1 = e;
     }
   }
+}
+} // namespace detail
 
-  // Collapse directly when r0 - r1 >= ln(4), avoiding std::exp completely.
+/**
+ * @brief Bitboard-native overload identifying top 2 experts from CompactFactorizedInput.
+ * Returns uncollapsed top-2 weights matching the FactorizedInput overload.
+ */
+inline void route_top2_base_experts(const CompactFactorizedInput &inp, int &e0,
+                                    int &e1, float &w0, float &w1) {
+  float r0 = 0.0f;
+  float r1 = 0.0f;
+  detail::compute_top2_raw_base(inp, e0, e1, r0, r1);
   const float diff = r1 - r0;
-  if (diff <= -1.38629436f) {
+  w0 = 1.0f / (1.0f + std::exp(diff));
+  w1 = 1.0f - w0;
+}
+
+/**
+ * @brief Fused route + dominant-expert collapse for CompactFactorizedInput.
+ * Avoids std::exp when the primary expert already meets dominantExpertCutoff.
+ */
+inline int route_and_collapse_top2_base_experts(
+    const CompactFactorizedInput &inp, int &e0, int &e1, float &w0, float &w1,
+    float dominantExpertCutoff = 0.8f) {
+  float r0 = 0.0f;
+  float r1 = 0.0f;
+  detail::compute_top2_raw_base(inp, e0, e1, r0, r1);
+  if (dominantExpertCutoff <= 0.5f) {
     w0 = 1.0f;
     w1 = 0.0f;
-  } else {
-    w0 = 1.0f / (1.0f + std::exp(diff));
-    w1 = 1.0f - w0;
+    return 1;
   }
+  const float diff = r1 - r0;
+  if (dominantExpertCutoff == 0.8f && diff <= -1.38629436f) {
+    w0 = 1.0f;
+    w1 = 0.0f;
+    return 1;
+  }
+  w0 = 1.0f / (1.0f + std::exp(diff));
+  w1 = 1.0f - w0;
+  return collapse_top2_if_dominant(w0, w1, dominantExpertCutoff);
 }
 
 } // namespace MoERouting

@@ -565,8 +565,16 @@ void UciProtocol::handlePosition(std::istringstream &is) {
     while (is >> token && token != "moves") {
       fen += (fen.empty() ? "" : " ") + token;
     }
+    const size_t sp = fen.find(' ');
+    int wK = 0, bK = 0;
+    for (size_t i = 0; i < (sp == std::string::npos ? fen.size() : sp); ++i) {
+      wK += (fen[i] == 'K');
+      bK += (fen[i] == 'k');
+    }
     Board parsedBoard(chess::constants::STARTPOS, options_.chess960);
-    if (fen.empty() || !parsedBoard.setFen(fen)) {
+    if (fen.empty() || wK != 1 || bK != 1 || !parsedBoard.setFen(fen) ||
+        parsedBoard.isAttacked(parsedBoard.kingSq(~parsedBoard.sideToMove()),
+                               parsedBoard.sideToMove())) {
       writeLine("info string Invalid FEN: " + fen);
       return;
     }
@@ -693,11 +701,17 @@ void UciProtocol::handleGo(std::istringstream &is) {
         params.hasBTime = true;
       }
     } else if (token == "winc") {
-      parseInt64Val(params.winc);
+      int64_t inc = 0;
+      if (parseInt64Val(inc))
+        params.winc = std::max<int64_t>(0, inc);
     } else if (token == "binc") {
-      parseInt64Val(params.binc);
+      int64_t inc = 0;
+      if (parseInt64Val(inc))
+        params.binc = std::max<int64_t>(0, inc);
     } else if (token == "movestogo") {
-      parseIntVal(params.movestogo);
+      int mtg = 0;
+      if (parseIntVal(mtg))
+        params.movestogo = std::max(0, mtg);
     } else if (token == "depth") {
       int d = SearchConstants::DEFAULT_DEPTH;
       if (parseIntVal(d)) {
@@ -707,9 +721,15 @@ void UciProtocol::handleGo(std::istringstream &is) {
     } else if (token == "nodes") {
       parseUint64Val(params.nodes);
     } else if (token == "movetime") {
-      parseInt64Val(params.movetime);
+      int64_t mt = 0;
+      if (parseInt64Val(mt)) {
+        params.movetime = std::max<int64_t>(1, mt);
+        params.hasMovetime = true;
+      }
     } else if (token == "mate") {
-      parseIntVal(params.mate);
+      int m = 0;
+      if (parseIntVal(m) && m > 0)
+        params.mate = m;
     } else if (token == "infinite") {
       params.infinite = true;
     } else if (token == "multipv") {
@@ -802,7 +822,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
 
   // Track whether this search might run forever without explicit stop.
   const bool unclockedBareGo = !params.hasTime && params.winc <= 0 &&
-                               params.binc <= 0 && params.movetime <= 0 &&
+                               params.binc <= 0 && !params.hasMovetime &&
                                !params.hasDepth && params.nodes == 0 &&
                                params.mate == 0;
   searchMayRunForever_.store(params.infinite || params.ponder ||
@@ -816,7 +836,7 @@ void UciProtocol::handleGo(std::istringstream &is) {
   // - UCI_AnalyseMode: probe books to emit candidates for book-move
   //   classification, then fall through to normal search for full evaluation.
   const bool allowBookPlay = !params.infinite && !params.hasDepth &&
-                             params.movetime == 0 && params.nodes == 0 &&
+                             !params.hasMovetime && params.nodes == 0 &&
                              params.mate == 0;
   const bool allowBook = options_.useBook && !options_.chess960 &&
                          params.searchMoves.empty() &&
@@ -1264,7 +1284,8 @@ void UciProtocol::handlePonderHit() {
       (ponderSide == Color::WHITE)
           ? (ponderParams_.hasWTime || ponderParams_.winc > 0)
           : (ponderParams_.hasBTime || ponderParams_.binc > 0);
-  const bool hasTimeParams = (hasMyTimeParam || ponderParams_.movetime > 0);
+  const bool hasTimeParams =
+      (hasMyTimeParam || ponderParams_.hasMovetime || ponderParams_.movetime > 0);
   const bool hasBoundedTarget =
       (ponderParams_.hasDepth || ponderParams_.nodes > 0 ||
        ponderParams_.mate > 0);
@@ -1318,7 +1339,7 @@ void UciProtocol::handlePonderHit() {
     preCreditSoftLimit = allocation.softLimit;
     emergencyHardLimit = allocation.emergencyHardLimit;
 
-    if (ponderParams_.movetime <= 0) {
+    if (!ponderParams_.hasMovetime && ponderParams_.movetime <= 0) {
       int64_t myTime =
           (side == Color::WHITE) ? ponderParams_.wtime : ponderParams_.btime;
       const bool hasMyTime = (side == Color::WHITE) ? ponderParams_.hasWTime
@@ -1327,8 +1348,10 @@ void UciProtocol::handlePonderHit() {
           hasMyTime ? std::max<int64_t>(1, myTime - options_.moveOverheadMs)
                     : std::max<int64_t>(1, allocation.hardLimit);
       const int64_t ponderCreditMs = (ponderElapsedMs * 3) / 4;
-      const int64_t minSoft = std::min<int64_t>(10, availableTime);
-      const int64_t minHard = std::min<int64_t>(50, availableTime);
+      const int64_t minSoft =
+          std::min<int64_t>({10LL, allocation.softLimit, availableTime});
+      const int64_t minHard =
+          std::min<int64_t>({50LL, allocation.hardLimit, availableTime});
       const bool inFailLow =
           searchData_ &&
           searchData_->mainRootFailLow.load(std::memory_order_acquire);
@@ -1392,7 +1415,8 @@ void UciProtocol::handlePonderHit() {
         searchData_->isPonder.store(false, std::memory_order_release);
       }
       emitSaved = true;
-    } else if (hasTimeParams && searchData_ && ponderParams_.movetime <= 0 &&
+    } else if (hasTimeParams && searchData_ && !ponderParams_.hasMovetime &&
+               ponderParams_.movetime <= 0 &&
                ponderParams_.multiPV <= 1 && preCreditSoftLimit > 0 &&
                ponderElapsedMs >= preCreditSoftLimit &&
                searchData_->mainThreadDepth.load(std::memory_order_acquire) >=
@@ -1400,13 +1424,6 @@ void UciProtocol::handlePonderHit() {
                searchData_->mainStableIters.load(std::memory_order_relaxed) >=
                    3 &&
                !searchData_->mainRootFailLow.load(std::memory_order_relaxed)) {
-      if (mainSearcher_) {
-        const int liveScore =
-            searchData_->mainThreadScore.load(std::memory_order_relaxed);
-        if (std::abs(liveScore) < SearchConstants::TB_WIN_IN_MAX) {
-          mainSearcher_->setLastEvalCp(static_cast<float>(liveScore));
-        }
-      }
       searchData_->isPonder.store(false, std::memory_order_release);
       needStop = true;
     } else if (hasTimeParams && searchData_) {
@@ -1432,6 +1449,8 @@ void UciProtocol::handlePonderHit() {
       // cleanly instead of aborting early.
       if (searchData_) {
         searchData_->isPonder.store(false, std::memory_order_release);
+      } else if (searcher_) {
+        needStop = true;
       }
     } else {
       if (searchData_) {
@@ -1622,10 +1641,10 @@ std::string UciProtocol::formatScore(int score) {
   using namespace SearchConstants;
 
   // Real checkmate found by search
-  if (score > MATE_IN_MAX) {
-    int movesToMate = (MATE_SCORE - score + 1) / 2;
+  if (score >= MATE_IN_MAX) {
+    int movesToMate = std::max(1, (MATE_SCORE - score + 1) / 2);
     return "mate " + std::to_string(movesToMate);
-  } else if (score < -MATE_IN_MAX) {
+  } else if (score <= -MATE_IN_MAX) {
     int movesToMate = (MATE_SCORE + score + 1) / 2;
     if (movesToMate <= 0) {
       return "mate 0";

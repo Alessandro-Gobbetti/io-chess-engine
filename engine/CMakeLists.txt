@@ -52,9 +52,11 @@ set(ENGINE_SOURCES
 if(EMSCRIPTEN)
     message(STATUS "Configuring for Emscripten (WASM)")
 
-    # Optimization flags (WASM)
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast -flto -fexceptions -msimd128 -DNDEBUG")
-    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast -flto -fexceptions -msimd128 -DNDEBUG")
+    # Optimization & runtime flags (WASM)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fexceptions -msimd128")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -msimd128")
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast -flto -DNDEBUG")
+    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} -O3 -fno-math-errno -fno-trapping-math -fno-signed-zeros -freciprocal-math -ffp-contract=fast -flto -DNDEBUG")
 
     # Build wasm engine without ONNX Runtime and require native bundle weights.
     set(IO_WASM_MODEL_PATH "${CMAKE_SOURCE_DIR}/../training/moe_cache/updated_loss_exported" CACHE PATH "Model directory embedded in wasm build")
@@ -87,7 +89,7 @@ if(EMSCRIPTEN)
         "-sMAXIMUM_MEMORY=4GB"
         "-sUSE_PTHREADS=1"
         "-sPROXY_TO_PTHREAD=1"
-        "-sPTHREAD_POOL_SIZE=8"
+        "-sPTHREAD_POOL_SIZE=10"
         "-sEXIT_RUNTIME=0"
         "-sINVOKE_RUN=0"
         "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap','callMain']"
@@ -95,7 +97,7 @@ if(EMSCRIPTEN)
         "-sMODULARIZE=1"
         "-sEXPORT_NAME=createChessEngine"
         "-sSTACK_SIZE=5242880"
-        "-sDEFAULT_PTHREAD_STACK_SIZE=1048576"
+        "-sDEFAULT_PTHREAD_STACK_SIZE=4194304"
         "SHELL:--embed-file ${IO_WASM_MODEL_PATH}/native_weights.bin@/model/native_weights.bin"
         ${WASM_EMBED_BOOK_ARGS}
     )
@@ -182,21 +184,12 @@ else()
     # Full LTO and native optimization flags are applied per target in enable_native_perf_flags.
     set(CMAKE_CXX_FLAGS_DEBUG "-g -O0")
 
-    # OpenMP (Optional, for non-Apple platforms)
-    if(NOT APPLE)
-        find_package(OpenMP QUIET)
-        if(OpenMP_CXX_FOUND)
-            link_libraries(OpenMP::OpenMP_CXX)
-            message(STATUS "OpenMP found and enabled")
-        endif()
-    endif()
-
     # Includes
-    if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
         execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE MACOS_SDK_PATH OUTPUT_STRIP_TRAILING_WHITESPACE)
         include_directories(SYSTEM "${MACOS_SDK_PATH}/usr/include/c++/v1")
     elseif(APPLE)
-        message(STATUS "Non-Clang compiler on macOS detected; skipping libc++ include injection to avoid stdlib header conflicts")
+        message(STATUS "Non-AppleClang compiler on macOS detected; skipping Apple SDK libc++ include injection")
     endif()
     include_directories(
         ${CMAKE_SOURCE_DIR}/src

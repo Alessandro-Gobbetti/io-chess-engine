@@ -67,7 +67,7 @@ public:
   void setRootColor(Color rootColor) override { rootColor_ = rootColor; }
   void setEvalScale(int base, int weight) override {
     evalScaleBase_ = base;
-    evalScaleWeight_ = weight;
+    evalScaleWeight_ = std::max(1, weight);
   }
   void setEvalNormalization(bool enable) override {
     enableEvalNormalization_ = enable;

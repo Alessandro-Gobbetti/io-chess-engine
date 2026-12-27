@@ -9,7 +9,7 @@ MODEL_DIR="${1:-${REPO_DIR}/training/latest/exported}"
 BUILD_GEN="${ENGINE_DIR}/build-pgo-gen"
 BUILD_USE="${ENGINE_DIR}/build-pgo"
 PROF_DIR="${BUILD_GEN}/pgo_profiles"
-MERGED_PROF="${BUILD_GEN}/default.profdata"
+MERGED_PROF="${BUILD_USE}/default.profdata"
 
 if [[ ! -f "${MODEL_DIR}/native_weights.bin" ]]; then
   echo "Error: native_weights.bin not found in ${MODEL_DIR}" >&2
@@ -104,6 +104,8 @@ else
     echo "Error: No .profraw profile files were generated in ${PROF_DIR}." >&2
     exit 1
   fi
+  rm -rf "${BUILD_USE}"
+  mkdir -p "${BUILD_USE}"
   if command -v xcrun >/dev/null 2>&1 && xcrun -f llvm-profdata >/dev/null 2>&1; then
     xcrun llvm-profdata merge -output="${MERGED_PROF}" "${PROF_DIR}"/*.profraw
   elif command -v llvm-profdata >/dev/null 2>&1; then
@@ -114,7 +116,6 @@ else
   fi
 
   echo "[3/3] Configuring & building PGO-optimized binary (${BUILD_USE})..."
-  rm -rf "${BUILD_USE}"
   cmake -S "${ENGINE_DIR}" -B "${BUILD_USE}" -DCMAKE_BUILD_TYPE=Release \
     -DIO_PGO_MODE=USE -DIO_PGO_PROFILE="${MERGED_PROF}"
   cmake --build "${BUILD_USE}" --target io-chess -j "${JOBS}"

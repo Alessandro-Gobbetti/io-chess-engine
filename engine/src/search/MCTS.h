@@ -27,6 +27,8 @@ struct MCTSNode {
   int visits = 0;           ///< Number of times this node has been visited.
   float valueSum = 0.0f;    ///< Cumulative value from all rollouts/evaluations passing through this node.
   bool expanded = false;    ///< True if the node's children have been generated.
+  bool isTerminal = false;  ///< True if this node is a terminal state (mate/stalemate/draw).
+  float terminalValue = 0.5f; ///< Cached terminal value from side-to-move's perspective.
 
   MCTSNode() = default;
   MCTSNode(Move m, MCTSNode *p) : move(m), parent(p) {}

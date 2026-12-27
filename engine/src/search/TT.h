@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 
 /**
  * @enum Bound
@@ -47,7 +48,7 @@ struct TTEntry {
   bool probe(uint64_t key, uint64_t &out_data) const {
     uint64_t d = __atomic_load_n(&data, __ATOMIC_RELAXED);
     uint64_t s = __atomic_load_n(&signature, __ATOMIC_RELAXED);
-    if ((s ^ d) == key) {
+    if ((s ^ d) == key && d != 0) {
       out_data = d;
       return true;
     }
@@ -96,7 +97,7 @@ struct TTEntry {
  * valuable search trees. Uses the same XOR checksum mechanism.
  */
 struct alignas(16) EvalEntry {
-  std::atomic<uint64_t> slots[2]; ///< Packed (tag48 << 16 | uint16_t(score))
+  uint64_t slots[2]; ///< Packed (tag48 << 16 | uint16_t(score))
 
   static inline uint64_t makeTag(uint64_t key) {
     const uint64_t tag = key >> 16;
@@ -111,28 +112,28 @@ struct alignas(16) EvalEntry {
     const uint64_t packed =
         (tag << 16) | static_cast<uint64_t>(static_cast<uint16_t>(score));
 
-    const uint64_t s0 = slots[0].load(std::memory_order_relaxed);
+    const uint64_t s0 = __atomic_load_n(&slots[0], __ATOMIC_RELAXED);
     if (s0 != 0ULL && (s0 >> 16) == tag) {
-      slots[0].store(packed, std::memory_order_relaxed);
+      __atomic_store_n(&slots[0], packed, __ATOMIC_RELAXED);
       return;
     }
-    const uint64_t s1 = slots[1].load(std::memory_order_relaxed);
+    const uint64_t s1 = __atomic_load_n(&slots[1], __ATOMIC_RELAXED);
     if (s1 != 0ULL && (s1 >> 16) == tag) {
-      slots[1].store(packed, std::memory_order_relaxed);
+      __atomic_store_n(&slots[1], packed, __ATOMIC_RELAXED);
       return;
     }
     if (s0 == 0ULL) {
-      slots[0].store(packed, std::memory_order_relaxed);
+      __atomic_store_n(&slots[0], packed, __ATOMIC_RELAXED);
       return;
     }
     if (s1 == 0ULL) {
-      slots[1].store(packed, std::memory_order_relaxed);
+      __atomic_store_n(&slots[1], packed, __ATOMIC_RELAXED);
       return;
     }
 
     const int dst =
         static_cast<int>(((s0 >> 16) ^ (s1 >> 16) ^ (key >> 20)) & 1ULL);
-    slots[dst].store(packed, std::memory_order_relaxed);
+    __atomic_store_n(&slots[dst], packed, __ATOMIC_RELAXED);
   }
 
   /**
@@ -141,7 +142,7 @@ struct alignas(16) EvalEntry {
   bool probe(uint64_t key, int16_t &score) const {
     const uint64_t tag = makeTag(key);
     for (int i = 0; i < 2; ++i) {
-      const uint64_t cur = slots[i].load(std::memory_order_relaxed);
+      const uint64_t cur = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
       if (cur != 0ULL && (cur >> 16) == tag) {
         score = static_cast<int16_t>(static_cast<uint16_t>(cur & 0xFFFFULL));
         return true;
@@ -162,6 +163,8 @@ struct alignas(64) Cluster {
   EvalEntry eval;     ///< Dedicated static evaluation entry.
 };
 static_assert(sizeof(Cluster) == 64, "Cluster must be exactly 64 bytes");
+static_assert(std::is_trivially_copyable_v<Cluster>,
+              "Cluster must be trivially copyable");
 
 /**
  * @class TranspositionTable
@@ -259,7 +262,8 @@ public:
    * Implements a replacement scheme based on depth and age.
    */
   void store(uint64_t key, int depth, int score, Bound bound, Move bestMove,
-             int staticEval = 0, bool ttPv = false);
+             int staticEval = SearchConstants::INVALID_EVAL,
+             bool ttPv = false);
 
   // Persistence and debugging
   void dumpToFile(const std::string &filename) const;

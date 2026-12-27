@@ -9,9 +9,10 @@
 #include "TablebaseFallback.h"
 #include "../tablebases/Tablebase.h"
 #include "../uci/UCI.h"
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <vector>
-#include <algorithm>
 
 namespace TablebaseFallback {
 
@@ -37,8 +38,9 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
     Tablebase::WDL wdl = std::get<1>(*tbResult);
     int dtz = std::get<2>(*tbResult);
 
-    // If position is a TB WIN, prefer an immediate mate-in-1 if available.
-    if (wdl == Tablebase::WDL::WIN) {
+    // If position is a TB WIN or CURSED_WIN (e.g. halfMoveClock == 100), prefer
+    // an immediate mate-in-1 if available.
+    if (wdl == Tablebase::WDL::WIN || wdl == Tablebase::WDL::CURSED_WIN) {
       Movelist legalMoves;
       MoveGen::generateLegalMoves(legalMoves, root);
       for (const Move &m : legalMoves) {
@@ -100,10 +102,13 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         return std::nullopt;
       }
 
+      const int rule50 = static_cast<int>(root.halfMoveClock());
       bool foundBlessed = false;
       Move bestBlessedMove = tbMove;
       int bestBlessedDtz = dtz;
       bool bestBlessedImmediateDraw = false;
+      bool bestBlessedPreferNonZeroing = false;
+      int bestBlessedEffectiveDtz = -1;
       bool bestBlessedRepeats = false;
       float bestBlessedScore = -1e9f;
 
@@ -116,14 +121,22 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         const bool immediateDraw =
             (testBoard.isGameOver().second == chess::GameResult::DRAW);
         const bool repeats = testBoard.isRepetition(1);
+        const Piece movingPiece = root.at(cand.move.from());
+        const bool isZeroing = (movingPiece.type() == PieceType::PAWN) ||
+                               (cand.move.typeOf() == Move::PROMOTION) ||
+                               root.isCapture(cand.move);
+        const int effectiveDtz = isZeroing ? cand.dtz : (cand.dtz + rule50);
+        const bool preferNonZeroing = (rule50 > 0 && !isZeroing);
         const float score = -evalCtx.evaluate(testBoard);
 
         bool better = !foundBlessed;
         if (!better) {
-          if (cand.dtz != bestBlessedDtz) {
-            better = (cand.dtz > bestBlessedDtz);
-          } else if (immediateDraw != bestBlessedImmediateDraw) {
+          if (immediateDraw != bestBlessedImmediateDraw) {
             better = immediateDraw;
+          } else if (preferNonZeroing != bestBlessedPreferNonZeroing) {
+            better = preferNonZeroing;
+          } else if (effectiveDtz != bestBlessedEffectiveDtz) {
+            better = (effectiveDtz > bestBlessedEffectiveDtz);
           } else if (repeats != bestBlessedRepeats) {
             better = repeats;
           } else {
@@ -136,6 +149,8 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
           bestBlessedMove = cand.move;
           bestBlessedDtz = cand.dtz;
           bestBlessedImmediateDraw = immediateDraw;
+          bestBlessedPreferNonZeroing = preferNonZeroing;
+          bestBlessedEffectiveDtz = effectiveDtz;
           bestBlessedRepeats = repeats;
           bestBlessedScore = score;
         }
@@ -357,9 +372,7 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
           if (testBoard.isRepetition(1))
             continue;
 
-          if (!foundAlternative ||
-              static_cast<int>(cand.wdl) > static_cast<int>(bestAlt.wdl) ||
-              (cand.wdl == bestAlt.wdl && cand.dtz < bestAlt.dtz)) {
+          if (!foundAlternative || cand.dtz < bestAlt.dtz) {
             bestAlt = cand;
             foundAlternative = true;
           }
@@ -459,11 +472,10 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
         }
       }
 
-      Move bestTbMove = Move(0);
-      int bestEval = -SearchConstants::INFINITE;
-
       Move bestZeroingMove = Move(0);
+      int bestZeroingTier = -1;
       int bestZeroingEval = -SearchConstants::INFINITE;
+      std::vector<Move> winningMoves;
 
       bool missingZeroingChildProbe = false;
 
@@ -486,19 +498,22 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
           continue;
         }
 
-        if (*childWdl == Tablebase::WDL::LOSS && !testBoard.isRepetition(1)) {
-          const int eval = -evalCtx.evaluate(testBoard);
+        if (*childWdl == Tablebase::WDL::LOSS) {
+          winningMoves.push_back(move);
 
-          if (isZeroingMove) {
-            if (eval > bestZeroingEval) {
+          if (isZeroingMove && !testBoard.isRepetition(1)) {
+            const bool isUnderpromo =
+                (move.typeOf() == Move::PROMOTION &&
+                 move.promotionType() != PieceType::QUEEN);
+            const int tier = isUnderpromo ? 0 : 1;
+            const int eval =
+                static_cast<int>(std::lround(-evalCtx.evaluate(testBoard)));
+            if (bestZeroingMove == Move(0) || tier > bestZeroingTier ||
+                (tier == bestZeroingTier && eval > bestZeroingEval)) {
+              bestZeroingTier = tier;
               bestZeroingEval = eval;
               bestZeroingMove = move;
             }
-          }
-
-          if (eval > bestEval) {
-            bestEval = eval;
-            bestTbMove = move;
           }
         }
       }
@@ -513,43 +528,43 @@ std::optional<Move> probeRoot(Board& root, IEvaluator& evalCtx,
               << "info string TB: WDL fallback incomplete (missing child probe for zeroing move); disabling TB for this search"
               << std::endl;
         }
-      } else {
-        const Move chosenTbMove = (bestZeroingMove != Move(0))
-                                      ? bestZeroingMove
-                                      : bestTbMove;
-
-        if (chosenTbMove != Move(0)) {
-          Piece piece = root.at(chosenTbMove.from());
-          if (piece == Piece::NONE || piece.color() != root.sideToMove()) {
-            std::lock_guard<std::mutex> lk(uciStdoutMutex());
-            std::cout
-                << "info string CRITICAL: TB Fallback selected illegal move "
-                << chess::uci::moveToUci(chosenTbMove)
-                << " (Piece: " << (int)piece.type()
-                << ", Color: " << (int)piece.color() << ")"
-                << ". Falling back to search." << std::endl;
-          } else {
-            if (shared) {
-              shared->tbHits.fetch_add(1, std::memory_order_relaxed);
-            }
-            {
-              std::lock_guard<std::mutex> lk(uciStdoutMutex());
-              std::cout << "info string TB: WDL fallback found "
-                        << chess::uci::moveToUci(chosenTbMove)
-                        << ((bestZeroingMove != Move(0)) ? " (zeroing)" : "")
-                        << std::endl;
-            }
-
-            int tbScore = Tablebase::wdlToScore(*wdl, 0);
-            if (infoCallback) {
-              std::vector<Move> pv = {chosenTbMove};
-              infoCallback(0, tbScore, 0, 0, pv, 0);
-            }
-
-            if (shared) shared->stop = true;
-            return chosenTbMove;
+      } else if (bestZeroingMove != Move(0)) {
+        Piece piece = root.at(bestZeroingMove.from());
+        if (piece == Piece::NONE || piece.color() != root.sideToMove()) {
+          std::lock_guard<std::mutex> lk(uciStdoutMutex());
+          std::cout
+              << "info string CRITICAL: TB Fallback selected illegal move "
+              << chess::uci::moveToUci(bestZeroingMove)
+              << " (Piece: " << (int)piece.type()
+              << ", Color: " << (int)piece.color() << ")"
+              << ". Falling back to search." << std::endl;
+        } else {
+          if (shared) {
+            shared->tbHits.fetch_add(1, std::memory_order_relaxed);
           }
+          {
+            std::lock_guard<std::mutex> lk(uciStdoutMutex());
+            std::cout << "info string TB: WDL fallback found "
+                      << chess::uci::moveToUci(bestZeroingMove) << " (zeroing)"
+                      << std::endl;
+          }
+
+          int tbScore = Tablebase::wdlToScore(*wdl, 0);
+          if (infoCallback) {
+            std::vector<Move> pv = {bestZeroingMove};
+            infoCallback(0, tbScore, 0, 0, pv, 0);
+          }
+
+          if (shared)
+            shared->stop = true;
+          return bestZeroingMove;
         }
+      } else if (filterMoves && !winningMoves.empty()) {
+        // Without DTZ tables, do not commit blindly to a non-zeroing move via
+        // 1-ply NN eval (a child with DTZ=100 becomes a 50-move draw once
+        // halfMoveClock increments to 1). Filter root moves to TB wins and let
+        // search make progress safely.
+        *filterMoves = std::move(winningMoves);
       }
     }
   }

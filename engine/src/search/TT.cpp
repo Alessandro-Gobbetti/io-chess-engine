@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 
 #ifdef __linux__
 #include <sys/mman.h>
@@ -57,14 +58,18 @@ TranspositionTable::~TranspositionTable() {
 
 void TranspositionTable::resize(size_t mb) {
   [[maybe_unused]] size_t oldClusterCount = clusterCount_;
-  size_t bytes = mb * 1024 * 1024;
-  size_t requested = bytes / sizeof(Cluster);
+  constexpr uint64_t kMaxClusters =
+      static_cast<uint64_t>(std::numeric_limits<size_t>::max()) /
+      sizeof(Cluster);
+  const uint64_t bytes64 = static_cast<uint64_t>(mb) * 1024ULL * 1024ULL;
+  const uint64_t requested64 =
+      std::min<uint64_t>(bytes64 / sizeof(Cluster), kMaxClusters);
+  const size_t requested = static_cast<size_t>(requested64);
 
-  // Power-of-two sizing for fast masking
-  clusterCount_ = 1;
-  while ((clusterCount_ << 1) <= requested)
-    clusterCount_ <<= 1;
-  indexMask_ = clusterCount_ - 1;
+  // Power-of-two sizing for fast masking (guarded against shift overflow)
+  size_t newClusterCount = 1;
+  while (newClusterCount <= requested / 2)
+    newClusterCount <<= 1;
 
   // Free old table
   if (table_) {
@@ -79,8 +84,10 @@ void TranspositionTable::resize(size_t mb) {
 #endif
     table_ = nullptr;
   }
+  clusterCount_ = 0;
+  indexMask_ = 0;
 
-  size_t allocSize = clusterCount_ * sizeof(Cluster);
+  size_t allocSize = newClusterCount * sizeof(Cluster);
 
 #ifdef __linux__
   // Try Linux Huge Pages first (requires: sudo sysctl -w vm.nr_hugepages=N)
@@ -90,16 +97,21 @@ void TranspositionTable::resize(size_t mb) {
 
   if (table_ != MAP_FAILED) {
     usingHugePages_ = true;
+    clusterCount_ = newClusterCount;
+    indexMask_ = clusterCount_ - 1;
     std::cout << "info string TT: Using Linux Huge Pages (" << mb << " MB, "
               << clusterCount_ << " clusters)" << std::endl;
   } else {
     usingHugePages_ = false;
+    table_ = nullptr;
     // Fallback to aligned_alloc
     table_ = static_cast<Cluster *>(aligned_alloc(64, allocSize));
     if (!table_) {
       std::cerr << "FATAL: TT allocation failed!" << std::endl;
       return;
     }
+    clusterCount_ = newClusterCount;
+    indexMask_ = clusterCount_ - 1;
     std::cout << "info string TT: Using aligned_alloc (" << mb << " MB)"
               << std::endl;
   }
@@ -111,6 +123,8 @@ void TranspositionTable::resize(size_t mb) {
     table_ = nullptr;
     return;
   }
+  clusterCount_ = newClusterCount;
+  indexMask_ = clusterCount_ - 1;
   std::cout << "info string TT: 3+1 Cluster (" << mb << " MB, " << clusterCount_
             << " clusters)" << std::endl;
 #endif
@@ -379,8 +393,6 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
       uint8_t oldDepth = TTEntry::getDepth(d);
       uint8_t oldAge = TTEntry::getAge(d);
       Bound oldBoundRaw = TTEntry::getBound(d);
-      Bound oldBound =
-          static_cast<Bound>(static_cast<uint8_t>(oldBoundRaw) & 0x3);
       Bound newBound = baseNewBound;
       const bool oldPv = (static_cast<uint8_t>(oldBoundRaw) &
                           static_cast<uint8_t>(Bound::PV_MASK)) != 0;
@@ -397,11 +409,9 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
       if (protectDeep) {
         const uint16_t oldMove = TTEntry::getMove(d);
         const uint16_t newMove = static_cast<uint16_t>(bestMove.move());
-        if ((newMove != 0 &&
-             (oldMove == 0 || (depth > 0 && newMove != oldMove))) ||
-            (ttPv && !oldPv)) {
-          uint16_t keepMove =
-              (newMove != 0 && (oldMove == 0 || depth > 0)) ? newMove : oldMove;
+        const bool backfillMove = (oldMove == 0 && newMove != 0);
+        if (backfillMove || (ttPv && !oldPv)) {
+          uint16_t keepMove = backfillMove ? newMove : oldMove;
           Bound keepBound =
               ttPv ? static_cast<Bound>(static_cast<uint8_t>(oldBoundRaw) |
                                         static_cast<uint8_t>(Bound::PV_MASK))
@@ -480,8 +490,8 @@ void TranspositionTable::store(uint64_t key, int depth, int score, Bound bound,
                                ? staticEval
                                : std::clamp(staticEval, -32000, 32000));
   replaceTarget->save(key, clampedScore, clampedEval,
-                      static_cast<uint8_t>(std::max(0, depth)), packedBound,
-                      static_cast<uint16_t>(bestMove.move()),
+                      static_cast<uint8_t>(std::clamp(depth, 0, 255)),
+                      packedBound, static_cast<uint16_t>(bestMove.move()),
                       currentAge_.load(std::memory_order_relaxed));
 }
 
@@ -567,7 +577,8 @@ bool TranspositionTable::saveFullToFile(const std::string &filename) const {
     }
 
     for (int j = 0; j < 2; ++j) {
-      dc.evalSlots[j] = cluster.eval.slots[j].load(std::memory_order_relaxed);
+      dc.evalSlots[j] =
+          __atomic_load_n(&cluster.eval.slots[j], __ATOMIC_RELAXED);
     }
 
     out.write(reinterpret_cast<const char *>(&dc), sizeof(dc));
@@ -612,8 +623,10 @@ bool TranspositionTable::loadFullFromFile(const std::string &filename) {
   for (size_t i = 0; i < clusterCount_; ++i) {
     TTDiskCluster dc{};
     in.read(reinterpret_cast<char *>(&dc), sizeof(dc));
-    if (!in)
+    if (!in) {
+      clear();
       return false;
+    }
 
     Cluster &cluster = table_[i];
     for (int j = 0; j < 3; ++j) {
@@ -624,7 +637,8 @@ bool TranspositionTable::loadFullFromFile(const std::string &filename) {
     }
 
     for (int j = 0; j < 2; ++j) {
-      cluster.eval.slots[j].store(dc.evalSlots[j], std::memory_order_relaxed);
+      __atomic_store_n(&cluster.eval.slots[j], dc.evalSlots[j],
+                       __ATOMIC_RELAXED);
     }
   }
 

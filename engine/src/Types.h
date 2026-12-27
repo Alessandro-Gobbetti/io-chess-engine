@@ -45,11 +45,6 @@ constexpr int TB_WIN_IN_MAX = TB_WIN_SCORE - 800;    ///< Threshold to detect ta
 constexpr int DRAW_SCORE = 0;                        ///< Score for a draw position.
 constexpr int CONTEMPT_FACTOR = 5;                   ///< Make draws slightly negative to encourage winning.
 
-// TT Flags
-constexpr uint8_t TT_EXACT = 0; ///< Transposition table entry is an exact score.
-constexpr uint8_t TT_ALPHA = 1; ///< Transposition table entry is an upper bound (failed low).
-constexpr uint8_t TT_BETA = 2;  ///< Transposition table entry is a lower bound (failed high).
-
 // Search defaults
 constexpr int DEFAULT_DEPTH = 100;       ///< Default maximum depth for search.
 constexpr int MAX_PLY = 128;             ///< Maximum supported plies from root.
