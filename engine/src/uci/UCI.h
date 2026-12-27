@@ -193,6 +193,8 @@ private:
   std::mutex ponderMutex_;
   bool searchChess960_ = false;
   Color lastAggressionRootColor_ = Color::NONE;
+  float lastAggressionValue_ = 0.0f;
+  bool ttHasEntries_ = false;
   int64_t gamePeakTimeMs_ = 0;
 
   // Current position

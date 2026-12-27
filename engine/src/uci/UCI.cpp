@@ -523,6 +523,8 @@ void UciProtocol::handleUciNewGame() {
   stopSearchIfRunning();
   tt_.clear();
   lastAggressionRootColor_ = Color::NONE;
+  lastAggressionValue_ = options_.aggression;
+  ttHasEntries_ = false;
   if (mainSearcher_) {
     mainSearcher_->resetHeuristics();
   }
@@ -777,18 +779,27 @@ void UciProtocol::handleGo(std::istringstream &is) {
     }
   }
 
-  // Clear TT if root STM flipped under non-zero aggression (aggression is
-  // root-relative)
-  if (std::abs(options_.aggression) > 1e-6f) {
-    if (lastAggressionRootColor_ != currentBoard_.sideToMove()) {
-      if (lastAggressionRootColor_ != Color::NONE) {
+  // Clear TT if aggression changed or root STM flipped under non-zero
+  // aggression (aggression is root-relative), avoiding redundant clears on an
+  // empty TT after ucinewgame.
+  const bool aggNonZero = std::abs(options_.aggression) > 1e-6f;
+  const bool aggChanged =
+      std::abs(options_.aggression - lastAggressionValue_) > 1e-6f;
+  if (aggNonZero || aggChanged) {
+    if (aggChanged || lastAggressionRootColor_ != currentBoard_.sideToMove()) {
+      if (ttHasEntries_) {
         tt_.clear();
+        ttHasEntries_ = false;
       }
-      lastAggressionRootColor_ = currentBoard_.sideToMove();
+      lastAggressionRootColor_ =
+          aggNonZero ? currentBoard_.sideToMove() : Color::NONE;
+      lastAggressionValue_ = options_.aggression;
     }
   } else {
     lastAggressionRootColor_ = Color::NONE;
+    lastAggressionValue_ = 0.0f;
   }
+  ttHasEntries_ = true;
 
   // Snapshot Chess960 setting for search callbacks
   searchChess960_ = options_.chess960;
