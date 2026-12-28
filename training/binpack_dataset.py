@@ -44,7 +44,7 @@ def _load_cdll() -> ctypes.CDLL:
         ctypes.c_int,
         ctypes.c_int,
         ctypes.c_int,
-        ctypes.c_int,
+        ctypes.c_double,
         ctypes.c_int,
         ctypes.c_double,
         ctypes.c_int,
@@ -88,6 +88,17 @@ def _load_cdll() -> ctypes.CDLL:
     ]
     lib.loader_inspect_file.restype = ctypes.c_int
 
+    lib.loader_featurize_fens.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_float),
+    ]
+    lib.loader_featurize_fens.restype = ctypes.c_int
+
     lib.loader_write_test_binpack.argtypes = [
         ctypes.c_char_p,
         ctypes.c_int,
@@ -117,8 +128,9 @@ class BinpackBatchLoader:
         shuffle_buffer_size: int = 1_000_000,
         num_threads: int = 4,
         min_ply: int = 8,
-        max_abs_score: int = 10000,
-        quiet_only: bool = True,
+        max_abs_score: int = 30000,
+        tactical_keep_prob: float = 0.25,
+        quiet_only: Optional[bool] = None,
         skip_in_check: bool = True,
         random_skip_prob: float = 0.5,
         val_mod: int = 500,
@@ -145,6 +157,10 @@ class BinpackBatchLoader:
             c_ids[i] = int(src.source_id) & 0xFF
             c_so[i] = 1 if src.force_score_only else 0
 
+        eff_tac_prob = float(tactical_keep_prob)
+        if quiet_only is not None:
+            eff_tac_prob = 0.0 if quiet_only else 1.0
+
         self._handle = self._lib.loader_create(
             n,
             c_files,
@@ -155,7 +171,7 @@ class BinpackBatchLoader:
             int(num_threads),
             int(min_ply),
             int(max_abs_score),
-            1 if quiet_only else 0,
+            eff_tac_prob,
             1 if skip_in_check else 0,
             float(random_skip_prob),
             int(val_mod),
@@ -290,6 +306,8 @@ def build_fixed_val_set(
     num_positions: int,
     chunk_size: int = 8192,
     num_threads: int = 4,
+    max_abs_score: int = 30000,
+    tactical_keep_prob: float = 0.25,
     val_mod: int = 500,
     seed: int = 9999,
 ) -> Dict[str, torch.Tensor]:
@@ -299,6 +317,8 @@ def build_fixed_val_set(
         batch_size=chunk_size,
         shuffle_buffer_size=min(200_000, max(chunk_size, num_positions)),
         num_threads=num_threads,
+        max_abs_score=max_abs_score,
+        tactical_keep_prob=tactical_keep_prob,
         random_skip_prob=0.0,
         val_mod=val_mod,
         is_val_split=(val_mod > 1),
@@ -335,6 +355,38 @@ def inspect_binpack_file(path: str, max_entries: int = 200) -> str:
     buf = ctypes.create_string_buffer(65536)
     lib.loader_inspect_file(str(path).encode("utf-8"), int(max_entries), buf, len(buf))
     return buf.value.decode("utf-8", errors="replace")
+
+
+def featurize_fens(fens: Sequence[str]) -> Dict[str, torch.Tensor]:
+    """Extract compact features + exact C++ top-2 routing weights for a list of FENs."""
+    n = len(fens)
+    if n == 0:
+        raise ValueError("fens must be non-empty")
+    lib = _load_cdll()
+    branch_bits = torch.empty((n, 12, 5), dtype=torch.int64)
+    bypass_bits = torch.empty((n, 10), dtype=torch.int64)
+    king_sqs = torch.empty((n, 3), dtype=torch.uint8)
+    globals_f32 = torch.empty((n, 21), dtype=torch.float32)
+    top2_weights = torch.empty((n, 4), dtype=torch.float32)
+    payload = "\n".join(fens).encode("utf-8")
+    got = lib.loader_featurize_fens(
+        payload,
+        n,
+        branch_bits.numpy().ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        bypass_bits.numpy().ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        king_sqs.numpy().ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        globals_f32.numpy().ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        top2_weights.numpy().ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    if got != n:
+        raise RuntimeError(f"loader_featurize_fens expected {n} positions, got {got}")
+    return {
+        "branch_bits": branch_bits,
+        "bypass_bits": bypass_bits,
+        "king_sqs": king_sqs,
+        "globals": globals_f32,
+        "top2_weights": top2_weights,
+    }
 
 
 def write_test_binpack(

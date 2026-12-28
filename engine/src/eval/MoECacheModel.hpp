@@ -2501,9 +2501,185 @@ static inline void run_expert_head_simd(const float *HOT_RESTRICT hacc,
                                         float out_wdl[3],
                                         const float *HOT_RESTRICT wH2 = nullptr,
                                         const float *HOT_RESTRICT bH2 = nullptr,
-                                        int eh2 = 0) {
+                                        int eh2 = 0,
+                                        const float *HOT_RESTRICT wH2T = nullptr
+#if IO_CHESS_HAS_AVX2_F16C
+                                        ,
+                                        const uint16_t *HOT_RESTRICT wH2T_f16 = nullptr
+#endif
+) {
   float wdl_logits[3] = {bWdl[0], bWdl[1], bWdl[2]};
-  if (eh2 > 0 && wH2 != nullptr && bH2 != nullptr) {
+  if (eh2 == 64 && bH2 != nullptr &&
+      (wH2T != nullptr
+#if IO_CHESS_HAS_AVX2_F16C
+       || wH2T_f16 != nullptr
+#endif
+       )) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const uint32x4_t kMask4 = {1u, 2u, 4u, 8u};
+    float32x4_t a0 = vld1q_f32(&bH2[0]);
+    float32x4_t a1 = vld1q_f32(&bH2[4]);
+    float32x4_t a2 = vld1q_f32(&bH2[8]);
+    float32x4_t a3 = vld1q_f32(&bH2[12]);
+    float32x4_t a4 = vld1q_f32(&bH2[16]);
+    float32x4_t a5 = vld1q_f32(&bH2[20]);
+    float32x4_t a6 = vld1q_f32(&bH2[24]);
+    float32x4_t a7 = vld1q_f32(&bH2[28]);
+    float32x4_t a8 = vld1q_f32(&bH2[32]);
+    float32x4_t a9 = vld1q_f32(&bH2[36]);
+    float32x4_t a10 = vld1q_f32(&bH2[40]);
+    float32x4_t a11 = vld1q_f32(&bH2[44]);
+    float32x4_t a12 = vld1q_f32(&bH2[48]);
+    float32x4_t a13 = vld1q_f32(&bH2[52]);
+    float32x4_t a14 = vld1q_f32(&bH2[56]);
+    float32x4_t a15 = vld1q_f32(&bH2[60]);
+    for (int h = 0; h < eh; h += 4) {
+      const float32x4_t v = vld1q_f32(&hacc[h]);
+      uint32_t m = vaddvq_u32(vandq_u32(vcgtq_f32(v, vzero), kMask4));
+      if (m) {
+        alignas(16) float buf[4];
+        vst1q_f32(buf, v);
+        while (m) {
+          const int lane = __builtin_ctz(m);
+          m &= (m - 1u);
+          const float hv = buf[lane];
+          const float *wp = &wH2T[(size_t)(h + lane) * 64];
+          a0 = vfmaq_n_f32(a0, vld1q_f32(wp + 0), hv);
+          a1 = vfmaq_n_f32(a1, vld1q_f32(wp + 4), hv);
+          a2 = vfmaq_n_f32(a2, vld1q_f32(wp + 8), hv);
+          a3 = vfmaq_n_f32(a3, vld1q_f32(wp + 12), hv);
+          a4 = vfmaq_n_f32(a4, vld1q_f32(wp + 16), hv);
+          a5 = vfmaq_n_f32(a5, vld1q_f32(wp + 20), hv);
+          a6 = vfmaq_n_f32(a6, vld1q_f32(wp + 24), hv);
+          a7 = vfmaq_n_f32(a7, vld1q_f32(wp + 28), hv);
+          a8 = vfmaq_n_f32(a8, vld1q_f32(wp + 32), hv);
+          a9 = vfmaq_n_f32(a9, vld1q_f32(wp + 36), hv);
+          a10 = vfmaq_n_f32(a10, vld1q_f32(wp + 40), hv);
+          a11 = vfmaq_n_f32(a11, vld1q_f32(wp + 44), hv);
+          a12 = vfmaq_n_f32(a12, vld1q_f32(wp + 48), hv);
+          a13 = vfmaq_n_f32(a13, vld1q_f32(wp + 52), hv);
+          a14 = vfmaq_n_f32(a14, vld1q_f32(wp + 56), hv);
+          a15 = vfmaq_n_f32(a15, vld1q_f32(wp + 60), hv);
+        }
+      }
+    }
+    const float *w0 = &wWdl[0];
+    const float *w1 = &wWdl[64];
+    const float *w2 = &wWdl[128];
+    float32x4_t o0 = vzero, o1 = vzero, o2 = vzero;
+    auto acc_wdl = [&](float32x4_t reg, int idx) {
+      const float32x4_t hv = vmaxq_f32(vzero, reg);
+      o0 = vfmaq_f32(o0, hv, vld1q_f32(&w0[idx]));
+      o1 = vfmaq_f32(o1, hv, vld1q_f32(&w1[idx]));
+      o2 = vfmaq_f32(o2, hv, vld1q_f32(&w2[idx]));
+    };
+    acc_wdl(a0, 0);
+    acc_wdl(a1, 4);
+    acc_wdl(a2, 8);
+    acc_wdl(a3, 12);
+    acc_wdl(a4, 16);
+    acc_wdl(a5, 20);
+    acc_wdl(a6, 24);
+    acc_wdl(a7, 28);
+    acc_wdl(a8, 32);
+    acc_wdl(a9, 36);
+    acc_wdl(a10, 40);
+    acc_wdl(a11, 44);
+    acc_wdl(a12, 48);
+    acc_wdl(a13, 52);
+    acc_wdl(a14, 56);
+    acc_wdl(a15, 60);
+    wdl_logits[0] += vaddvq_f32(o0);
+    wdl_logits[1] += vaddvq_f32(o1);
+    wdl_logits[2] += vaddvq_f32(o2);
+#elif defined(__AVX2__)
+    const __m256 vzero = _mm256_setzero_ps();
+    __m256 a0 = _mm256_loadu_ps(&bH2[0]);
+    __m256 a1 = _mm256_loadu_ps(&bH2[8]);
+    __m256 a2 = _mm256_loadu_ps(&bH2[16]);
+    __m256 a3 = _mm256_loadu_ps(&bH2[24]);
+    __m256 a4 = _mm256_loadu_ps(&bH2[32]);
+    __m256 a5 = _mm256_loadu_ps(&bH2[40]);
+    __m256 a6 = _mm256_loadu_ps(&bH2[48]);
+    __m256 a7 = _mm256_loadu_ps(&bH2[56]);
+    for (int h = 0; h < eh; h += 8) {
+      const __m256 v = _mm256_loadu_ps(&hacc[h]);
+      uint32_t m = static_cast<uint32_t>(
+          _mm256_movemask_ps(_mm256_cmp_ps(v, vzero, _CMP_GT_OQ)));
+      while (m) {
+        const int lane = __builtin_ctz(m);
+        m &= (m - 1u);
+        const __m256 hv = _mm256_set1_ps(hacc[h + lane]);
+#if IO_CHESS_HAS_AVX2_F16C
+        if (wH2T_f16 != nullptr) {
+          const uint16_t *wp = &wH2T_f16[(size_t)(h + lane) * 64];
+          a0 = avx2_fmadd_ps(hv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wp + 0))), a0);
+          a1 = avx2_fmadd_ps(hv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wp + 8))), a1);
+          a2 = avx2_fmadd_ps(hv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wp + 16))), a2);
+          a3 = avx2_fmadd_ps(hv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wp + 24))), a3);
+          a4 = avx2_fmadd_ps(hv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wp + 32))), a4);
+          a5 = avx2_fmadd_ps(hv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wp + 40))), a5);
+          a6 = avx2_fmadd_ps(hv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wp + 48))), a6);
+          a7 = avx2_fmadd_ps(hv, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(wp + 56))), a7);
+          continue;
+        }
+#endif
+        const float *wp = &wH2T[(size_t)(h + lane) * 64];
+        a0 = avx2_fmadd_ps(hv, _mm256_loadu_ps(wp + 0), a0);
+        a1 = avx2_fmadd_ps(hv, _mm256_loadu_ps(wp + 8), a1);
+        a2 = avx2_fmadd_ps(hv, _mm256_loadu_ps(wp + 16), a2);
+        a3 = avx2_fmadd_ps(hv, _mm256_loadu_ps(wp + 24), a3);
+        a4 = avx2_fmadd_ps(hv, _mm256_loadu_ps(wp + 32), a4);
+        a5 = avx2_fmadd_ps(hv, _mm256_loadu_ps(wp + 40), a5);
+        a6 = avx2_fmadd_ps(hv, _mm256_loadu_ps(wp + 48), a6);
+        a7 = avx2_fmadd_ps(hv, _mm256_loadu_ps(wp + 56), a7);
+      }
+    }
+    const float *w0 = &wWdl[0];
+    const float *w1 = &wWdl[64];
+    const float *w2 = &wWdl[128];
+    __m256 o0 = vzero, o1 = vzero, o2 = vzero;
+    auto acc_wdl = [&](__m256 reg, int idx) {
+      const __m256 hv = _mm256_max_ps(vzero, reg);
+      o0 = avx2_fmadd_ps(hv, _mm256_loadu_ps(&w0[idx]), o0);
+      o1 = avx2_fmadd_ps(hv, _mm256_loadu_ps(&w1[idx]), o1);
+      o2 = avx2_fmadd_ps(hv, _mm256_loadu_ps(&w2[idx]), o2);
+    };
+    acc_wdl(a0, 0);
+    acc_wdl(a1, 8);
+    acc_wdl(a2, 16);
+    acc_wdl(a3, 24);
+    acc_wdl(a4, 32);
+    acc_wdl(a5, 40);
+    acc_wdl(a6, 48);
+    acc_wdl(a7, 56);
+    wdl_logits[0] += avx2_hsum_ps(o0);
+    wdl_logits[1] += avx2_hsum_ps(o1);
+    wdl_logits[2] += avx2_hsum_ps(o2);
+#else
+    alignas(32) float h2[64];
+    for (int j = 0; j < 64; ++j)
+      h2[j] = bH2[j];
+    for (int h = 0; h < eh; ++h) {
+      const float hv = hacc[h];
+      if (hv > 0.0f) {
+        const float *wp = &wH2T[(size_t)h * 64];
+        for (int j = 0; j < 64; ++j)
+          h2[j] += hv * wp[j];
+      }
+    }
+    const float *w0 = &wWdl[0];
+    const float *w1 = &wWdl[64];
+    const float *w2 = &wWdl[128];
+    for (int j = 0; j < 64; ++j) {
+      const float hv = std::max(0.0f, h2[j]);
+      wdl_logits[0] += hv * w0[j];
+      wdl_logits[1] += hv * w1[j];
+      wdl_logits[2] += hv * w2[j];
+    }
+#endif
+  } else if (eh2 > 0 && wH2 != nullptr && bH2 != nullptr) {
     alignas(32) float h1[kMaxExpertHidden];
     alignas(32) float h2[kMaxExpertHidden2];
 #if defined(__ARM_NEON) && defined(__aarch64__)
@@ -3536,6 +3712,9 @@ struct PackedCompactWeights {
   alignas(64) std::array<
       std::array<float, (size_t)NET_MIXER_OUT * NET_EXPERT_BOTTLENECK>,
       NET_EXPERTS> exWConvT{}; // [e][nf][ebo]
+  alignas(64) std::array<
+      std::array<float, (size_t)NET_EXPERT_HIDDEN * kMaxExpertHidden2>,
+      NET_EXPERTS> exWH2T{}; // [e][eh][eh2]
   alignas(64) std::array<float, (size_t)NET_GLOBALS *
                                     NET_MIXER_OUT> globalWT{}; // [nGlobals][nf]
 
@@ -3570,6 +3749,16 @@ struct PackedCompactWeights {
               w.experts[(size_t)e].wConv[(size_t)bo * nf + ic];
         }
       }
+      if (w.eh2 > 0) {
+        const auto &ex = w.experts[(size_t)e];
+        auto &wH2T = exWH2T[(size_t)e];
+        for (int j = 0; j < w.eh2; ++j) {
+          for (int h = 0; h < NET_EXPERT_HIDDEN; ++h) {
+            wH2T[(size_t)h * w.eh2 + j] =
+                ex.wH2[(size_t)j * NET_EXPERT_HIDDEN + h];
+          }
+        }
+      }
     }
     for (int i = 0; i < NET_GLOBALS; ++i) {
       for (int oc = 0; oc < nf; ++oc) {
@@ -3585,6 +3774,9 @@ struct PackedWeightsF16C {
   alignas(64) std::array<std::array<uint16_t, (size_t)NET_EXPERT_BOTTLENECK *
                                                   64 * NET_EXPERT_HIDDEN>,
                          NET_EXPERTS> exWHT{};
+  alignas(64) std::array<
+      std::array<uint16_t, (size_t)NET_EXPERT_HIDDEN * kMaxExpertHidden2>,
+      NET_EXPERTS> exWH2T{};
 
   void build(const SharedMoEWeights &w) {
     for (int e = 0; e < NET_EXPERTS; ++e) {
@@ -3601,6 +3793,17 @@ struct PackedWeightsF16C {
       for (; i < n; ++i) {
         dst[i] =
             _cvtss_sh(src[i], _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      }
+      if (w.eh2 > 0) {
+        const auto &ex = w.experts[(size_t)e];
+        uint16_t *dstH2 = exWH2T[(size_t)e].data();
+        for (int j = 0; j < w.eh2; ++j) {
+          for (int h = 0; h < NET_EXPERT_HIDDEN; ++h) {
+            dstH2[(size_t)h * w.eh2 + j] = _cvtss_sh(
+                ex.wH2[(size_t)j * NET_EXPERT_HIDDEN + h],
+                _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+          }
+        }
       }
     }
   }
@@ -4395,20 +4598,45 @@ static inline void update_incremental_compact(
 
 static inline void run_active_expert_compact(const SharedMoEWeights &shared,
                                              const MoECompactState &st, int e,
-                                             float out_wdl[3]) {
+                                             float out_wdl[3],
+                                             const PackedCompactWeights *packed = nullptr
+#if IO_CHESS_HAS_AVX2_F16C
+                                             ,
+                                             const PackedWeightsF16C *f16c = nullptr
+#endif
+) {
   const auto &ex = shared.experts[(size_t)e];
+  const float *wH2T = packed ? packed->exWH2T[(size_t)e].data() : nullptr;
+#if IO_CHESS_HAS_AVX2_F16C
+  const uint16_t *wH2T_f16 = f16c ? f16c->exWH2T[(size_t)e].data() : nullptr;
   run_expert_head_simd(st.hiddenAcc[(size_t)e].data(), ex.wWdl.data(),
                        ex.bWdl.data(), NET_EXPERT_HIDDEN, out_wdl,
-                       ex.wH2.data(), ex.bH2.data(), ex.eh2);
+                       ex.wH2.data(), ex.bH2.data(), ex.eh2, wH2T, wH2T_f16);
+#else
+  run_expert_head_simd(st.hiddenAcc[(size_t)e].data(), ex.wWdl.data(),
+                       ex.bWdl.data(), NET_EXPERT_HIDDEN, out_wdl,
+                       ex.wH2.data(), ex.bH2.data(), ex.eh2, wH2T);
+#endif
 }
 
 static inline void run_top2_experts_compact(const SharedMoEWeights &shared,
                                             const MoECompactState &st, int e0,
                                             int e1, float w0, float w1,
-                                            float out_wdl[3]) {
+                                            float out_wdl[3],
+                                            const PackedCompactWeights *packed = nullptr
+#if IO_CHESS_HAS_AVX2_F16C
+                                            ,
+                                            const PackedWeightsF16C *f16c = nullptr
+#endif
+) {
   float wdl0[3], wdl1[3];
-  run_active_expert_compact(shared, st, e0, wdl0);
-  run_active_expert_compact(shared, st, e1, wdl1);
+#if IO_CHESS_HAS_AVX2_F16C
+  run_active_expert_compact(shared, st, e0, wdl0, packed, f16c);
+  run_active_expert_compact(shared, st, e1, wdl1, packed, f16c);
+#else
+  run_active_expert_compact(shared, st, e0, wdl0, packed);
+  run_active_expert_compact(shared, st, e1, wdl1, packed);
+#endif
   for (int o = 0; o < 3; ++o)
     out_wdl[o] = w0 * wdl0[o] + w1 * wdl1[o];
 }
@@ -4487,6 +4715,7 @@ struct PackedWeightsF16 {
     alignas(64) std::array<float16_t, (size_t)nf * ebo> wConvT{};
     alignas(64) std::array<float16_t, (size_t)ebo * nf> wConv{};
     alignas(64) std::array<float16_t, (size_t)ebo * 64 * eh> wHT{};
+    alignas(64) std::array<float16_t, (size_t)eh * kMaxExpertHidden2> wH2T{};
   };
   std::array<ExpertF16, nExperts> experts{};
 
@@ -4552,6 +4781,10 @@ struct PackedWeightsF16 {
               de.wConvT.size());
       cvt_arr(se.wConv.data(), de.wConv.data(), de.wConv.size());
       cvt_arr(se.wHT.data(), de.wHT.data(), de.wHT.size());
+      if (shared.eh2 > 0) {
+        cvt_arr(packed.exWH2T[(size_t)e].data(), de.wH2T.data(),
+                (size_t)eh * (size_t)shared.eh2);
+      }
     }
     globalWT = packed.globalWT;
   }
@@ -5983,23 +6216,180 @@ static inline void update_incremental_f16_f32acc(
   st.exValid = newValid;
 }
 
+static inline void run_expert_head_f16_fhm_simd(
+    const float *HOT_RESTRICT hacc, const float16_t *HOT_RESTRICT wH2T,
+    const float *HOT_RESTRICT bH2, const float *HOT_RESTRICT wWdl,
+    const float *HOT_RESTRICT bWdl, int eh, float out_wdl[3]) {
+  uint8_t nzIdx[kMaxExpertHidden];
+  alignas(16) float16_t nzVal[kMaxExpertHidden];
+  int nzCount = 0;
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const uint32x4_t kMask4 = {1u, 2u, 4u, 8u};
+  for (int h = 0; h < eh; h += 4) {
+    const float32x4_t v = vld1q_f32(&hacc[h]);
+    uint32_t m = vaddvq_u32(vandq_u32(vcgtq_f32(v, vzero), kMask4));
+    if (m) {
+      alignas(16) float buf[4];
+      vst1q_f32(buf, v);
+      while (m) {
+        const int lane = __builtin_ctz(m);
+        m &= (m - 1u);
+        nzIdx[nzCount] = static_cast<uint8_t>(h + lane);
+        nzVal[nzCount] = static_cast<float16_t>(buf[lane]);
+        ++nzCount;
+      }
+    }
+  }
+
+  float32x4_t a0 = vld1q_f32(&bH2[0]);
+  float32x4_t a1 = vld1q_f32(&bH2[4]);
+  float32x4_t a2 = vld1q_f32(&bH2[8]);
+  float32x4_t a3 = vld1q_f32(&bH2[12]);
+  float32x4_t a4 = vld1q_f32(&bH2[16]);
+  float32x4_t a5 = vld1q_f32(&bH2[20]);
+  float32x4_t a6 = vld1q_f32(&bH2[24]);
+  float32x4_t a7 = vld1q_f32(&bH2[28]);
+  float32x4_t a8 = vld1q_f32(&bH2[32]);
+  float32x4_t a9 = vld1q_f32(&bH2[36]);
+  float32x4_t a10 = vld1q_f32(&bH2[40]);
+  float32x4_t a11 = vld1q_f32(&bH2[44]);
+  float32x4_t a12 = vld1q_f32(&bH2[48]);
+  float32x4_t a13 = vld1q_f32(&bH2[52]);
+  float32x4_t a14 = vld1q_f32(&bH2[56]);
+  float32x4_t a15 = vld1q_f32(&bH2[60]);
+
+  auto accum_row = [&](const float16_t *wp, float16x4_t vd, auto laneTag) {
+    constexpr int lane = decltype(laneTag)::value;
+    const float16x8_t v0 = vld1q_f16(wp + 0);
+    const float16x8_t v1 = vld1q_f16(wp + 8);
+    const float16x8_t v2 = vld1q_f16(wp + 16);
+    const float16x8_t v3 = vld1q_f16(wp + 24);
+    const float16x8_t v4 = vld1q_f16(wp + 32);
+    const float16x8_t v5 = vld1q_f16(wp + 40);
+    const float16x8_t v6 = vld1q_f16(wp + 48);
+    const float16x8_t v7 = vld1q_f16(wp + 56);
+    a0 = vfmlalq_lane_low_f16(a0, v0, vd, lane);
+    a1 = vfmlalq_lane_high_f16(a1, v0, vd, lane);
+    a2 = vfmlalq_lane_low_f16(a2, v1, vd, lane);
+    a3 = vfmlalq_lane_high_f16(a3, v1, vd, lane);
+    a4 = vfmlalq_lane_low_f16(a4, v2, vd, lane);
+    a5 = vfmlalq_lane_high_f16(a5, v2, vd, lane);
+    a6 = vfmlalq_lane_low_f16(a6, v3, vd, lane);
+    a7 = vfmlalq_lane_high_f16(a7, v3, vd, lane);
+    a8 = vfmlalq_lane_low_f16(a8, v4, vd, lane);
+    a9 = vfmlalq_lane_high_f16(a9, v4, vd, lane);
+    a10 = vfmlalq_lane_low_f16(a10, v5, vd, lane);
+    a11 = vfmlalq_lane_high_f16(a11, v5, vd, lane);
+    a12 = vfmlalq_lane_low_f16(a12, v6, vd, lane);
+    a13 = vfmlalq_lane_high_f16(a13, v6, vd, lane);
+    a14 = vfmlalq_lane_low_f16(a14, v7, vd, lane);
+    a15 = vfmlalq_lane_high_f16(a15, v7, vd, lane);
+  };
+
+  int k = 0;
+  for (; k + 4 <= nzCount; k += 4) {
+    if (k + 8 < nzCount) {
+      __builtin_prefetch(&wH2T[(size_t)nzIdx[k + 4] * 64]);
+      __builtin_prefetch(&wH2T[(size_t)nzIdx[k + 5] * 64]);
+      __builtin_prefetch(&wH2T[(size_t)nzIdx[k + 6] * 64]);
+      __builtin_prefetch(&wH2T[(size_t)nzIdx[k + 7] * 64]);
+    }
+    const float16x4_t vd = vld1_f16(&nzVal[k]);
+    accum_row(&wH2T[(size_t)nzIdx[k + 0] * 64], vd,
+              std::integral_constant<int, 0>{});
+    accum_row(&wH2T[(size_t)nzIdx[k + 1] * 64], vd,
+              std::integral_constant<int, 1>{});
+    accum_row(&wH2T[(size_t)nzIdx[k + 2] * 64], vd,
+              std::integral_constant<int, 2>{});
+    accum_row(&wH2T[(size_t)nzIdx[k + 3] * 64], vd,
+              std::integral_constant<int, 3>{});
+  }
+  for (; k < nzCount; ++k) {
+    const float16x4_t vd = vdup_n_f16(nzVal[k]);
+    accum_row(&wH2T[(size_t)nzIdx[k] * 64], vd,
+              std::integral_constant<int, 0>{});
+  }
+
+  const float *w0 = &wWdl[0];
+  const float *w1 = &wWdl[64];
+  const float *w2 = &wWdl[128];
+  float32x4_t o0 = vzero, o1 = vzero, o2 = vzero;
+  auto acc_wdl = [&](float32x4_t reg, int idx) {
+    const float32x4_t hv = vmaxq_f32(vzero, reg);
+    o0 = vfmaq_f32(o0, hv, vld1q_f32(&w0[idx]));
+    o1 = vfmaq_f32(o1, hv, vld1q_f32(&w1[idx]));
+    o2 = vfmaq_f32(o2, hv, vld1q_f32(&w2[idx]));
+  };
+  acc_wdl(a0, 0);
+  acc_wdl(a1, 4);
+  acc_wdl(a2, 8);
+  acc_wdl(a3, 12);
+  acc_wdl(a4, 16);
+  acc_wdl(a5, 20);
+  acc_wdl(a6, 24);
+  acc_wdl(a7, 28);
+  acc_wdl(a8, 32);
+  acc_wdl(a9, 36);
+  acc_wdl(a10, 40);
+  acc_wdl(a11, 44);
+  acc_wdl(a12, 48);
+  acc_wdl(a13, 52);
+  acc_wdl(a14, 56);
+  acc_wdl(a15, 60);
+
+  float wdl_logits[3] = {
+      bWdl[0] + vaddvq_f32(o0),
+      bWdl[1] + vaddvq_f32(o1),
+      bWdl[2] + vaddvq_f32(o2),
+  };
+  const float mx =
+      std::max(wdl_logits[0], std::max(wdl_logits[1], wdl_logits[2]));
+  float s = 0.0f;
+  float wdl_prob[3];
+  for (int o = 0; o < 3; ++o) {
+    wdl_prob[o] = std::exp(wdl_logits[o] - mx);
+    s += wdl_prob[o];
+  }
+  if (std::isfinite(s) && s > 1e-20f) {
+    const float inv = 1.0f / s;
+    for (float &p : wdl_prob)
+      p *= inv;
+    out_wdl[0] = wdl_prob[0];
+    out_wdl[1] = wdl_prob[1];
+    out_wdl[2] = wdl_prob[2];
+  } else {
+    out_wdl[0] = 0.25f;
+    out_wdl[1] = 0.50f;
+    out_wdl[2] = 0.25f;
+  }
+}
+
 static inline void
 run_active_expert_f16_f32acc(const SharedMoEWeights &shared,
+                             const PackedWeightsF16 &pw,
                              const MoECompactStateF16F32Acc &st, int e,
                              float out_wdl[3]) {
   const auto &ex = shared.experts[(size_t)e];
-  run_expert_head_simd(st.hiddenAcc[(size_t)e].data(), ex.wWdl.data(),
-                       ex.bWdl.data(), NET_EXPERT_HIDDEN, out_wdl,
-                       ex.wH2.data(), ex.bH2.data(), ex.eh2);
+  if (ex.eh2 == 64) {
+    run_expert_head_f16_fhm_simd(
+        st.hiddenAcc[(size_t)e].data(), pw.experts[(size_t)e].wH2T.data(),
+        ex.bH2.data(), ex.wWdl.data(), ex.bWdl.data(), NET_EXPERT_HIDDEN,
+        out_wdl);
+  } else {
+    run_expert_head_simd(st.hiddenAcc[(size_t)e].data(), ex.wWdl.data(),
+                         ex.bWdl.data(), NET_EXPERT_HIDDEN, out_wdl,
+                         ex.wH2.data(), ex.bH2.data(), ex.eh2);
+  }
 }
 
 static inline void
 run_top2_experts_f16_f32acc(const SharedMoEWeights &shared,
+                            const PackedWeightsF16 &pw,
                             const MoECompactStateF16F32Acc &st, int e0, int e1,
                             float w0, float w1, float out_wdl[3]) {
   float wdl0[3], wdl1[3];
-  run_active_expert_f16_f32acc(shared, st, e0, wdl0);
-  run_active_expert_f16_f32acc(shared, st, e1, wdl1);
+  run_active_expert_f16_f32acc(shared, pw, st, e0, wdl0);
+  run_active_expert_f16_f32acc(shared, pw, st, e1, wdl1);
   for (int o = 0; o < 3; ++o)
     out_wdl[o] = w0 * wdl0[o] + w1 * wdl1[o];
 }

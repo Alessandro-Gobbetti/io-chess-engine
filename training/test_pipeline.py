@@ -15,6 +15,7 @@ import torch
 from binpack_dataset import (
     BinpackBatchLoader,
     BinpackSource,
+    featurize_fens,
     inspect_binpack_file,
     write_test_binpack,
 )
@@ -24,7 +25,7 @@ from model import (
     build_king_dist_lut,
     unpack_compact_batch_gpu,
 )
-from train_binpack import prune_old_wandb_artifacts
+from train_binpack import SANITY_LADDER_FENS, prune_old_wandb_artifacts
 
 
 def test_arch_param_counts() -> None:
@@ -44,8 +45,20 @@ def test_binpack_loader_mix_and_resume(tmp: Path) -> None:
 
     insp = inspect_binpack_file(str(t80), max_entries=100)
     assert "SUMMARY total=100 legal=100" in insp, insp
+    assert "SCORES valid=" in insp and "neg500=" in insp and "pos500=" in insp, insp
     insp_st = inspect_binpack_file(str(st), max_entries=100)
     assert "score_only=100" in insp_st, insp_st
+
+    # Verify featurize_fens helper on the material-ladder sanity FENs
+    sb = featurize_fens(SANITY_LADDER_FENS)
+    n_san = len(SANITY_LADDER_FENS)
+    assert sb["branch_bits"].shape == (n_san, 12, 5)
+    assert sb["bypass_bits"].shape == (n_san, 10)
+    assert sb["king_sqs"].shape == (n_san, 3)
+    assert sb["globals"].shape == (n_san, 21)
+    assert sb["top2_weights"].shape == (n_san, 4)
+    assert torch.isfinite(sb["globals"]).all() and torch.isfinite(sb["top2_weights"]).all()
+    assert torch.allclose(sb["top2_weights"].sum(dim=1), torch.ones(n_san), atol=1e-5)
 
     sources = [
         BinpackSource(files=[str(t80)], weight=0.85, source_id=0, force_score_only=False),
@@ -57,6 +70,8 @@ def test_binpack_loader_mix_and_resume(tmp: Path) -> None:
         shuffle_buffer_size=1024,
         num_threads=2,
         min_ply=4,
+        max_abs_score=30000,
+        tactical_keep_prob=0.25,
         random_skip_prob=0.3,
         val_mod=0,
         seed=123,
@@ -179,27 +194,25 @@ def test_wandb_artifact_pruning() -> None:
 
 def test_train_resume_and_export(tmp: Path) -> None:
     t80 = tmp / "t80.binpack"
-    st = tmp / "st.binpack"
-    rm = tmp / "rm.binpack"
+    g2 = tmp / "game2.binpack"
     write_test_binpack(str(t80), num_games=160, game_plies=25, is_searchtree=False, seed=11)
-    write_test_binpack(str(st), num_games=80, game_plies=15, is_searchtree=True, seed=22)
-    write_test_binpack(str(rm), num_games=60, game_plies=12, is_searchtree=True, seed=33)
+    write_test_binpack(str(g2), num_games=120, game_plies=25, is_searchtree=False, seed=22)
 
     run_dir = tmp / "smoke_run"
     cmd_base = [
         sys.executable,
         str(Path(__file__).resolve().parent / "train_binpack.py"),
         "--test80-files", str(t80),
-        "--searchtree-files", str(st),
-        "--randmove-files", str(rm),
-        "--test80-weight", "0.80",
-        "--searchtree-weight", "0.15",
-        "--randmove-weight", "0.05",
+        "--game2-files", str(g2),
+        "--test80-weight", "0.50",
+        "--game2-weight", "0.50",
         "--arch", "c1",
-        "--loss", "power",
-        "--eval-scale", "350.0",
-        "--wdl-lambda", "0.85",
-        "--balance-weight", "0.5",
+        "--loss", "mse",
+        "--eval-scale", "271.591057",
+        "--wdl-lambda", "0.90",
+        "--balance-weight", "0.0",
+        "--max-abs-score", "30000",
+        "--tactical-keep-prob", "0.25",
         "--batch-size", "128",
         "--shuffle-buffer", "512",
         "--loader-threads", "2",
@@ -219,12 +232,21 @@ def test_train_resume_and_export(tmp: Path) -> None:
     assert (run_dir / "checkpoints" / "latest.pt").is_file()
 
     # Resume into Phases 2 and 4 and export native_weights.bin
-    subprocess.run(cmd_base + ["--phases", "1,2,4", "--p1-positions", "256", "--p2-positions", "256", "--p4-positions", "256", "--resume", "auto"], check=True)
+    res = subprocess.run(
+        cmd_base + ["--phases", "1,2,4", "--p1-positions", "256", "--p2-positions", "256", "--p4-positions", "256", "--resume", "auto"],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "[Sanity]" in res.stdout, res.stdout
+    print(next(l for l in res.stdout.splitlines() if l.startswith("[Sanity]")))
     exported = run_dir / "exported" / "native_weights.bin"
     assert exported.is_file()
 
     # Verify the exported C1 weights load and search cleanly in the real C++ engine binary
-    engine_bin = Path(__file__).resolve().parent.parent / "engine" / "build" / "io-chess"
+    engine_bin = Path(__file__).resolve().parent.parent / "engine" / "build-pgo" / "io-chess"
+    if not engine_bin.is_file():
+        engine_bin = Path(__file__).resolve().parent.parent / "engine" / "build" / "io-chess"
     proc = subprocess.run(
         [str(engine_bin), "--model", str(run_dir / "exported")],
         input="uci\nposition startpos\ngo depth 4\nquit\n",

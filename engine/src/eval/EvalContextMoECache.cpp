@@ -371,7 +371,7 @@ inline bool compact_branch_changed_bits(
 template <typename StateT, typename BranchElemT>
 inline void copy_compact_state_fields(StateT &dst, const StateT &src,
                                       const int *active_experts,
-                                      int activeExpertCount) {
+                                      int activeExpertCount, int ebo) {
   std::memcpy(dst.branchCache.data(), src.branchCache.data(),
               dst.branchCache.size() * sizeof(BranchElemT));
   std::memcpy(dst.mixerLinearAccum.data(), src.mixerLinearAccum.data(),
@@ -384,15 +384,16 @@ inline void copy_compact_state_fields(StateT &dst, const StateT &src,
               sizeof(float) * NET_MIXER_OUT);
   dst.prevInput = src.prevInput;
   dst.exValid.fill(0);
+  const size_t exElems = static_cast<size_t>(ebo) * 64;
   for (int k = 0; k < activeExpertCount; ++k) {
     const int e = active_experts[k];
     if (!dst.exValid[(size_t)e] && src.exValid[(size_t)e]) {
       std::memcpy(dst.exPreAccum[(size_t)e].data(),
                   src.exPreAccum[(size_t)e].data(),
-                  dst.exPreAccum[(size_t)e].size() * sizeof(float));
+                  exElems * sizeof(float));
       std::memcpy(dst.exPropRelu[(size_t)e].data(),
                   src.exPropRelu[(size_t)e].data(),
-                  dst.exPropRelu[(size_t)e].size() * sizeof(BranchElemT));
+                  exElems * sizeof(BranchElemT));
       std::memcpy(dst.hiddenAcc[(size_t)e].data(),
                   src.hiddenAcc[(size_t)e].data(),
                   sizeof(float) * NET_EXPERT_HIDDEN);
@@ -411,7 +412,7 @@ inline StateT *evaluate_compact_slots(
     std::array<std::array<uint32_t, PlySlots>, 2> &slotAges,
     uint32_t &validMask, const CompactFactorizedInput &cur, int stm, int ply,
     uint32_t effectiveRebuildInterval, const int *active_experts,
-    int activeExpertCount, std::atomic<uint64_t> &totalRebuilds,
+    int activeExpertCount, int ebo, std::atomic<uint64_t> &totalRebuilds,
     UpdateFn &&updateFn, RebuildFn &&rebuildFn,
     EnsureExpertsFn &&ensureExpertsFn) {
   static_assert(PlySlots <= 32, "PlySlots must fit in uint32_t bitmask");
@@ -540,7 +541,7 @@ inline StateT *evaluate_compact_slots(
     std::array<int, 12> dirty{};
     const int dirtyCount = unpackDirtyMask(bestMask, dirty);
     copy_compact_state_fields<StateT, BranchElemT>(dst, src, active_experts,
-                                                   activeExpertCount);
+                                                   activeExpertCount, ebo);
     updateFn(dst, dirty.data(), dirtyCount);
     dst.evalsSinceFull = src.evalsSinceFull + 1;
     stmSlotAge[(size_t)dstIdx] = dst.evalsSinceFull;
@@ -597,7 +598,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
               *compactSlotsF16_, *compactSlotBitsF16_, compactSlotAgeF16_,
               compactValidMaskF16_[(size_t)stm], cur, stm, ply,
               effectiveRebuild, active_experts, activeExpertCount,
-              totalRebuilds_,
+              sharedModel_->weights.ebo, totalRebuilds_,
               [&](MoECompactStateF16F32Acc &dst, const int *dirty, int dc) {
                 update_incremental_f16_f32acc(
                     sharedModel_->weights, sharedModel_->packedWeightsF16, dst,
@@ -623,11 +624,14 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 
       float wdl[3] = {0.0f, 0.0f, 0.0f};
       if (useDominantExpertOnly) {
-        run_active_expert_f16_f32acc(sharedModel_->weights, *usedSlot,
+        run_active_expert_f16_f32acc(sharedModel_->weights,
+                                     sharedModel_->packedWeightsF16, *usedSlot,
                                      active_e0, wdl);
       } else {
-        run_top2_experts_f16_f32acc(sharedModel_->weights, *usedSlot, active_e0,
-                                    active_e1, active_w0, active_w1, wdl);
+        run_top2_experts_f16_f32acc(sharedModel_->weights,
+                                    sharedModel_->packedWeightsF16, *usedSlot,
+                                    active_e0, active_e1, active_w0, active_w1,
+                                    wdl);
       }
       return {wdl[0], wdl[1], wdl[2]};
     }
@@ -642,7 +646,8 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
             *compactSlots_, *compactSlotBits_, compactSlotAge_,
             compactValidMask_[(size_t)stm],
             cur, stm, ply, static_cast<uint32_t>(rebuildEveryNEvals_),
-            active_experts, activeExpertCount, totalRebuilds_,
+            active_experts, activeExpertCount, sharedModel_->weights.ebo,
+            totalRebuilds_,
             [&](MoECompactState &dst, const int *dirty, int dc) {
               update_incremental_compact(
                   sharedModel_->weights, sharedModel_->packedWeights, dst,
@@ -684,10 +689,21 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
     float wdl[3] = {0.0f, 0.0f, 0.0f};
     if (useDominantExpertOnly) {
       run_active_expert_compact(sharedModel_->weights, *usedSlot, active_e0,
-                                wdl);
+                                wdl, &sharedModel_->packedWeights
+#if IO_CHESS_HAS_AVX2_F16C
+                                ,
+                                f16c
+#endif
+      );
     } else {
       run_top2_experts_compact(sharedModel_->weights, *usedSlot, active_e0,
-                               active_e1, active_w0, active_w1, wdl);
+                               active_e1, active_w0, active_w1, wdl,
+                               &sharedModel_->packedWeights
+#if IO_CHESS_HAS_AVX2_F16C
+                               ,
+                               f16c
+#endif
+      );
     }
     return {wdl[0], wdl[1], wdl[2]};
   }

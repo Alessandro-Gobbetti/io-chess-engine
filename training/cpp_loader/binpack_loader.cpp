@@ -53,8 +53,8 @@ struct LoaderConfig {
   int shuffle_buffer_size = 1000000;
   int num_threads = 4;
   int min_ply = 8;
-  int max_abs_score = 10000;
-  bool quiet_only = true;
+  int max_abs_score = 30000;
+  double tactical_keep_prob = 0.25;
   bool skip_in_check = true;
   double random_skip_prob = 0.5;
   int val_mod = 500;
@@ -368,8 +368,15 @@ private:
 
       if (cfg_.skip_in_check && e.is_in_check)
         continue;
-      if (!is_score_only && cfg_.quiet_only && e.is_tactical)
-        continue;
+      if (!is_score_only && e.is_tactical) {
+        if (cfg_.tactical_keep_prob <= 0.0)
+          continue;
+        if (cfg_.tactical_keep_prob < 1.0) {
+          ++rng_calls_;
+          if (uni_(rng_) >= cfg_.tactical_keep_prob)
+            continue;
+        }
+      }
 
       src.positions_read++;
       out.packed = e.packed_board;
@@ -433,7 +440,7 @@ void *loader_create(int num_sources,
                     int num_threads,
                     int min_ply,
                     int max_abs_score,
-                    int quiet_only,
+                    double tactical_keep_prob,
                     int skip_in_check,
                     double random_skip_prob,
                     int val_mod,
@@ -446,7 +453,7 @@ void *loader_create(int num_sources,
     cfg.num_threads = num_threads;
     cfg.min_ply = min_ply;
     cfg.max_abs_score = max_abs_score;
-    cfg.quiet_only = (quiet_only != 0);
+    cfg.tactical_keep_prob = std::clamp(tactical_keep_prob, 0.0, 1.0);
     cfg.skip_in_check = (skip_in_check != 0);
     cfg.random_skip_prob = random_skip_prob;
     cfg.val_mod = val_mod;
@@ -534,6 +541,9 @@ int loader_inspect_file(const char *path, int max_entries, char *buf,
     chess::Board b;
     std::ostringstream oss;
     int total = 0, legal = 0, in_check = 0, captures = 0, score_only = 0;
+    int n_skip_none = 0, n_pos500 = 0, n_neg500 = 0, n_tactical = 0;
+    std::vector<int> valid_scores;
+    valid_scores.reserve(static_cast<size_t>(std::max(0, max_entries)));
     while (total < max_entries && r.next(e)) {
       b = chess::Board::Compact::decode(e.packed_board);
       const bool chk = b.inCheck();
@@ -558,8 +568,20 @@ int loader_inspect_file(const char *path, int max_entries, char *buf,
         ++in_check;
       if (is_cap)
         ++captures;
+      if (e.is_tactical)
+        ++n_tactical;
       if (e.ply >= 9000)
         ++score_only;
+      const int sc = static_cast<int>(e.score);
+      if (std::abs(sc) > 30000) {
+        ++n_skip_none;
+      } else {
+        valid_scores.push_back(sc);
+        if (sc > 500)
+          ++n_pos500;
+        else if (sc < -500)
+          ++n_neg500;
+      }
       if (total < 10) {
         oss << "[" << total << "] fen=" << b.getFen() << " move=" << uci
             << " legal=" << (is_legal ? 1 : 0) << " score=" << e.score
@@ -572,6 +594,24 @@ int loader_inspect_file(const char *path, int max_entries, char *buf,
     oss << "SUMMARY total=" << total << " legal=" << legal
         << " in_check=" << in_check << " captures=" << captures
         << " score_only=" << score_only << "\n";
+    if (!valid_scores.empty()) {
+      std::sort(valid_scores.begin(), valid_scores.end());
+      const size_t vn = valid_scores.size();
+      const auto pct = [&](double p) -> int {
+        const size_t idx = std::min(vn - 1, static_cast<size_t>(p * static_cast<double>(vn - 1)));
+        return valid_scores[idx];
+      };
+      const double tac_pct =
+          (total > 0) ? (100.0 * static_cast<double>(n_tactical) / static_cast<double>(total)) : 0.0;
+      oss << "SCORES valid=" << vn << " skip_gt30k=" << n_skip_none
+          << " neg500=" << n_neg500 << " pos500=" << n_pos500
+          << " min=" << valid_scores.front() << " p5=" << pct(0.05)
+          << " p50=" << pct(0.50) << " p95=" << pct(0.95)
+          << " max=" << valid_scores.back()
+          << " tactical_pct=" << tac_pct << "\n";
+    } else {
+      oss << "SCORES valid=0 skip_gt30k=" << n_skip_none << "\n";
+    }
     const std::string out = oss.str();
     const int n = std::min(static_cast<int>(out.size()), buf_size - 1);
     std::memcpy(buf, out.data(), static_cast<size_t>(n));
@@ -579,6 +619,71 @@ int loader_inspect_file(const char *path, int max_entries, char *buf,
     return n;
   } catch (const std::exception &ex) {
     std::snprintf(buf, static_cast<size_t>(buf_size), "ERROR: %s\n", ex.what());
+    return -1;
+  }
+}
+
+int loader_featurize_fens(const char *fens_newline_sep,
+                          int max_n,
+                          int64_t *branch_bits,
+                          int64_t *bypass_bits,
+                          uint8_t *king_sqs,
+                          float *globals_f32,
+                          float *top2_weights) {
+  if (!fens_newline_sep || max_n <= 0)
+    return 0;
+  try {
+    std::istringstream iss(fens_newline_sep);
+    std::string line;
+    CompactFactorizedInput feat;
+    int idx = 0;
+    while (idx < max_n && std::getline(iss, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      if (line.empty())
+        continue;
+      chess::Board board(line);
+      FactorizedFeatureExtractor::fill_compact_rich(board, feat);
+      int e0 = 0, e1 = 1;
+      float w0 = 0.5f, w1 = 0.5f;
+      const int active = MoERouting::route_and_collapse_top2_base_experts(
+          feat, e0, e1, w0, w1);
+
+      int64_t *bb_dst = &branch_bits[static_cast<size_t>(idx) * 12 * 5];
+      for (int g = 0; g < 12; ++g) {
+        for (int p = 0; p < 5; ++p) {
+          int64_t v = 0;
+          std::memcpy(&v, &feat.branchBits[g][p], sizeof(int64_t));
+          bb_dst[g * 5 + p] = v;
+        }
+      }
+      int64_t *bp_dst = &bypass_bits[static_cast<size_t>(idx) * 10];
+      for (int bp = 0; bp < 10; ++bp) {
+        int64_t v = 0;
+        std::memcpy(&v, &feat.bypassBits[bp + 2], sizeof(int64_t));
+        bp_dst[bp] = v;
+      }
+      uint8_t *k_dst = &king_sqs[static_cast<size_t>(idx) * 3];
+      k_dst[0] = feat.usKingSq;
+      k_dst[1] = feat.themKingSq;
+      k_dst[2] = feat.chebIdx;
+
+      std::memcpy(&globals_f32[static_cast<size_t>(idx) * 21], feat.global,
+                  21 * sizeof(float));
+
+      float *tw_dst = &top2_weights[static_cast<size_t>(idx) * 4];
+      tw_dst[0] = 0.0f;
+      tw_dst[1] = 0.0f;
+      tw_dst[2] = 0.0f;
+      tw_dst[3] = 0.0f;
+      tw_dst[e0] = w0;
+      if (active == 2)
+        tw_dst[e1] = w1;
+      ++idx;
+    }
+    return idx;
+  } catch (const std::exception &ex) {
+    std::fprintf(stderr, "[binpack_loader] loader_featurize_fens failed: %s\n", ex.what());
     return -1;
   }
 }

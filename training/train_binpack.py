@@ -40,7 +40,12 @@ try:
 except ImportError:
     WANDB_AVAILABLE = False
 
-from binpack_dataset import BinpackBatchLoader, BinpackSource, build_fixed_val_set
+from binpack_dataset import (
+    BinpackBatchLoader,
+    BinpackSource,
+    build_fixed_val_set,
+    featurize_fens,
+)
 from export import export_native_weights
 from loss import compute_binpack_loss
 from model import (
@@ -266,6 +271,73 @@ def run_validation(
     return out
 
 
+SANITY_LADDER_FENS: List[str] = [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",                      # 0: startpos WTM
+    "r2q1rk1/pp2bppp/2n1bn2/2p5/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1 w - - 0 9",            # 1: +2P MG WTM
+    "r2q1rk1/pp2bppp/2n1bn2/2p5/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1 b - - 0 9",            # 2: -2P MG BTM
+    "r2q1rk1/ppp2ppp/2n1b3/2bp4/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1 w - - 0 9",            # 3: +N MG WTM
+    "r2q1rk1/ppp2ppp/2n1b3/2bp4/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1 b - - 0 9",            # 4: -N MG BTM
+    "3q1rk1/ppp2ppp/2n1bn2/2bp4/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1 w - - 0 9",            # 5: +R MG WTM
+    "3q1rk1/ppp2ppp/2n1bn2/2bp4/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1 b - - 0 9",            # 6: -R MG BTM
+    "r4rk1/ppp2ppp/2n1bn2/2bp4/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1 w - - 0 9",             # 7: +Q MG WTM
+    "r4rk1/ppp2ppp/2n1bn2/2bp4/4P3/2NP1N2/PPP1BPPP/R1BQ1RK1 b - - 0 9",             # 8: -Q MG BTM
+    "8/p6p/5kp1/8/6p1/5P1n/8/2K5 w - - 0 42",                                       # 9: -N3P EG WTM
+]
+
+
+@torch.no_grad()
+def run_material_sanity_probe(
+    model: torch.nn.Module,
+    sanity_buf: Dict[str, torch.Tensor],
+    king_dist_lut: torch.Tensor,
+    device: torch.device,
+    amp_dtype: Optional[torch.dtype] = None,
+    cp_scale: float = 271.591057,
+):
+    model_eval = _unwrap_model(model)
+    was_training = model_eval.training
+    model_eval.eval()
+
+    bb = sanity_buf["branch_bits"].to(device, non_blocking=True)
+    bp = sanity_buf["bypass_bits"].to(device, non_blocking=True)
+    ks = sanity_buf["king_sqs"].to(device, non_blocking=True)
+    gv = sanity_buf["globals"].to(device, non_blocking=True)
+    rw = sanity_buf["top2_weights"].to(device, non_blocking=True)
+
+    planes_list, bypass, global_v = unpack_compact_batch_gpu(
+        bb, bp, ks, gv, king_dist_lut, dtype=torch.float32
+    )
+    if amp_dtype is not None and device.type == "cuda":
+        with torch.autocast(device_type="cuda", dtype=amp_dtype):
+            pred = model_eval(planes_list, bypass, global_v, weights=rw)
+    else:
+        pred = model_eval(planes_list, bypass, global_v, weights=rw)
+
+    p = pred.float()
+    s = (p[:, 0] + 0.5 * p[:, 1]).clamp(1e-6, 1.0 - 1e-6)
+    cps = (cp_scale * torch.log(s / (1.0 - s))).round().long().cpu().tolist()
+
+    if was_training:
+        model_eval.train()
+
+    start_cp, up_2p, down_2p, up_n, down_n, up_r, down_r, up_q, down_q, down_n3p = cps
+    monotonic = 1.0 if (down_q < down_2p and down_2p > down_n and down_n > down_r and down_r >= down_q) else 0.0
+    metrics = {
+        "val/sanity_up_2p_cp": float(up_2p),
+        "val/sanity_down_2p_cp": float(down_2p),
+        "val/sanity_up_q_cp": float(up_q),
+        "val/sanity_down_q_cp": float(down_q),
+        "val/sanity_down_n3p_cp": float(down_n3p),
+        "val/sanity_monotonic_loss": monotonic,
+    }
+    summary = (
+        f"[Sanity] start={start_cp:+d} | +2P={up_2p:+d}/{down_2p:+d} | "
+        f"+N={up_n:+d}/{down_n:+d} | +R={up_r:+d}/{down_r:+d} | "
+        f"+Q={up_q:+d}/{down_q:+d} | -N3P_EG={down_n3p:+d}"
+    )
+    return metrics, summary
+
+
 def save_checkpoint(
     ckpt_dir: Path,
     model: torch.nn.Module,
@@ -410,10 +482,12 @@ def set_backbone_grad(model: torch.nn.Module, requires_grad: bool) -> None:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Direct .binpack 3-phase MoE trainer")
-    ap.add_argument("--test80-files", nargs="+", required=True, help="test80 .binpack files")
+    ap.add_argument("--test80-files", nargs="+", required=True, help="Primary game .binpack files (blended WDL+result)")
+    ap.add_argument("--game2-files", nargs="*", default=[], help="Secondary game .binpack files (blended WDL+result)")
     ap.add_argument("--searchtree-files", nargs="*", default=[], help="sf-searchtree .binpack files (score-only)")
     ap.add_argument("--randmove-files", nargs="*", default=[], help="t80-randmove .binpack files (score-only)")
-    ap.add_argument("--test80-weight", type=float, default=0.80)
+    ap.add_argument("--test80-weight", type=float, default=0.50)
+    ap.add_argument("--game2-weight", type=float, default=0.0)
     ap.add_argument("--searchtree-weight", type=float, default=0.15)
     ap.add_argument("--randmove-weight", type=float, default=0.05)
     ap.add_argument("--arch", type=str, default="c1", choices=sorted(ARCH_PRESETS.keys()))
@@ -421,11 +495,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--p1-positions", type=int, default=400_000_000)
     ap.add_argument("--p2-positions", type=int, default=200_000_000)
     ap.add_argument("--p4-positions", type=int, default=400_000_000)
-    ap.add_argument("--batch-size", type=int, default=8192)
+    ap.add_argument("--batch-size", type=int, default=4096)
     ap.add_argument("--shuffle-buffer", type=int, default=2_000_000)
     ap.add_argument("--loader-threads", type=int, default=4)
     ap.add_argument("--min-ply", type=int, default=8)
-    ap.add_argument("--max-abs-score", type=int, default=10000)
+    ap.add_argument("--max-abs-score", type=int, default=30000)
+    ap.add_argument("--tactical-keep-prob", type=float, default=0.25, help="Fraction of non-quiet tactical positions to retain (0=quiet only, 1=keep all)")
     ap.add_argument("--random-skip-prob", type=float, default=0.5)
     ap.add_argument("--val-mod", type=int, default=500)
     ap.add_argument("--val-positions", type=int, default=200_000)
@@ -433,11 +508,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ckpt-every-positions", type=int, default=50_000_000)
     ap.add_argument("--ckpt-every-minutes", type=float, default=15.0)
     ap.add_argument("--log-every", type=int, default=100)
-    ap.add_argument("--loss", type=str, default="power", choices=["ce", "power", "mse"])
+    ap.add_argument("--loss", type=str, default="mse", choices=["ce", "power", "mse"])
     ap.add_argument("--power", type=float, default=2.5)
-    ap.add_argument("--eval-scale", type=float, default=350.0)
-    ap.add_argument("--wdl-lambda", type=float, default=0.85)
-    ap.add_argument("--balance-weight", type=float, default=0.5, help="Smooth 4*s*(1-s) emphasis around balanced positions (0 disables)")
+    ap.add_argument("--eval-scale", type=float, default=271.591057)
+    ap.add_argument("--wdl-lambda", type=float, default=0.90)
+    ap.add_argument("--balance-weight", type=float, default=0.0, help="Smooth 4*s*(1-s) emphasis around balanced positions (0 disables)")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--p2-lr-scale", type=float, default=0.8)
     ap.add_argument("--p4-lr-scale", type=float, default=0.3)
@@ -472,6 +547,15 @@ def _build_sources(args: argparse.Namespace) -> List[BinpackSource]:
             force_score_only=False,
         )
     ]
+    if args.game2_files:
+        sources.append(
+            BinpackSource(
+                files=args.game2_files,
+                weight=args.game2_weight if args.game2_weight > 0.0 else 0.50,
+                source_id=3,
+                force_score_only=False,
+            )
+        )
     if args.searchtree_files:
         sources.append(
             BinpackSource(
@@ -596,10 +680,13 @@ def main() -> None:
         num_positions=args.val_positions,
         chunk_size=min(args.batch_size, 8192),
         num_threads=args.loader_threads,
+        max_abs_score=args.max_abs_score,
+        tactical_keep_prob=args.tactical_keep_prob,
         val_mod=args.val_mod,
         seed=args.seed + 9999,
     )
     print(f"[Val] Ready: {val_buf['score_cp'].size(0):,} positions")
+    sanity_buf = featurize_fens(SANITY_LADDER_FENS)
 
     for pidx in range(start_phase_idx, len(phases)):
         phase = phases[pidx]
@@ -643,6 +730,7 @@ def main() -> None:
             num_threads=args.loader_threads,
             min_ply=args.min_ply,
             max_abs_score=args.max_abs_score,
+            tactical_keep_prob=args.tactical_keep_prob,
             random_skip_prob=args.random_skip_prob,
             val_mod=args.val_mod,
             is_val_split=False,
@@ -805,6 +893,10 @@ def main() -> None:
                         eval_net, val_buf, king_dist_lut, device, args,
                         use_top2=(phase == 4), amp_dtype=amp_dtype,
                     )
+                    sanity_metrics, sanity_str = run_material_sanity_probe(
+                        eval_net, sanity_buf, king_dist_lut, device,
+                        amp_dtype=amp_dtype,
+                    )
                     vloss = val_metrics["val/loss"]
                     is_best = vloss < best_val_loss
                     if is_best:
@@ -814,9 +906,10 @@ def main() -> None:
                         f"brier={val_metrics['val/brier_mse']:.5f} mae={val_metrics['val/score_mae']:.5f} "
                         f"{'*BEST*' if is_best else ''}"
                     )
+                    print(sanity_str)
                     if wandb_run is not None:
                         wandb_run.log(
-                            {**val_metrics, "phase": phase, "positions_seen": positions_seen},
+                            {**val_metrics, **sanity_metrics, "phase": phase, "positions_seen": positions_seen},
                             step=global_step,
                         )
                     last_val_pos = phase_pos
@@ -846,6 +939,10 @@ def main() -> None:
                     eval_net, val_buf, king_dist_lut, device, args,
                     use_top2=(phase == 4), amp_dtype=amp_dtype,
                 )
+                sanity_metrics, sanity_str = run_material_sanity_probe(
+                    eval_net, sanity_buf, king_dist_lut, device,
+                    amp_dtype=amp_dtype,
+                )
                 vloss = val_metrics["val/loss"]
                 is_best = vloss < best_val_loss
                 if is_best:
@@ -855,9 +952,10 @@ def main() -> None:
                     f"brier={val_metrics['val/brier_mse']:.5f} mae={val_metrics['val/score_mae']:.5f} "
                     f"{'*BEST*' if is_best else ''}"
                 )
+                print(sanity_str)
                 if wandb_run is not None:
                     wandb_run.log(
-                        {**val_metrics, "phase": phase, "positions_seen": positions_seen},
+                        {**val_metrics, **sanity_metrics, "phase": phase, "positions_seen": positions_seen},
                         step=global_step,
                     )
                 save_checkpoint(
