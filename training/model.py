@@ -277,6 +277,15 @@ def compute_factorized_top2_weights(
 
 
 _BIT_SHIFTS_CPU = torch.arange(64, dtype=torch.int64)
+_BIT_SHIFTS_CACHE = {}
+
+
+def _get_bit_shifts(device: torch.device) -> torch.Tensor:
+    t = _BIT_SHIFTS_CACHE.get(device)
+    if t is None:
+        t = _BIT_SHIFTS_CPU.to(device=device)
+        _BIT_SHIFTS_CACHE[device] = t
+    return t
 
 
 def build_king_dist_lut(device=None) -> torch.Tensor:
@@ -338,7 +347,7 @@ def unpack_compact_batch_gpu(
       dtype:         target floating dtype for unpacked planes
     """
     device = branch_bits.device
-    shifts = _BIT_SHIFTS_CPU.to(device=device)
+    shifts = _get_bit_shifts(device)
     B = branch_bits.size(0)
 
     # Unpack all 12x5 branch bitboards -> [B, 12, 5, 8, 8]

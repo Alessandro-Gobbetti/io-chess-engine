@@ -272,8 +272,14 @@ public:
 
     uint64_t rcalls = 0;
     if (find_u64(json, "rng_calls", 0, rcalls)) {
-      rng_.seed(cfg_.seed);
-      rng_.discard(static_cast<unsigned long long>(rcalls));
+      // O(1) deterministic re-seed on resume (avoids O(N) discard at 500M+ pos).
+      auto sm64 = [](uint64_t x) {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+      };
+      rng_.seed(sm64(cfg_.seed ^ sm64(total_emitted_ ^ rcalls)));
       rng_calls_ = rcalls;
     }
 

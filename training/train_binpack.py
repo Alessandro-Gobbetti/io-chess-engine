@@ -411,9 +411,11 @@ def set_backbone_grad(model: torch.nn.Module, requires_grad: bool) -> None:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Direct .binpack 3-phase MoE trainer")
     ap.add_argument("--test80-files", nargs="+", required=True, help="test80 .binpack files")
-    ap.add_argument("--searchtree-files", nargs="*", default=[], help="sf-searchtree .binpack files")
-    ap.add_argument("--test80-weight", type=float, default=0.85)
+    ap.add_argument("--searchtree-files", nargs="*", default=[], help="sf-searchtree .binpack files (score-only)")
+    ap.add_argument("--randmove-files", nargs="*", default=[], help="t80-randmove .binpack files (score-only)")
+    ap.add_argument("--test80-weight", type=float, default=0.80)
     ap.add_argument("--searchtree-weight", type=float, default=0.15)
+    ap.add_argument("--randmove-weight", type=float, default=0.05)
     ap.add_argument("--arch", type=str, default="c1", choices=sorted(ARCH_PRESETS.keys()))
     ap.add_argument("--phases", type=str, default="1,2,4", help="Comma-separated phases to run")
     ap.add_argument("--p1-positions", type=int, default=400_000_000)
@@ -433,7 +435,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--loss", type=str, default="power", choices=["ce", "power", "mse"])
     ap.add_argument("--power", type=float, default=2.5)
-    ap.add_argument("--eval-scale", type=float, default=410.0)
+    ap.add_argument("--eval-scale", type=float, default=350.0)
     ap.add_argument("--wdl-lambda", type=float, default=0.85)
     ap.add_argument("--balance-weight", type=float, default=0.5, help="Smooth 4*s*(1-s) emphasis around balanced positions (0 disables)")
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -479,6 +481,15 @@ def _build_sources(args: argparse.Namespace) -> List[BinpackSource]:
                 force_score_only=True,
             )
         )
+    if args.randmove_files:
+        sources.append(
+            BinpackSource(
+                files=args.randmove_files,
+                weight=args.randmove_weight,
+                source_id=2,
+                force_score_only=True,
+            )
+        )
     return sources
 
 
@@ -499,6 +510,9 @@ def main() -> None:
             device = torch.device("cpu")
     else:
         device = torch.device(args.device)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     use_bf16 = (
         not args.no_bf16
         and device.type == "cuda"
@@ -605,6 +619,9 @@ def main() -> None:
             if ema_model is None:
                 ema_model = copy.deepcopy(_unwrap_model(model)).to(device)
                 ema_model.eval()
+            if not (pidx == start_phase_idx and resume_payload is not None):
+                # Phase 4 validates with exact C++ top-2 routing; track its own best checkpoint.
+                best_val_loss = float("inf")
         else:
             set_backbone_grad(model, True)
             phase_lr = args.lr
@@ -798,7 +815,10 @@ def main() -> None:
                         f"{'*BEST*' if is_best else ''}"
                     )
                     if wandb_run is not None:
-                        wandb_run.log(val_metrics, step=global_step)
+                        wandb_run.log(
+                            {**val_metrics, "phase": phase, "positions_seen": positions_seen},
+                            step=global_step,
+                        )
                     last_val_pos = phase_pos
                     if is_best or need_ckpt:
                         save_checkpoint(
@@ -819,42 +839,70 @@ def main() -> None:
                     last_ckpt_pos = phase_pos
                     last_ckpt_time = time.monotonic()
 
-            # End-of-phase validation + checkpoint
-            eval_net = ema_model if (phase == 4 and ema_model is not None) else model
-            val_metrics = run_validation(
-                eval_net, val_buf, king_dist_lut, device, args,
-                use_top2=(phase == 4), amp_dtype=amp_dtype,
-            )
-            vloss = val_metrics["val/loss"]
-            is_best = vloss < best_val_loss
-            if is_best:
-                best_val_loss = vloss
-            print(
-                f"[End P{phase}] val_loss={vloss:.5f} kl={val_metrics['val/kl_div']:.5f} "
-                f"brier={val_metrics['val/brier_mse']:.5f} mae={val_metrics['val/score_mae']:.5f} "
-                f"{'*BEST*' if is_best else ''}"
-            )
-            if wandb_run is not None:
-                wandb_run.log(val_metrics, step=global_step)
-            save_checkpoint(
-                ckpt_dir, model, ema_model, optimizer, scheduler,
-                phase, global_step, phase_step, positions_seen, phase_pos,
-                best_val_loss, loader.get_state(), args, is_best,
-                wandb_run=wandb_run, wandb_api=wandb_api,
-            )
+            # End-of-phase validation + checkpoint (skip duplicate val if we just validated)
+            if phase_pos != last_val_pos:
+                eval_net = ema_model if (phase == 4 and ema_model is not None) else model
+                val_metrics = run_validation(
+                    eval_net, val_buf, king_dist_lut, device, args,
+                    use_top2=(phase == 4), amp_dtype=amp_dtype,
+                )
+                vloss = val_metrics["val/loss"]
+                is_best = vloss < best_val_loss
+                if is_best:
+                    best_val_loss = vloss
+                print(
+                    f"[End P{phase}] val_loss={vloss:.5f} kl={val_metrics['val/kl_div']:.5f} "
+                    f"brier={val_metrics['val/brier_mse']:.5f} mae={val_metrics['val/score_mae']:.5f} "
+                    f"{'*BEST*' if is_best else ''}"
+                )
+                if wandb_run is not None:
+                    wandb_run.log(
+                        {**val_metrics, "phase": phase, "positions_seen": positions_seen},
+                        step=global_step,
+                    )
+                save_checkpoint(
+                    ckpt_dir, model, ema_model, optimizer, scheduler,
+                    phase, global_step, phase_step, positions_seen, phase_pos,
+                    best_val_loss, loader.get_state(), args, is_best,
+                    wandb_run=wandb_run, wandb_api=wandb_api,
+                )
+            elif phase_pos != last_ckpt_pos:
+                save_checkpoint(
+                    ckpt_dir, model, ema_model, optimizer, scheduler,
+                    phase, global_step, phase_step, positions_seen, phase_pos,
+                    best_val_loss, loader.get_state(), args, False,
+                    wandb_run=wandb_run, wandb_api=wandb_api,
+                )
         finally:
             loader.close()
 
     if args.export_at_end and not args.no_export:
-        export_net = ema_model if ema_model is not None else _unwrap_model(model)
         export_dir = out_dir / "exported"
         export_dir.mkdir(parents=True, exist_ok=True)
         weights_out = export_dir / "native_weights.bin"
-        export_native_weights(weights_out, export_net.cpu().eval())
-        (export_dir / "arch_config.json").write_text(
-            json.dumps(export_net.arch_config(), indent=2), encoding="utf-8"
-        )
-        print(f"[Export] Wrote {weights_out}")
+        best_ckpt_path = ckpt_dir / "best.pt"
+        if best_ckpt_path.is_file():
+            best_payload = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+            export_net = ChessNetFactorizedMoE(**best_payload["arch_config"]).cpu().eval()
+            best_sd = best_payload.get("ema_model") or best_payload["model"]
+            export_net.load_state_dict(best_sd)
+            src_label = f"best.pt (phase={best_payload.get('phase')}, val_loss={best_payload.get('best_val_loss'):.5f})"
+        else:
+            export_net = (ema_model if ema_model is not None else _unwrap_model(model)).cpu().eval()
+            src_label = "final in-memory model"
+        export_native_weights(weights_out, export_net)
+        arch_json = export_dir / "arch_config.json"
+        arch_json.write_text(json.dumps(export_net.arch_config(), indent=2), encoding="utf-8")
+        print(f"[Export] Wrote {weights_out} from {src_label}")
+        if wandb_run is not None:
+            model_art = wandb.Artifact(
+                name=f"{args.wandb_artifact_prefix}-exported",
+                type="model",
+                metadata={"best_val_loss": float(best_val_loss), "arch": args.arch},
+            )
+            model_art.add_file(str(weights_out), name="native_weights.bin")
+            model_art.add_file(str(arch_json), name="arch_config.json")
+            wandb_run.log_artifact(model_art, aliases=["latest", "best"])
 
     if wandb_run is not None:
         wandb_run.finish()

@@ -180,8 +180,10 @@ def test_wandb_artifact_pruning() -> None:
 def test_train_resume_and_export(tmp: Path) -> None:
     t80 = tmp / "t80.binpack"
     st = tmp / "st.binpack"
+    rm = tmp / "rm.binpack"
     write_test_binpack(str(t80), num_games=160, game_plies=25, is_searchtree=False, seed=11)
     write_test_binpack(str(st), num_games=80, game_plies=15, is_searchtree=True, seed=22)
+    write_test_binpack(str(rm), num_games=60, game_plies=12, is_searchtree=True, seed=33)
 
     run_dir = tmp / "smoke_run"
     cmd_base = [
@@ -189,9 +191,13 @@ def test_train_resume_and_export(tmp: Path) -> None:
         str(Path(__file__).resolve().parent / "train_binpack.py"),
         "--test80-files", str(t80),
         "--searchtree-files", str(st),
+        "--randmove-files", str(rm),
+        "--test80-weight", "0.80",
+        "--searchtree-weight", "0.15",
+        "--randmove-weight", "0.05",
         "--arch", "c1",
         "--loss", "power",
-        "--eval-scale", "410.0",
+        "--eval-scale", "350.0",
         "--wdl-lambda", "0.85",
         "--balance-weight", "0.5",
         "--batch-size", "128",

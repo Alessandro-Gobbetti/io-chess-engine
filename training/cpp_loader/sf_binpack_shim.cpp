@@ -136,7 +136,6 @@ struct SfBinpackReaderState {
   uint32_t file_id = 0;
   uint32_t val_mod = 0;
   bool is_val_split = false;
-  uint64_t chunk_idx = 0;
   uint64_t chunk_file_offset = 0;
   std::vector<unsigned char> chunk;
   binpack::ChunkReader chunk_reader;
@@ -173,10 +172,11 @@ struct SfBinpackReaderState {
       if (size == 0 || size > binpack::maxChunkSize)
         throw std::runtime_error("Invalid BINP chunk size in " + path);
 
-      const uint64_t cidx = chunk_idx++;
       if (val_mod > 1) {
+        // Hash absolute file byte offset so train/val split stays 100% invariant
+        // after seeking to start_offset > 0 on crash-resume.
         const bool in_val =
-            (splitmix64((uint64_t(file_id) << 32) ^ cidx) % val_mod) == 0;
+            (splitmix64((uint64_t(file_id) << 32) ^ cur_off) % val_mod) == 0;
         if (in_val != is_val_split) {
           in.seekg(static_cast<std::streamoff>(size), std::ios::cur);
           continue;
