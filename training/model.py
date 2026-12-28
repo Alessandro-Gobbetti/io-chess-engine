@@ -11,14 +11,56 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+ARCH_PRESETS = {
+    "legacy": {
+        "branch_mid": 16,
+        "branch_dim": 16,
+        "mixer_out": 64,
+        "n_bypass": 12,
+        "n_globals": 21,
+        "n_experts": 4,
+        "expert_bottleneck": 32,
+        "expert_hidden": 128,
+        "expert_hidden2": 0,
+        "expert_pool": "flat",
+    },
+    "c1": {
+        "branch_mid": 32,
+        "branch_dim": 16,
+        "mixer_out": 64,
+        "n_bypass": 12,
+        "n_globals": 21,
+        "n_experts": 4,
+        "expert_bottleneck": 24,
+        "expert_hidden": 128,
+        "expert_hidden2": 64,
+        "expert_pool": "flat",
+    },
+    "c2": {
+        "branch_mid": 32,
+        "branch_dim": 16,
+        "mixer_out": 64,
+        "n_bypass": 12,
+        "n_globals": 21,
+        "n_experts": 4,
+        "expert_bottleneck": 32,
+        "expert_hidden": 128,
+        "expert_hidden2": 64,
+        "expert_pool": "flat",
+    },
+}
+
+
 class PieceBranch(nn.Module):
     """
     The deep, cacheable spatial logic for a single piece type.
     Because these are computed BEFORE the mixer, they only cost CPU cycles
     when the specific piece type moves.
     """
-    def __init__(self, in_channels, mid_channels=16):
+    def __init__(self, in_channels, mid_channels=16, out_channels=None):
         super().__init__()
+        if out_channels is None:
+            out_channels = mid_channels
         # Layer 0: 3x3 Conv
         self.conv0 = nn.Conv2d(in_channels, mid_channels, kernel_size=3, padding=1)
         
@@ -31,8 +73,8 @@ class PieceBranch(nn.Module):
             groups=mid_channels,
         )
         
-        # Layer 2: pointwise 1x1 Conv
-        self.conv2 = nn.Conv2d(mid_channels, mid_channels, kernel_size=1)
+        # Layer 2: pointwise 1x1 Conv (projects back to branch_dim)
+        self.conv2 = nn.Conv2d(mid_channels, out_channels, kernel_size=1)
         
         self.act = nn.ReLU(inplace=True)
 
@@ -53,6 +95,7 @@ class LightExpert(nn.Module):
         mixer_channels=64,
         bottleneck_channels=32,
         hidden_dim=128,
+        hidden_dim2=0,
         expert_pool="flat",
     ):
         super().__init__()
@@ -61,8 +104,9 @@ class LightExpert(nn.Module):
                 "expert_pool must be one of: flat, gap, pool2avg, pool2max"
             )
         self.expert_pool = expert_pool
+        self.hidden_dim2 = int(hidden_dim2)
         
-        # 1x1 Bottleneck Compressor (e.g., 64 -> 32 channels)
+        # 1x1 Bottleneck Compressor (e.g., 64 -> 32 or 24 channels)
         self.head_conv = nn.Conv2d(mixer_channels, bottleneck_channels, kernel_size=1)
         self.head_act = nn.ReLU(inplace=True)
 
@@ -76,11 +120,17 @@ class LightExpert(nn.Module):
         # Fast Dense Layer after chosen pooling path.
         self.head_hidden = nn.Linear(hidden_in, hidden_dim)
         self.head_act2 = nn.ReLU(inplace=True)
-        
-        # Outputs
-        self.head_wdl = nn.Linear(hidden_dim, 3)
-    
-    def forward(self, x):
+
+        if self.hidden_dim2 > 0:
+            self.head_hidden2 = nn.Linear(hidden_dim, self.hidden_dim2)
+            self.head_act3 = nn.ReLU(inplace=True)
+            self.head_wdl = nn.Linear(self.hidden_dim2, 3)
+        else:
+            self.head_hidden2 = None
+            self.head_act3 = None
+            self.head_wdl = nn.Linear(hidden_dim, 3)
+
+    def forward_logits(self, x):
         # Compress & ReLU
         x = self.head_act(self.head_conv(x))
 
@@ -97,10 +147,13 @@ class LightExpert(nn.Module):
 
         # Dense Math
         x = self.head_act2(self.head_hidden(x))
+        if self.head_hidden2 is not None:
+            x = self.head_act3(self.head_hidden2(x))
+        return self.head_wdl(x)
 
+    def forward(self, x):
         # Per-expert softmax WDL.
-        wdl = F.softmax(self.head_wdl(x), dim=1)
-        return wdl
+        return F.softmax(self.forward_logits(x), dim=1)
 
 
 def apply_top2_routing(base_weights: torch.Tensor, dominant_cutoff: float = 0.8):
@@ -223,6 +276,93 @@ def compute_factorized_top2_weights(
     return apply_top2_routing(base_weights, dominant_cutoff=dominant_cutoff)
 
 
+_BIT_SHIFTS_CPU = torch.arange(64, dtype=torch.int64)
+
+
+def build_king_dist_lut(device=None) -> torch.Tensor:
+    """
+    Build exact bit-for-bit CHEBYSHEV_F lookup table matching
+    preprocessing/src/FactorizedFeatureExtractor.cpp.
+
+    Shape: [2, 65, 8, 8] float32
+      index 0: Black perspective (no flip)
+      index 1: White perspective (rank-flipped output positions)
+      king_sq == 64: zero plane (missing king fallback)
+    """
+    lut = torch.zeros((2, 65, 8, 8), dtype=torch.float32)
+    sq = torch.arange(64, dtype=torch.int64)
+    r1 = sq // 8
+    c1 = sq % 8
+    out_r = torch.arange(8, dtype=torch.int64)
+    out_c = torch.arange(8, dtype=torch.int64)
+    grid_r, grid_c = torch.meshgrid(out_r, out_c, indexing="ij")
+
+    # Black perspective: sq2 == out_sq
+    dist0 = torch.maximum(
+        (r1[:, None, None] - grid_r[None, :, :]).abs(),
+        (c1[:, None, None] - grid_c[None, :, :]).abs(),
+    )
+    q0 = ((dist0.float() / 7.0) * 255.0 + 0.5).floor() * (1.0 / 255.0)
+    lut[0, :64] = q0
+
+    # White perspective: sq2 = (7 - out_r) * 8 + out_c
+    dist1 = torch.maximum(
+        (r1[:, None, None] - (7 - grid_r)[None, :, :]).abs(),
+        (c1[:, None, None] - grid_c[None, :, :]).abs(),
+    )
+    q1 = ((dist1.float() / 7.0) * 255.0 + 0.5).floor() * (1.0 / 255.0)
+    lut[1, :64] = q1
+
+    if device is not None:
+        lut = lut.to(device=device)
+    return lut
+
+
+def unpack_compact_batch_gpu(
+    branch_bits: torch.Tensor,
+    bypass_bits: torch.Tensor,
+    king_sqs: torch.Tensor,
+    globals_f32: torch.Tensor,
+    king_dist_lut: torch.Tensor,
+    dtype: torch.dtype = torch.float32,
+):
+    """
+    Unpack bitpacked CompactFactorizedInput batch into (planes_list, bypass, global_v).
+
+    Args:
+      branch_bits:   [B, 12, 5] int64 (uint64 bitmasks reinterpreted as int64)
+      bypass_bits:   [B, 10]    int64 (bypass planes 2..11)
+      king_sqs:      [B, 3]     uint8/int64 ([usKingSq, themKingSq, chebIdx])
+      globals_f32:   [B, 21]    float32
+      king_dist_lut: [2, 65, 8, 8] float32 on same device
+      dtype:         target floating dtype for unpacked planes
+    """
+    device = branch_bits.device
+    shifts = _BIT_SHIFTS_CPU.to(device=device)
+    B = branch_bits.size(0)
+
+    # Unpack all 12x5 branch bitboards -> [B, 12, 5, 8, 8]
+    br_unpacked = ((branch_bits.unsqueeze(-1) >> shifts) & 1).view(B, 12, 5, 8, 8).to(dtype)
+    planes_list = [
+        br_unpacked[:, i, :ch, :, :].contiguous()
+        for i, ch in enumerate(ChessNetFactorizedMoE.PLANES_PER_TYPE)
+    ]
+
+    # Unpack bypass planes 2..11 -> [B, 10, 8, 8]
+    bp_bin = ((bypass_bits.unsqueeze(-1) >> shifts) & 1).view(B, 10, 8, 8).to(dtype)
+
+    ks = king_sqs.long()
+    us_k = ks[:, 0].clamp(0, 64)
+    them_k = ks[:, 1].clamp(0, 64)
+    cheb = ks[:, 2] & 1
+    us_dist = king_dist_lut[cheb, us_k].unsqueeze(1).to(dtype)
+    them_dist = king_dist_lut[cheb, them_k].unsqueeze(1).to(dtype)
+    bypass = torch.cat([us_dist, them_dist, bp_bin], dim=1)
+
+    global_v = globals_f32.to(dtype)
+    return planes_list, bypass, global_v
+
+
 class ChessNetFactorizedMoE(nn.Module):
     # Channel counts per branch (Rich setup):
     # Pawns/Kings/Knights=4, Sliders=5 (x-ray).
@@ -231,45 +371,96 @@ class ChessNetFactorizedMoE(nn.Module):
 
     def __init__(self, 
                  n_globals=21, 
-                 branch_dim=16, 
+                 branch_dim=16,
+                 branch_mid=None,
                  mixer_out=64, 
                  n_bypass=12, 
                  n_experts=4,
                  expert_bottleneck=32,
                  expert_hidden=128,
+                 expert_hidden2=0,
                  expert_pool="flat"):
         super().__init__()
         if expert_pool not in {"flat", "gap", "pool2avg", "pool2max"}:
             raise ValueError(
                 "expert_pool must be one of: flat, gap, pool2avg, pool2max"
             )
+        if branch_mid is None:
+            branch_mid = branch_dim
+        self.branch_dim = int(branch_dim)
+        self.branch_mid = int(branch_mid)
+        self.mixer_out = int(mixer_out)
+        self.n_bypass = int(n_bypass)
+        self.n_globals = int(n_globals)
+        self.expert_bottleneck = int(expert_bottleneck)
+        self.expert_hidden = int(expert_hidden)
+        self.expert_hidden2 = int(expert_hidden2)
         self.expert_pool = expert_pool
         self.n_experts = n_experts
         
         # 1. The 12 Independent Piece Branches
         self.branches = nn.ModuleList([
-            PieceBranch(in_channels=in_ch, mid_channels=branch_dim) 
+            PieceBranch(
+                in_channels=in_ch,
+                mid_channels=self.branch_mid,
+                out_channels=self.branch_dim,
+            )
             for in_ch in self.PLANES_PER_TYPE
         ])
         
         # 2. The Pointwise Mixer (Delta-Accumulator target)
-        mixer_in_channels = (12 * branch_dim) + n_bypass
-        self.pointwise_mixer = nn.Conv2d(mixer_in_channels, mixer_out, kernel_size=1)
+        mixer_in_channels = (12 * self.branch_dim) + self.n_bypass
+        self.pointwise_mixer = nn.Conv2d(mixer_in_channels, self.mixer_out, kernel_size=1)
         
         # 3. Global Scalar Injection
-        self.stem_global = nn.Linear(n_globals, mixer_out)
+        self.stem_global = nn.Linear(self.n_globals, self.mixer_out)
         
         self.mixer_act = nn.ReLU(inplace=True)
         
         # 4. The Experts
         self.experts = nn.ModuleList([
             LightExpert(
-                mixer_channels=mixer_out, 
-                bottleneck_channels=expert_bottleneck, 
-                hidden_dim=expert_hidden,
+                mixer_channels=self.mixer_out,
+                bottleneck_channels=self.expert_bottleneck,
+                hidden_dim=self.expert_hidden,
+                hidden_dim2=self.expert_hidden2,
                 expert_pool=expert_pool,
             ) for _ in range(n_experts)
         ])
+
+    @classmethod
+    def from_preset(cls, name: str, **overrides):
+        if name not in ARCH_PRESETS:
+            raise ValueError(f"Unknown preset '{name}'. Choose from {sorted(ARCH_PRESETS)}")
+        cfg = dict(ARCH_PRESETS[name])
+        cfg.update(overrides)
+        return cls(**cfg)
+
+    def arch_config(self) -> dict:
+        return {
+            "n_globals": self.n_globals,
+            "branch_dim": self.branch_dim,
+            "branch_mid": self.branch_mid,
+            "mixer_out": self.mixer_out,
+            "n_bypass": self.n_bypass,
+            "n_experts": self.n_experts,
+            "expert_bottleneck": self.expert_bottleneck,
+            "expert_hidden": self.expert_hidden,
+            "expert_hidden2": self.expert_hidden2,
+            "expert_pool": self.expert_pool,
+        }
+
+    def forward_backbone(self, planes_list, bypass, global_v):
+        branch_outs = [branch(planes_list[i]) for i, branch in enumerate(self.branches)]
+        x = torch.cat(branch_outs + [bypass], dim=1)
+        x = self.pointwise_mixer(x)
+        g = self.stem_global(global_v).view(-1, x.shape[1], 1, 1)
+        return self.mixer_act(x + g)
+
+    def forward_experts_from_features(self, features, return_logits: bool = False):
+        if return_logits:
+            return torch.stack([ex.forward_logits(features) for ex in self.experts], dim=1)
+        return torch.stack([ex(features) for ex in self.experts], dim=1)
 
     def forward(self, *inputs, weights=None):
         if len(inputs) == 3 and isinstance(inputs[0], (list, tuple)):
@@ -284,27 +475,11 @@ class ChessNetFactorizedMoE(nn.Module):
                 "(12 piece planes, bypass, global_v)."
             )
 
-        # 1. Evaluate Branches (In C++, 90% of these are skipped and fetched from cache)
-        branch_outs = []
-        for i, branch in enumerate(self.branches):
-            branch_outs.append(branch(planes_list[i]))
-            
-        # 2. Concatenate Branches + Bypass Lanes
-        x = torch.cat(branch_outs + [bypass], dim=1)
-        
-        # 3. Pointwise Mixer
-        x = self.pointwise_mixer(x)
-        
-        # 4. Inject Globals and apply ReLU
-        g = self.stem_global(global_v).view(-1, x.shape[1], 1, 1)
-        x = self.mixer_act(x + g)
+        # 1-4. Backbone
+        x = self.forward_backbone(planes_list, bypass, global_v)
 
-        # 5) Evaluate all experts.
-        expert_wdl = []
-        for expert in self.experts:
-            w = expert(x)
-            expert_wdl.append(w)
-        expert_wdl = torch.stack(expert_wdl, dim=1)  # [B, E, 3]
+        # 5. Evaluate all experts.
+        expert_wdl = self.forward_experts_from_features(x, return_logits=False)  # [B, E, 3]
 
         # 6) Mixture routing: use caller-provided weights if given, otherwise
         # compute exact C++ ExpertRouter + MoERouting top-2 sparse weights.

@@ -249,3 +249,7 @@ html/
 latex/
 
 .DS_Store
+
+# Local C++ binpack loader build artifacts
+training/cpp_loader/*.dylib
+training/cpp_loader/*.so

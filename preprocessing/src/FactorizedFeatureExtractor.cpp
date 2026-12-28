@@ -512,9 +512,13 @@ static void fill_factorized_rich_impl(const chess::Board &board,
     chess::Square ksq = board.kingSq(side);
     if (ksq == chess::Square::NO_SQ) return;
     chess::Color enemy_side = ~side;
-    chess::Bitboard attackers = (board.pieces(chess::PieceType::BISHOP, enemy_side) |
-                                 board.pieces(chess::PieceType::ROOK, enemy_side) |
-                                 board.pieces(chess::PieceType::QUEEN, enemy_side));
+    chess::Bitboard attackers =
+        ((board.pieces(chess::PieceType::BISHOP, enemy_side) |
+          board.pieces(chess::PieceType::QUEEN, enemy_side)) &
+         chess::attacks::bishop(ksq, chess::Bitboard(0ULL))) |
+        ((board.pieces(chess::PieceType::ROOK, enemy_side) |
+          board.pieces(chess::PieceType::QUEEN, enemy_side)) &
+         chess::attacks::rook(ksq, chess::Bitboard(0ULL)));
     while (attackers) {
       int asq = attackers.pop();
       chess::Bitboard b = BETWEEN_EXCLUSIVE[(size_t)asq][(size_t)ksq.index()];
@@ -1081,15 +1085,20 @@ static void fill_compact_rich_impl(const chess::Board &board,
     out.themKingSq = 64;
   }
 
-  // Absolute pins: BETWEEN_EXCLUSIVE[asq][ksq] is only non-empty when asq lies on
-  // QUEEN_XRAY_RAYS[ksq], so pre-masking preserves exact semantics.
+  // Absolute pins: match enemy sliders to the ray type attacking the king
+  // (bishops/queens on diagonals, rooks/queens on files/ranks).
   auto calculate_pins = [&](chess::Square ksq, chess::Bitboard friendly,
-                            chess::Bitboard enemy_sliders,
+                            chess::Bitboard enemy_bishops,
+                            chess::Bitboard enemy_rooks,
+                            chess::Bitboard enemy_queens,
                             chess::Bitboard &pinned_bb) {
     if (ksq == chess::Square::NO_SQ)
       return;
     chess::Bitboard attackers =
-        enemy_sliders & QUEEN_XRAY_RAYS.data[ksq.index()];
+        ((enemy_bishops | enemy_queens) &
+         chess::attacks::bishop(ksq, chess::Bitboard(0ULL))) |
+        ((enemy_rooks | enemy_queens) &
+         chess::attacks::rook(ksq, chess::Bitboard(0ULL)));
     while (attackers) {
       int asq = attackers.pop();
       chess::Bitboard b = BETWEEN_EXCLUSIVE[(size_t)asq][(size_t)ksq.index()];
@@ -1099,9 +1108,9 @@ static void fill_compact_rich_impl(const chess::Board &board,
       }
     }
   };
-  calculate_pins(us_king, us_pieces, them_bishops | them_rooks | them_queens,
+  calculate_pins(us_king, us_pieces, them_bishops, them_rooks, them_queens,
                  pinned_us);
-  calculate_pins(them_king, them_pieces, us_bishops | us_rooks | us_queens,
+  calculate_pins(them_king, them_pieces, us_bishops, us_rooks, us_queens,
                  pinned_them);
 
   auto set_branch_bb = [&](int group, int plane, chess::Bitboard bb) {

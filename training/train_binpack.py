@@ -1,0 +1,864 @@
+#!/usr/bin/env python3
+"""
+@file train_binpack.py
+@brief Colab-ready 3-phase Factorized MoE trainer streaming .binpack directly from C++.
+
+Key features:
+  - Direct C++ .binpack streaming with multi-source interleaved mixing (e.g., 85% test80
+    + 15% sf-searchtree-n200k) and large reservoir shuffle buffer.
+  - Bitpacked CPU->GPU transfer (~650 B/pos) with GPU bitboard unpacking.
+  - Single-pass unified Phase 2 (frozen backbone run once, all 4 experts trained jointly
+    with per-expert normalized soft weights).
+  - Mixed WDL+score loss on test80 and score-only loss on sf-searchtree (ply >= 9000).
+  - bf16 autocast, optional torch.compile, zero per-step CUDA syncs, EMA in Phase 4.
+  - Crash-safe W&B Artifacts checkpointing & resume (keeps only 'latest' and 'best'
+    aliases, deleting older versions via artifact.delete() to stay under the 5 GB cap).
+  - Mid-epoch validation on a fixed held-out buffer split by test80 vs sf-searchtree.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import getpass
+import json
+import math
+import os
+import random
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import numpy as np
+import torch
+import torch.optim as optim
+
+try:
+    import wandb
+
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+
+from binpack_dataset import BinpackBatchLoader, BinpackSource, build_fixed_val_set
+from export import export_native_weights
+from loss import compute_binpack_loss
+from model import (
+    ARCH_PRESETS,
+    ChessNetFactorizedMoE,
+    build_king_dist_lut,
+    unpack_compact_batch_gpu,
+)
+
+
+# =============================================================================
+#   AUTH & W&B ARTIFACT RETENTION (5 GB Free-Tier Safe)
+# =============================================================================
+
+def load_dotenv_file(paths: Sequence[Path]) -> None:
+    """Minimal .env parser (avoids extra dependency and never uses Colab Secrets)."""
+    for p in paths:
+        if not p.is_file():
+            continue
+        for raw in p.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+
+
+def ensure_wandb_auth(use_wandb: bool, prompt_if_missing: bool = False) -> bool:
+    if not use_wandb:
+        return False
+    if not WANDB_AVAILABLE:
+        print("[WARN] wandb not installed; continuing without W&B logging/artifacts.")
+        return False
+    here = Path(__file__).resolve().parent
+    load_dotenv_file([here / ".env", here.parent / ".env", Path.cwd() / ".env"])
+    if not os.environ.get("WANDB_API_KEY") and prompt_if_missing:
+        key = getpass.getpass("Enter WANDB_API_KEY (leave blank to disable W&B): ").strip()
+        if key:
+            os.environ["WANDB_API_KEY"] = key
+    if not os.environ.get("WANDB_API_KEY"):
+        print("[WARN] WANDB_API_KEY not set (add to .env or env var); disabling W&B.")
+        return False
+    wandb.login(key=os.environ["WANDB_API_KEY"], relogin=False)
+    return True
+
+
+def prune_old_wandb_artifacts(
+    api: Any,
+    artifact_collection_path: str,
+    keep_aliases: Sequence[str] = ("latest", "best"),
+) -> int:
+    """
+    Delete older artifact versions lacking any alias in keep_aliases so total
+    W&B storage stays well under the 5 GB free-tier cap.
+    """
+    keep = set(keep_aliases)
+    deleted = 0
+    try:
+        versions = list(api.artifacts("checkpoint", artifact_collection_path))
+    except Exception as exc:
+        print(f"[WARN] Could not list artifacts for pruning ({artifact_collection_path}): {exc}")
+        return 0
+    for art in versions:
+        aliases = set(getattr(art, "aliases", None) or [])
+        if aliases & keep:
+            continue
+        try:
+            art.delete()
+            deleted += 1
+        except Exception as exc:
+            print(f"[WARN] Failed to delete old artifact {getattr(art, 'name', '?')}: {exc}")
+    return deleted
+
+
+def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    return getattr(model, "_orig_mod", model)
+
+
+def _capture_rng_states() -> Dict[str, Any]:
+    state: Dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_states(state: Optional[Dict[str, Any]]) -> None:
+    if not state:
+        return
+    if "python" in state:
+        random.setstate(state["python"])
+    if "numpy" in state:
+        np.random.set_state(state["numpy"])
+    if "torch" in state:
+        torch.set_rng_state(state["torch"])
+    if torch.cuda.is_available() and "cuda" in state:
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def _seed_all(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+# =============================================================================
+#   EMA, VALIDATION, AND CHECKPOINTING
+# =============================================================================
+
+@torch.no_grad()
+def update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float) -> None:
+    src = _unwrap_model(model)
+    for ep, p in zip(ema_model.parameters(), src.parameters()):
+        ep.mul_(decay).add_(p.detach(), alpha=1.0 - decay)
+
+
+@torch.no_grad()
+def run_validation(
+    model: torch.nn.Module,
+    val_buf: Dict[str, torch.Tensor],
+    king_dist_lut: torch.Tensor,
+    device: torch.device,
+    args: argparse.Namespace,
+    use_top2: bool,
+    amp_dtype: Optional[torch.dtype],
+) -> Dict[str, float]:
+    model_eval = _unwrap_model(model)
+    was_training = model_eval.training
+    model_eval.eval()
+
+    N = val_buf["score_cp"].size(0)
+    bs = min(args.batch_size, N)
+
+    total_loss = 0.0
+    total_kl = 0.0
+    total_brier = 0.0
+    total_mae = 0.0
+    total_n = 0
+
+    t80_loss = 0.0
+    t80_brier = 0.0
+    t80_n = 0
+    so_loss = 0.0
+    so_mae = 0.0
+    so_n = 0
+
+    for start in range(0, N, bs):
+        end = min(start + bs, N)
+        bb = val_buf["branch_bits"][start:end].to(device, non_blocking=True)
+        bp = val_buf["bypass_bits"][start:end].to(device, non_blocking=True)
+        ks = val_buf["king_sqs"][start:end].to(device, non_blocking=True)
+        gv = val_buf["globals"][start:end].to(device, non_blocking=True)
+        rw = val_buf["top2_weights" if use_top2 else "base_weights"][start:end].to(
+            device, non_blocking=True
+        )
+        sc = val_buf["score_cp"][start:end].to(device, non_blocking=True)
+        rs = val_buf["result"][start:end].to(device, non_blocking=True)
+        so = val_buf["is_score_only"][start:end].to(device, non_blocking=True)
+
+        planes_list, bypass, global_v = unpack_compact_batch_gpu(
+            bb, bp, ks, gv, king_dist_lut, dtype=torch.float32
+        )
+        if amp_dtype is not None and device.type == "cuda":
+            with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                pred = model_eval(planes_list, bypass, global_v, weights=rw)
+        else:
+            pred = model_eval(planes_list, bypass, global_v, weights=rw)
+
+        loss, metrics = compute_binpack_loss(
+            pred,
+            sc,
+            rs,
+            so,
+            loss_type=args.loss,
+            eval_scale=args.eval_scale,
+            wdl_lambda=args.wdl_lambda,
+            power=args.power,
+            balance_weight=args.balance_weight,
+            return_metrics=True,
+        )
+        cnt = end - start
+        total_loss += float(loss.item()) * cnt
+        total_kl += float(metrics["kl_div"].item()) * cnt
+        total_brier += float(metrics["brier_mse"].item()) * cnt
+        total_mae += float(metrics["score_mae"].item()) * cnt
+        total_n += cnt
+
+        c_t80 = int(metrics["t80_count"].item())
+        if c_t80 > 0:
+            t80_loss += float(metrics["t80_loss_sum"].item())
+            t80_brier += float(metrics["t80_brier_sum"].item())
+            t80_n += c_t80
+
+        c_so = int(metrics["so_count"].item())
+        if c_so > 0:
+            so_loss += float(metrics["so_loss_sum"].item())
+            so_mae += float(metrics["so_mae_sum"].item())
+            so_n += c_so
+
+    if was_training:
+        model_eval.train()
+
+    out = {
+        "val/loss": total_loss / max(1, total_n),
+        "val/kl_div": total_kl / max(1, total_n),
+        "val/brier_mse": total_brier / max(1, total_n),
+        "val/score_mae": total_mae / max(1, total_n),
+    }
+    if t80_n > 0:
+        out["val/test80_loss"] = t80_loss / t80_n
+        out["val/test80_brier"] = t80_brier / t80_n
+    if so_n > 0:
+        out["val/searchtree_loss"] = so_loss / so_n
+        out["val/searchtree_score_mae"] = so_mae / so_n
+    return out
+
+
+def save_checkpoint(
+    ckpt_dir: Path,
+    model: torch.nn.Module,
+    ema_model: Optional[torch.nn.Module],
+    optimizer: optim.Optimizer,
+    scheduler: Any,
+    phase: int,
+    global_step: int,
+    phase_step: int,
+    positions_seen: int,
+    phase_positions_seen: int,
+    best_val_loss: float,
+    loader_state: Optional[str],
+    args: argparse.Namespace,
+    is_best: bool,
+    wandb_run: Any = None,
+    wandb_api: Any = None,
+) -> Path:
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    raw = _unwrap_model(model)
+    payload = {
+        "model": raw.state_dict(),
+        "ema_model": ema_model.state_dict() if ema_model is not None else None,
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict() if scheduler is not None else None,
+        "phase": int(phase),
+        "global_step": int(global_step),
+        "phase_step": int(phase_step),
+        "positions_seen": int(positions_seen),
+        "phase_positions_seen": int(phase_positions_seen),
+        "best_val_loss": float(best_val_loss),
+        "arch_config": raw.arch_config(),
+        "loader_state": loader_state,
+        "rng_states": _capture_rng_states(),
+        "args": vars(args),
+    }
+    tmp_path = ckpt_dir / "latest.pt.tmp"
+    latest_path = ckpt_dir / "latest.pt"
+    torch.save(payload, tmp_path)
+    tmp_path.replace(latest_path)
+
+    if is_best:
+        best_path = ckpt_dir / "best.pt"
+        tmp_best = ckpt_dir / "best.pt.tmp"
+        torch.save(payload, tmp_best)
+        tmp_best.replace(best_path)
+
+    if wandb_run is not None:
+        aliases = ["latest"]
+        if is_best:
+            aliases.append("best")
+        art_name = f"{args.wandb_artifact_prefix}"
+        art = wandb.Artifact(
+            name=art_name,
+            type="checkpoint",
+            metadata={
+                "phase": int(phase),
+                "global_step": int(global_step),
+                "positions_seen": int(positions_seen),
+                "best_val_loss": float(best_val_loss),
+            },
+        )
+        art.add_file(str(latest_path), name="latest.pt")
+        logged = wandb_run.log_artifact(art, aliases=aliases)
+        try:
+            logged.wait()
+        except Exception:
+            pass
+        if wandb_api is not None and wandb_run.entity and wandb_run.project:
+            collection = f"{wandb_run.entity}/{wandb_run.project}/{art_name}"
+            pruned = prune_old_wandb_artifacts(api=wandb_api, artifact_collection_path=collection)
+            if pruned:
+                print(f"[W&B] Pruned {pruned} old checkpoint artifact(s) from {collection}")
+    return latest_path
+
+
+def try_load_resume_checkpoint(
+    ckpt_dir: Path,
+    resume_mode: str,
+    wandb_run: Any,
+    args: argparse.Namespace,
+) -> Optional[Dict[str, Any]]:
+    if resume_mode == "never":
+        return None
+    local_latest = ckpt_dir / "latest.pt"
+    if local_latest.is_file():
+        print(f"[Resume] Loading local checkpoint: {local_latest}")
+        return torch.load(local_latest, map_location="cpu", weights_only=False)
+    if wandb_run is not None and resume_mode in ("auto", "wandb"):
+        art_ref = f"{wandb_run.entity}/{wandb_run.project}/{args.wandb_artifact_prefix}:latest"
+        try:
+            art = wandb_run.use_artifact(art_ref, type="checkpoint")
+            dl_dir = art.download()
+            ckpt_file = Path(dl_dir) / "latest.pt"
+            if ckpt_file.is_file():
+                print(f"[Resume] Downloaded W&B artifact checkpoint: {art_ref}")
+                return torch.load(ckpt_file, map_location="cpu", weights_only=False)
+        except Exception as exc:
+            print(f"[Resume] No W&B :latest artifact found ({art_ref}): {exc}")
+    return None
+
+
+# =============================================================================
+#   OPTIMIZER / SCHEDULER
+# =============================================================================
+
+def build_optimizer_and_scheduler(
+    model: torch.nn.Module,
+    lr: float,
+    weight_decay: float,
+    total_steps: int,
+    warmup_steps: int,
+    min_lr_ratio: float = 0.05,
+):
+    params = [p for p in _unwrap_model(model).parameters() if p.requires_grad]
+    optimizer = optim.AdamW(params, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.99))
+    total_steps = max(1, int(total_steps))
+    warmup_steps = max(0, min(int(warmup_steps), total_steps - 1))
+
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        progress = min(1.0, max(0.0, progress))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    scheduler = optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    return optimizer, scheduler
+
+
+def set_backbone_grad(model: torch.nn.Module, requires_grad: bool) -> None:
+    raw = _unwrap_model(model)
+    for mod in (raw.branches, raw.pointwise_mixer, raw.stem_global):
+        for p in mod.parameters():
+            p.requires_grad = requires_grad
+
+
+# =============================================================================
+#   MAIN 3-PHASE LOOP
+# =============================================================================
+
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Direct .binpack 3-phase MoE trainer")
+    ap.add_argument("--test80-files", nargs="+", required=True, help="test80 .binpack files")
+    ap.add_argument("--searchtree-files", nargs="*", default=[], help="sf-searchtree .binpack files")
+    ap.add_argument("--test80-weight", type=float, default=0.85)
+    ap.add_argument("--searchtree-weight", type=float, default=0.15)
+    ap.add_argument("--arch", type=str, default="c1", choices=sorted(ARCH_PRESETS.keys()))
+    ap.add_argument("--phases", type=str, default="1,2,4", help="Comma-separated phases to run")
+    ap.add_argument("--p1-positions", type=int, default=400_000_000)
+    ap.add_argument("--p2-positions", type=int, default=200_000_000)
+    ap.add_argument("--p4-positions", type=int, default=400_000_000)
+    ap.add_argument("--batch-size", type=int, default=8192)
+    ap.add_argument("--shuffle-buffer", type=int, default=2_000_000)
+    ap.add_argument("--loader-threads", type=int, default=4)
+    ap.add_argument("--min-ply", type=int, default=8)
+    ap.add_argument("--max-abs-score", type=int, default=10000)
+    ap.add_argument("--random-skip-prob", type=float, default=0.5)
+    ap.add_argument("--val-mod", type=int, default=500)
+    ap.add_argument("--val-positions", type=int, default=200_000)
+    ap.add_argument("--val-every-positions", type=int, default=50_000_000)
+    ap.add_argument("--ckpt-every-positions", type=int, default=50_000_000)
+    ap.add_argument("--ckpt-every-minutes", type=float, default=15.0)
+    ap.add_argument("--log-every", type=int, default=100)
+    ap.add_argument("--loss", type=str, default="power", choices=["ce", "power", "mse"])
+    ap.add_argument("--power", type=float, default=2.5)
+    ap.add_argument("--eval-scale", type=float, default=410.0)
+    ap.add_argument("--wdl-lambda", type=float, default=0.85)
+    ap.add_argument("--balance-weight", type=float, default=0.5, help="Smooth 4*s*(1-s) emphasis around balanced positions (0 disables)")
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--p2-lr-scale", type=float, default=0.8)
+    ap.add_argument("--p4-lr-scale", type=float, default=0.3)
+    ap.add_argument("--weight-decay", type=float, default=1e-5)
+    ap.add_argument("--grad-clip", type=float, default=2.0)
+    ap.add_argument("--ema-decay", type=float, default=0.999)
+    ap.add_argument("--warmup-frac", type=float, default=0.02)
+    ap.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"], help="Training device (auto picks cuda > mps > cpu)")
+    ap.add_argument("--bf16", action="store_true", help="Enable bf16 autocast (auto-enabled on CUDA)")
+    ap.add_argument("--no-bf16", action="store_true", help="Disable bf16 autocast")
+    ap.add_argument("--compile", action="store_true", help="Enable torch.compile on CUDA")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out-dir", type=str, default="training/runs/retrain")
+    ap.add_argument("--resume", type=str, default="auto", choices=["auto", "wandb", "never"])
+    ap.add_argument("--wandb", action="store_true")
+    ap.add_argument("--wandb-project", type=str, default="io-chess-retrain")
+    ap.add_argument("--wandb-id", type=str, default="")
+    ap.add_argument("--wandb-name", type=str, default="")
+    ap.add_argument("--wandb-artifact-prefix", type=str, default="io-chess-ckpt")
+    ap.add_argument("--prompt-wandb-key", action="store_true")
+    ap.add_argument("--export-at-end", action="store_true", default=True)
+    ap.add_argument("--no-export", action="store_true")
+    return ap.parse_args()
+
+
+def _build_sources(args: argparse.Namespace) -> List[BinpackSource]:
+    sources = [
+        BinpackSource(
+            files=args.test80_files,
+            weight=args.test80_weight,
+            source_id=0,
+            force_score_only=False,
+        )
+    ]
+    if args.searchtree_files:
+        sources.append(
+            BinpackSource(
+                files=args.searchtree_files,
+                weight=args.searchtree_weight,
+                source_id=1,
+                force_score_only=True,
+            )
+        )
+    return sources
+
+
+def main() -> None:
+    args = parse_args()
+    _seed_all(args.seed)
+
+    out_dir = Path(args.out_dir)
+    ckpt_dir = out_dir / "checkpoints"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
+    else:
+        device = torch.device(args.device)
+    use_bf16 = (
+        not args.no_bf16
+        and device.type == "cuda"
+        and (args.bf16 or torch.cuda.is_bf16_supported())
+    )
+    amp_dtype = torch.bfloat16 if use_bf16 else None
+    print(f"[Init] device={device} arch={args.arch} loss={args.loss} bf16={use_bf16} batch={args.batch_size}")
+
+    wandb_run = None
+    wandb_api = None
+    if ensure_wandb_auth(args.wandb, prompt_if_missing=args.prompt_wandb_key):
+        run_id = args.wandb_id or f"io-chess-{args.arch}"
+        wandb_run = wandb.init(
+            project=args.wandb_project,
+            id=run_id,
+            name=args.wandb_name or run_id,
+            resume="allow",
+            config=vars(args),
+        )
+        wandb_api = wandb.Api()
+
+    model = ChessNetFactorizedMoE.from_preset(args.arch).to(device)
+    ema_model: Optional[torch.nn.Module] = None
+    king_dist_lut = build_king_dist_lut(device=device)
+
+    phases = [int(x.strip()) for x in args.phases.split(",") if x.strip()]
+    phase_budgets = {
+        1: int(args.p1_positions),
+        2: int(args.p2_positions),
+        4: int(args.p4_positions),
+    }
+
+    resume_payload = try_load_resume_checkpoint(ckpt_dir, args.resume, wandb_run, args)
+    start_phase_idx = 0
+    global_step = 0
+    positions_seen = 0
+    best_val_loss = float("inf")
+    resume_phase_step = 0
+    resume_phase_pos = 0
+    resume_loader_state: Optional[str] = None
+    resume_opt_state = None
+    resume_sched_state = None
+
+    if resume_payload is not None:
+        _unwrap_model(model).load_state_dict(resume_payload["model"])
+        saved_phase = int(resume_payload.get("phase", phases[0]))
+        global_step = int(resume_payload.get("global_step", 0))
+        positions_seen = int(resume_payload.get("positions_seen", 0))
+        best_val_loss = float(resume_payload.get("best_val_loss", float("inf")))
+        resume_phase_step = int(resume_payload.get("phase_step", 0))
+        resume_phase_pos = int(resume_payload.get("phase_positions_seen", 0))
+        resume_loader_state = resume_payload.get("loader_state")
+        resume_opt_state = resume_payload.get("optimizer")
+        resume_sched_state = resume_payload.get("scheduler")
+        if resume_payload.get("ema_model") is not None:
+            ema_model = copy.deepcopy(_unwrap_model(model)).to(device)
+            ema_model.load_state_dict(resume_payload["ema_model"])
+            ema_model.eval()
+        if saved_phase in phases:
+            start_phase_idx = phases.index(saved_phase)
+            if resume_phase_pos >= phase_budgets.get(saved_phase, 0):
+                start_phase_idx += 1
+                resume_phase_step = 0
+                resume_phase_pos = 0
+                resume_loader_state = None
+                resume_opt_state = None
+                resume_sched_state = None
+        _restore_rng_states(resume_payload.get("rng_states"))
+        print(
+            f"[Resume] Restored phase={saved_phase} global_step={global_step} "
+            f"positions_seen={positions_seen:,} best_val={best_val_loss:.6f}"
+        )
+
+    if args.compile and device.type == "cuda":
+        model = torch.compile(model)
+
+    sources = _build_sources(args)
+    print(f"[Val] Loading held-out validation buffer ({args.val_positions:,} positions, val_mod={args.val_mod})...")
+    val_buf = build_fixed_val_set(
+        sources=sources,
+        num_positions=args.val_positions,
+        chunk_size=min(args.batch_size, 8192),
+        num_threads=args.loader_threads,
+        val_mod=args.val_mod,
+        seed=args.seed + 9999,
+    )
+    print(f"[Val] Ready: {val_buf['score_cp'].size(0):,} positions")
+
+    for pidx in range(start_phase_idx, len(phases)):
+        phase = phases[pidx]
+        target_pos = phase_budgets[phase]
+        if target_pos <= 0:
+            continue
+
+        total_phase_steps = max(1, math.ceil(target_pos / args.batch_size))
+        warmup_steps = int(total_phase_steps * args.warmup_frac)
+
+        if phase == 2:
+            set_backbone_grad(model, False)
+            phase_lr = args.lr * args.p2_lr_scale
+        elif phase == 4:
+            set_backbone_grad(model, True)
+            phase_lr = args.lr * args.p4_lr_scale
+            if ema_model is None:
+                ema_model = copy.deepcopy(_unwrap_model(model)).to(device)
+                ema_model.eval()
+        else:
+            set_backbone_grad(model, True)
+            phase_lr = args.lr
+
+        optimizer, scheduler = build_optimizer_and_scheduler(
+            model,
+            lr=phase_lr,
+            weight_decay=args.weight_decay,
+            total_steps=total_phase_steps,
+            warmup_steps=warmup_steps,
+        )
+
+        phase_step = 0
+        phase_pos = 0
+        loader = BinpackBatchLoader(
+            sources=sources,
+            batch_size=args.batch_size,
+            shuffle_buffer_size=args.shuffle_buffer,
+            num_threads=args.loader_threads,
+            min_ply=args.min_ply,
+            max_abs_score=args.max_abs_score,
+            random_skip_prob=args.random_skip_prob,
+            val_mod=args.val_mod,
+            is_val_split=False,
+            seed=args.seed + phase * 1000,
+            loop=True,
+            pin_memory=(device.type == "cuda"),
+            prefetch=2,
+        )
+
+        if pidx == start_phase_idx and resume_payload is not None:
+            phase_step = resume_phase_step
+            phase_pos = resume_phase_pos
+            if resume_opt_state is not None:
+                optimizer.load_state_dict(resume_opt_state)
+            if resume_sched_state is not None:
+                scheduler.load_state_dict(resume_sched_state)
+            if resume_loader_state:
+                loader.set_state(resume_loader_state)
+            resume_payload = None
+
+        print(
+            f"\n=== Phase {phase} | target={target_pos:,} pos | steps={total_phase_steps:,} "
+            f"| lr={phase_lr:.2e} | resume_pos={phase_pos:,} ==="
+        )
+        model.train()
+        running_loss = torch.zeros((), device=device)
+        running_steps = 0
+        last_val_pos = phase_pos
+        last_ckpt_pos = phase_pos
+        last_ckpt_time = time.monotonic()
+        t_start = time.monotonic()
+        pos_since_start = 0
+
+        try:
+            while phase_pos < target_pos:
+                batch = loader.next_batch()
+                if batch is None:
+                    break
+                bsz = int(batch["score_cp"].size(0))
+                bb = batch["branch_bits"].to(device, non_blocking=True)
+                bp = batch["bypass_bits"].to(device, non_blocking=True)
+                ks = batch["king_sqs"].to(device, non_blocking=True)
+                gv = batch["globals"].to(device, non_blocking=True)
+                bw = batch["base_weights"].to(device, non_blocking=True)
+                tw = batch["top2_weights"].to(device, non_blocking=True)
+                sc = batch["score_cp"].to(device, non_blocking=True)
+                rs = batch["result"].to(device, non_blocking=True)
+                so = batch["is_score_only"].to(device, non_blocking=True)
+
+                planes_list, bypass, global_v = unpack_compact_batch_gpu(
+                    bb, bp, ks, gv, king_dist_lut, dtype=torch.float32
+                )
+
+                optimizer.zero_grad(set_to_none=True)
+                raw = _unwrap_model(model)
+
+                if phase == 2:
+                    # Single-pass unified Phase 2: frozen backbone once, all 4 experts trained
+                    # with per-expert normalized soft weights so rare experts get full signal.
+                    with torch.no_grad():
+                        if amp_dtype is not None:
+                            with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                                feats = raw.forward_backbone(planes_list, bypass, global_v)
+                        else:
+                            feats = raw.forward_backbone(planes_list, bypass, global_v)
+                    if amp_dtype is not None:
+                        with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                            ex_wdl = raw.forward_experts_from_features(feats, return_logits=False)
+                    else:
+                        ex_wdl = raw.forward_experts_from_features(feats, return_logits=False)
+
+                    ex_losses = []
+                    for e in range(raw.n_experts):
+                        le, _ = compute_binpack_loss(
+                            ex_wdl[:, e, :],
+                            sc,
+                            rs,
+                            so,
+                            loss_type=args.loss,
+                            eval_scale=args.eval_scale,
+                            wdl_lambda=args.wdl_lambda,
+                            power=args.power,
+                            balance_weight=args.balance_weight,
+                            sample_weights=bw[:, e],
+                            return_metrics=False,
+                        )
+                        ex_losses.append(le)
+                    loss = torch.stack(ex_losses).mean()
+                else:
+                    rw = tw if phase == 4 else bw
+                    if amp_dtype is not None:
+                        with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                            pred = model(planes_list, bypass, global_v, weights=rw)
+                    else:
+                        pred = model(planes_list, bypass, global_v, weights=rw)
+                    loss, _ = compute_binpack_loss(
+                        pred,
+                        sc,
+                        rs,
+                        so,
+                        loss_type=args.loss,
+                        eval_scale=args.eval_scale,
+                        wdl_lambda=args.wdl_lambda,
+                        power=args.power,
+                        balance_weight=args.balance_weight,
+                        return_metrics=False,
+                    )
+
+                loss.backward()
+                if args.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(raw.parameters(), args.grad_clip)
+                optimizer.step()
+                scheduler.step()
+
+                if phase == 4 and ema_model is not None:
+                    update_ema(ema_model, model, args.ema_decay)
+
+                # Accumulate on GPU — zero per-step CUDA sync!
+                running_loss += loss.detach()
+                running_steps += 1
+                global_step += 1
+                phase_step += 1
+                phase_pos += bsz
+                positions_seen += bsz
+                pos_since_start += bsz
+
+                if running_steps >= args.log_every:
+                    avg_l = float((running_loss / running_steps).item())
+                    elapsed = max(1e-6, time.monotonic() - t_start)
+                    pos_s = pos_since_start / elapsed
+                    cur_lr = scheduler.get_last_lr()[0]
+                    print(
+                        f"[P{phase}] step={phase_step}/{total_phase_steps} "
+                        f"pos={phase_pos:,}/{target_pos:,} loss={avg_l:.5f} "
+                        f"lr={cur_lr:.2e} speed={pos_s:,.0f} pos/s"
+                    )
+                    if wandb_run is not None:
+                        wandb_run.log(
+                            {
+                                "phase": phase,
+                                "train/loss": avg_l,
+                                "train/lr": cur_lr,
+                                "train/pos_per_sec": pos_s,
+                                "positions_seen": positions_seen,
+                            },
+                            step=global_step,
+                        )
+                    running_loss.zero_()
+                    running_steps = 0
+
+                need_val = (phase_pos - last_val_pos) >= args.val_every_positions
+                need_ckpt = (
+                    (phase_pos - last_ckpt_pos) >= args.ckpt_every_positions
+                    or (time.monotonic() - last_ckpt_time) >= (args.ckpt_every_minutes * 60.0)
+                )
+
+                if need_val:
+                    eval_net = ema_model if (phase == 4 and ema_model is not None) else model
+                    val_metrics = run_validation(
+                        eval_net, val_buf, king_dist_lut, device, args,
+                        use_top2=(phase == 4), amp_dtype=amp_dtype,
+                    )
+                    vloss = val_metrics["val/loss"]
+                    is_best = vloss < best_val_loss
+                    if is_best:
+                        best_val_loss = vloss
+                    print(
+                        f"[Val P{phase}] loss={vloss:.5f} kl={val_metrics['val/kl_div']:.5f} "
+                        f"brier={val_metrics['val/brier_mse']:.5f} mae={val_metrics['val/score_mae']:.5f} "
+                        f"{'*BEST*' if is_best else ''}"
+                    )
+                    if wandb_run is not None:
+                        wandb_run.log(val_metrics, step=global_step)
+                    last_val_pos = phase_pos
+                    if is_best or need_ckpt:
+                        save_checkpoint(
+                            ckpt_dir, model, ema_model, optimizer, scheduler,
+                            phase, global_step, phase_step, positions_seen, phase_pos,
+                            best_val_loss, loader.get_state(), args, is_best,
+                            wandb_run=wandb_run, wandb_api=wandb_api,
+                        )
+                        last_ckpt_pos = phase_pos
+                        last_ckpt_time = time.monotonic()
+                elif need_ckpt:
+                    save_checkpoint(
+                        ckpt_dir, model, ema_model, optimizer, scheduler,
+                        phase, global_step, phase_step, positions_seen, phase_pos,
+                        best_val_loss, loader.get_state(), args, False,
+                        wandb_run=wandb_run, wandb_api=wandb_api,
+                    )
+                    last_ckpt_pos = phase_pos
+                    last_ckpt_time = time.monotonic()
+
+            # End-of-phase validation + checkpoint
+            eval_net = ema_model if (phase == 4 and ema_model is not None) else model
+            val_metrics = run_validation(
+                eval_net, val_buf, king_dist_lut, device, args,
+                use_top2=(phase == 4), amp_dtype=amp_dtype,
+            )
+            vloss = val_metrics["val/loss"]
+            is_best = vloss < best_val_loss
+            if is_best:
+                best_val_loss = vloss
+            print(
+                f"[End P{phase}] val_loss={vloss:.5f} kl={val_metrics['val/kl_div']:.5f} "
+                f"brier={val_metrics['val/brier_mse']:.5f} mae={val_metrics['val/score_mae']:.5f} "
+                f"{'*BEST*' if is_best else ''}"
+            )
+            if wandb_run is not None:
+                wandb_run.log(val_metrics, step=global_step)
+            save_checkpoint(
+                ckpt_dir, model, ema_model, optimizer, scheduler,
+                phase, global_step, phase_step, positions_seen, phase_pos,
+                best_val_loss, loader.get_state(), args, is_best,
+                wandb_run=wandb_run, wandb_api=wandb_api,
+            )
+        finally:
+            loader.close()
+
+    if args.export_at_end and not args.no_export:
+        export_net = ema_model if ema_model is not None else _unwrap_model(model)
+        export_dir = out_dir / "exported"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        weights_out = export_dir / "native_weights.bin"
+        export_native_weights(weights_out, export_net.cpu().eval())
+        (export_dir / "arch_config.json").write_text(
+            json.dumps(export_net.arch_config(), indent=2), encoding="utf-8"
+        )
+        print(f"[Export] Wrote {weights_out}")
+
+    if wandb_run is not None:
+        wandb_run.finish()
+
+
+if __name__ == "__main__":
+    main()

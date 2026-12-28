@@ -59,37 +59,55 @@ void EvalContextMoECache::load_weights_into_target(
 
   const uint32_t magic = read_u32(in);
   const uint32_t version = read_u32(in);
-  if (magic != kMagicWeights || version != kVersion)
+  if (magic != kMagicWeights || version < kVersionMin || version > kVersionMax)
     throw std::runtime_error("Invalid weights header");
 
-  cfg.branchDim = static_cast<int>(read_u32(in));
-  cfg.mixerOut = static_cast<int>(read_u32(in));
-  cfg.nBypass = static_cast<int>(read_u32(in));
-  cfg.nGlobals = static_cast<int>(read_u32(in));
-  cfg.nExperts = static_cast<int>(read_u32(in));
-  cfg.expertBottleneck = static_cast<int>(read_u32(in));
-  cfg.expertHidden = static_cast<int>(read_u32(in));
+  if (version == 2) {
+    cfg.branchMid = static_cast<int>(read_u32(in));
+    cfg.branchDim = static_cast<int>(read_u32(in));
+    cfg.mixerOut = static_cast<int>(read_u32(in));
+    cfg.nBypass = static_cast<int>(read_u32(in));
+    cfg.nGlobals = static_cast<int>(read_u32(in));
+    cfg.nExperts = static_cast<int>(read_u32(in));
+    cfg.expertBottleneck = static_cast<int>(read_u32(in));
+    cfg.expertHidden = static_cast<int>(read_u32(in));
+    cfg.expertHidden2 = static_cast<int>(read_u32(in));
+  } else {
+    cfg.branchDim = static_cast<int>(read_u32(in));
+    cfg.branchMid = cfg.branchDim;
+    cfg.mixerOut = static_cast<int>(read_u32(in));
+    cfg.nBypass = static_cast<int>(read_u32(in));
+    cfg.nGlobals = static_cast<int>(read_u32(in));
+    cfg.nExperts = static_cast<int>(read_u32(in));
+    cfg.expertBottleneck = static_cast<int>(read_u32(in));
+    cfg.expertHidden = static_cast<int>(read_u32(in));
+    cfg.expertHidden2 = 0;
+  }
   cfg.expertPoolMode = pool_mode_from_code(static_cast<int>(read_u32(in)));
   const int numBranches = static_cast<int>(read_u32(in));
   const int maxBranchPlanes = static_cast<int>(read_u32(in));
 
   if (numBranches != 12)
     throw std::runtime_error("Expected 12 branches");
-  if (cfg.branchDim != NET_BRANCH_DIM || cfg.mixerOut != NET_MIXER_OUT ||
-      cfg.nBypass != NET_BYPASS || cfg.nGlobals != NET_GLOBALS ||
-      cfg.nExperts != NET_EXPERTS ||
-      cfg.expertBottleneck != NET_EXPERT_BOTTLENECK ||
-      cfg.expertHidden != NET_EXPERT_HIDDEN) {
+  const bool validMid = (cfg.branchMid == 16 || cfg.branchMid == 32);
+  const bool validEbo = (cfg.expertBottleneck >= 8 &&
+                         cfg.expertBottleneck <= NET_EXPERT_BOTTLENECK &&
+                         (cfg.expertBottleneck % 8) == 0);
+  const bool validEh2 = (cfg.expertHidden2 == 0 ||
+                         (cfg.expertHidden2 >= 8 &&
+                          cfg.expertHidden2 <= kMaxExpertHidden2 &&
+                          (cfg.expertHidden2 % 8) == 0));
+  if (!validMid || cfg.branchDim != NET_BRANCH_DIM ||
+      cfg.mixerOut != NET_MIXER_OUT || cfg.nBypass != NET_BYPASS ||
+      cfg.nGlobals != NET_GLOBALS || cfg.nExperts != NET_EXPERTS ||
+      !validEbo || cfg.expertHidden != NET_EXPERT_HIDDEN || !validEh2) {
     std::ostringstream oss;
-    oss << "Weights dimensions do not match fixed native architecture: "
-        << "bin=[bd=" << cfg.branchDim << ", nf=" << cfg.mixerOut
-        << ", bypass=" << cfg.nBypass << ", globals=" << cfg.nGlobals
-        << ", experts=" << cfg.nExperts << ", ebo=" << cfg.expertBottleneck
-        << ", eh=" << cfg.expertHidden << "] "
-        << "expected=[bd=" << NET_BRANCH_DIM << ", nf=" << NET_MIXER_OUT
-        << ", bypass=" << NET_BYPASS << ", globals=" << NET_GLOBALS
-        << ", experts=" << NET_EXPERTS << ", ebo=" << NET_EXPERT_BOTTLENECK
-        << ", eh=" << NET_EXPERT_HIDDEN << "]";
+    oss << "Weights dimensions do not match supported native architectures: "
+        << "bin=[mid=" << cfg.branchMid << ", bd=" << cfg.branchDim
+        << ", nf=" << cfg.mixerOut << ", bypass=" << cfg.nBypass
+        << ", globals=" << cfg.nGlobals << ", experts=" << cfg.nExperts
+        << ", ebo=" << cfg.expertBottleneck << ", eh=" << cfg.expertHidden
+        << ", eh2=" << cfg.expertHidden2 << "]";
     throw std::runtime_error(oss.str());
   }
   if (maxBranchPlanes != FactorizedInput::MAX_BRANCH_PLANES)
@@ -106,17 +124,24 @@ void EvalContextMoECache::load_weights_into_target(
   }
 
   cfg.nThreads = 1;
-  weights.init_architecture(cfg.branchConvLayers);
+  weights.init_architecture(cfg.branchConvLayers, cfg.branchMid,
+                            cfg.expertBottleneck, cfg.expertHidden2);
 
   for (int b = 0; b < 12; ++b) {
     auto &br = weights.branches[(size_t)b];
     const int ic = active_channels_for_branch(b);
+    br.l0.w.fill(0.0f);
+    br.l0.b.fill(0.0f);
+    br.l1.w.fill(0.0f);
+    br.l1.b.fill(0.0f);
+    br.l2.w.fill(0.0f);
+    br.l2.b.fill(0.0f);
 
-    read_floats(in, br.l0.w, (size_t)cfg.branchDim * ic * 9);
-    read_floats(in, br.l0.b, (size_t)cfg.branchDim);
-    read_floats(in, br.l1.w, (size_t)cfg.branchDim * 9);
-    read_floats(in, br.l1.b, (size_t)cfg.branchDim);
-    read_floats(in, br.l2.w, (size_t)cfg.branchDim * cfg.branchDim);
+    read_floats(in, br.l0.w, (size_t)cfg.branchMid * ic * 9);
+    read_floats(in, br.l0.b, (size_t)cfg.branchMid);
+    read_floats(in, br.l1.w, (size_t)cfg.branchMid * 9);
+    read_floats(in, br.l1.b, (size_t)cfg.branchMid);
+    read_floats(in, br.l2.w, (size_t)cfg.branchDim * cfg.branchMid);
     read_floats(in, br.l2.b, (size_t)cfg.branchDim);
   }
 
@@ -153,6 +178,16 @@ void EvalContextMoECache::load_weights_into_target(
 
   for (int e = 0; e < cfg.nExperts; ++e) {
     auto &ex = weights.experts[(size_t)e];
+    ex.wConv.fill(0.0f);
+    ex.bConv.fill(0.0f);
+    ex.wHT.fill(0.0f);
+    ex.bH.fill(0.0f);
+    ex.wH2.fill(0.0f);
+    ex.bH2.fill(0.0f);
+    ex.wWdl.fill(0.0f);
+    ex.bWdl.fill(0.0f);
+    ex.eh2 = cfg.expertHidden2;
+
     read_floats(in, ex.wConv, (size_t)cfg.expertBottleneck * cfg.mixerOut);
     read_floats(in, ex.bConv, (size_t)cfg.expertBottleneck);
 
@@ -179,7 +214,13 @@ void EvalContextMoECache::load_weights_into_target(
     }
 
     read_floats(in, ex.bH, (size_t)cfg.expertHidden);
-    read_floats(in, ex.wWdl, (size_t)3 * cfg.expertHidden);
+    if (cfg.expertHidden2 > 0) {
+      read_floats(in, ex.wH2, (size_t)cfg.expertHidden2 * cfg.expertHidden);
+      read_floats(in, ex.bH2, (size_t)cfg.expertHidden2);
+      read_floats(in, ex.wWdl, (size_t)3 * cfg.expertHidden2);
+    } else {
+      read_floats(in, ex.wWdl, (size_t)3 * cfg.expertHidden);
+    }
     read_floats(in, ex.bWdl, (size_t)3);
   }
 }

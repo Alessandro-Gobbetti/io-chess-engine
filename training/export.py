@@ -19,13 +19,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from model import ChessNetFactorizedMoE
+from model import ARCH_PRESETS, ChessNetFactorizedMoE
 
 
 MAGIC_WEIGHTS = 0x32454F4D  # "MOE2"
 MAGIC_INPUTS = 0x32504E49  # "INP2"
 MAGIC_REFS = 0x32464552  # "REF2"
 VERSION = 1
+VERSION_V2 = 2
 MAX_BRANCH_PLANES = 10
 POOL_TO_CODE = {
     "flat": 0,
@@ -52,9 +53,45 @@ def _extract_state_dict(ckpt_obj: object) -> Dict[str, torch.Tensor]:
             return {k[len(prefix):]: v for k, v in d.items()}
         return d
 
+    sd = strip_prefix_if_present(sd, "_orig_mod.")
     sd = strip_prefix_if_present(sd, "module.")
     sd = strip_prefix_if_present(sd, "model.")
     return sd
+
+
+def _infer_arch_from_state_dict(sd: Dict[str, torch.Tensor]) -> dict:
+    branch_mid = int(sd["branches.0.conv0.weight"].shape[0])
+    branch_dim = int(sd["branches.0.conv2.weight"].shape[0])
+    mixer_out = int(sd["pointwise_mixer.weight"].shape[0])
+    mixer_in = int(sd["pointwise_mixer.weight"].shape[1])
+    n_bypass = mixer_in - 12 * branch_dim
+    n_globals = int(sd["stem_global.weight"].shape[1])
+    expert_bottleneck = int(sd["experts.0.head_conv.weight"].shape[0])
+    expert_hidden = int(sd["experts.0.head_hidden.weight"].shape[0])
+    expert_hidden2 = (
+        int(sd["experts.0.head_hidden2.weight"].shape[0])
+        if "experts.0.head_hidden2.weight" in sd
+        else 0
+    )
+    expert_indices = sorted(
+        {
+            int(k.split(".")[1])
+            for k in sd.keys()
+            if k.startswith("experts.") and len(k.split(".")) > 2 and k.split(".")[1].isdigit()
+        }
+    )
+    n_experts = len(expert_indices)
+    return {
+        "branch_mid": branch_mid,
+        "branch_dim": branch_dim,
+        "mixer_out": mixer_out,
+        "n_bypass": n_bypass,
+        "n_globals": n_globals,
+        "n_experts": n_experts,
+        "expert_bottleneck": expert_bottleneck,
+        "expert_hidden": expert_hidden,
+        "expert_hidden2": expert_hidden2,
+    }
 
 
 def _write_u32s(f, values):
@@ -112,33 +149,61 @@ class OnnxExpertWrapper(nn.Module):
 
 
 def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
-    branch_dim = model.branches[0].conv0.out_channels
+    branch_mid = model.branches[0].conv0.out_channels
+    branch_dim = model.branches[0].conv2.out_channels
     mixer_out = model.pointwise_mixer.out_channels
     n_bypass = model.pointwise_mixer.in_channels - 12 * branch_dim
     n_globals = model.stem_global.in_features
     n_experts = model.n_experts
     expert_bottleneck = model.experts[0].head_conv.out_channels
     expert_hidden = model.experts[0].head_hidden.out_features
+    expert_hidden2 = (
+        model.experts[0].head_hidden2.out_features
+        if getattr(model.experts[0], "head_hidden2", None) is not None
+        else 0
+    )
     pool_code = POOL_TO_CODE[model.expert_pool]
+    use_v2 = (branch_mid != branch_dim) or (expert_hidden2 > 0)
 
     with out_path.open("wb") as f:
-        _write_u32s(
-            f,
-            [
-                MAGIC_WEIGHTS,
-                VERSION,
-                branch_dim,
-                mixer_out,
-                n_bypass,
-                n_globals,
-                n_experts,
-                expert_bottleneck,
-                expert_hidden,
-                pool_code,
-                12,
-                MAX_BRANCH_PLANES,
-            ],
-        )
+        if use_v2:
+            _write_u32s(
+                f,
+                [
+                    MAGIC_WEIGHTS,
+                    VERSION_V2,
+                    branch_mid,
+                    branch_dim,
+                    mixer_out,
+                    n_bypass,
+                    n_globals,
+                    n_experts,
+                    expert_bottleneck,
+                    expert_hidden,
+                    expert_hidden2,
+                    pool_code,
+                    12,
+                    MAX_BRANCH_PLANES,
+                ],
+            )
+        else:
+            _write_u32s(
+                f,
+                [
+                    MAGIC_WEIGHTS,
+                    VERSION,
+                    branch_dim,
+                    mixer_out,
+                    n_bypass,
+                    n_globals,
+                    n_experts,
+                    expert_bottleneck,
+                    expert_hidden,
+                    pool_code,
+                    12,
+                    MAX_BRANCH_PLANES,
+                ],
+            )
         _write_u32s(f, list(model.PLANES_PER_TYPE))
 
         for b in range(12):
@@ -148,7 +213,7 @@ def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
             conv1_w = branch.conv1.weight.detach().cpu().numpy().astype(np.float32)
             conv1_b = branch.conv1.bias.detach().cpu().numpy().astype(np.float32)
             conv2_w = (
-                branch.conv2.weight.detach().cpu().numpy().astype(np.float32).reshape(branch_dim, branch_dim)
+                branch.conv2.weight.detach().cpu().numpy().astype(np.float32).reshape(branch_dim, branch_mid)
             )
             conv2_b = branch.conv2.bias.detach().cpu().numpy().astype(np.float32)
 
@@ -184,13 +249,19 @@ def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
             ex_conv_b = ex.head_conv.bias.detach().cpu().numpy().astype(np.float32)
             ex_hidden_w = ex.head_hidden.weight.detach().cpu().numpy().astype(np.float32)
             ex_hidden_b = ex.head_hidden.bias.detach().cpu().numpy().astype(np.float32)
-            ex_wdl_w = ex.head_wdl.weight.detach().cpu().numpy().astype(np.float32)
-            ex_wdl_b = ex.head_wdl.bias.detach().cpu().numpy().astype(np.float32)
-
             _write_f32_array(f, ex_conv_w)
             _write_f32_array(f, ex_conv_b)
             _write_f32_array(f, ex_hidden_w)
             _write_f32_array(f, ex_hidden_b)
+
+            if expert_hidden2 > 0:
+                ex_h2_w = ex.head_hidden2.weight.detach().cpu().numpy().astype(np.float32)
+                ex_h2_b = ex.head_hidden2.bias.detach().cpu().numpy().astype(np.float32)
+                _write_f32_array(f, ex_h2_w)
+                _write_f32_array(f, ex_h2_b)
+
+            ex_wdl_w = ex.head_wdl.weight.detach().cpu().numpy().astype(np.float32)
+            ex_wdl_b = ex.head_wdl.bias.detach().cpu().numpy().astype(np.float32)
             _write_f32_array(f, ex_wdl_w)
             _write_f32_array(f, ex_wdl_b)
 
@@ -280,7 +351,7 @@ def export_inputs_and_refs(
     seed: int,
 ) -> None:
     rng = np.random.default_rng(seed)
-    branch_dim = model.branches[0].conv0.out_channels
+    branch_dim = model.branches[0].conv2.out_channels
     n_bypass = model.pointwise_mixer.in_channels - 12 * branch_dim
     n_globals = model.stem_global.in_features
 
@@ -331,13 +402,16 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, default="", help="Optional checkpoint path")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--samples", type=int, default=32)
+    parser.add_argument("--arch", type=str, default="auto", choices=["auto", "legacy", "c1", "c2", "custom"])
     parser.add_argument("--n-globals", type=int, default=21)
     parser.add_argument("--branch-dim", type=int, default=16)
+    parser.add_argument("--branch-mid", type=int, default=0, help="0 = same as branch_dim")
     parser.add_argument("--mixer-out", type=int, default=64)
     parser.add_argument("--n-bypass", type=int, default=12)
     parser.add_argument("--n-experts", type=int, default=4)
     parser.add_argument("--expert-bottleneck", type=int, default=32)
     parser.add_argument("--expert-hidden", type=int, default=128)
+    parser.add_argument("--expert-hidden2", type=int, default=0, help="Optional 2nd expert hidden layer (0 disables)")
     parser.add_argument("--expert-pool", type=str, default="flat", choices=["flat", "gap", "pool2avg", "pool2max"])
     parser.add_argument("--skip-onnx", action="store_true", help="Skip ONNX export and only write native weights + parity inputs/refs")
     parser.add_argument("--require-onnx", action="store_true", help="Fail if ONNX Python dependencies are unavailable")
@@ -348,20 +422,50 @@ def main() -> None:
 
     torch.manual_seed(args.seed)
 
-    model = ChessNetFactorizedMoE(
-        n_globals=args.n_globals,
-        branch_dim=args.branch_dim,
-        mixer_out=args.mixer_out,
-        n_bypass=args.n_bypass,
-        n_experts=args.n_experts,
-        expert_bottleneck=args.expert_bottleneck,
-        expert_hidden=args.expert_hidden,
-        expert_pool=args.expert_pool,
-    )
-
+    sd = None
     if args.checkpoint:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
         sd = _extract_state_dict(ckpt)
+        if args.arch == "auto":
+            inferred = _infer_arch_from_state_dict(sd)
+            arch_cfg = dict(inferred)
+            arch_cfg["expert_pool"] = args.expert_pool
+        elif args.arch in ARCH_PRESETS:
+            arch_cfg = dict(ARCH_PRESETS[args.arch])
+            arch_cfg["expert_pool"] = args.expert_pool
+        else:
+            arch_cfg = {
+                "n_globals": args.n_globals,
+                "branch_dim": args.branch_dim,
+                "branch_mid": args.branch_mid if args.branch_mid > 0 else args.branch_dim,
+                "mixer_out": args.mixer_out,
+                "n_bypass": args.n_bypass,
+                "n_experts": args.n_experts,
+                "expert_bottleneck": args.expert_bottleneck,
+                "expert_hidden": args.expert_hidden,
+                "expert_hidden2": args.expert_hidden2,
+                "expert_pool": args.expert_pool,
+            }
+    elif args.arch in ARCH_PRESETS:
+        arch_cfg = dict(ARCH_PRESETS[args.arch])
+        arch_cfg["expert_pool"] = args.expert_pool
+    else:
+        arch_cfg = {
+            "n_globals": args.n_globals,
+            "branch_dim": args.branch_dim,
+            "branch_mid": args.branch_mid if args.branch_mid > 0 else args.branch_dim,
+            "mixer_out": args.mixer_out,
+            "n_bypass": args.n_bypass,
+            "n_experts": args.n_experts,
+            "expert_bottleneck": args.expert_bottleneck,
+            "expert_hidden": args.expert_hidden,
+            "expert_hidden2": args.expert_hidden2,
+            "expert_pool": args.expert_pool,
+        }
+
+    model = ChessNetFactorizedMoE(**arch_cfg)
+
+    if sd is not None:
         incompatible = model.load_state_dict(sd, strict=False)
         allowed_unexpected = {"gating.weight", "gating.bias"}
         unexpected = set(incompatible.unexpected_keys) - allowed_unexpected
