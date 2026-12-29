@@ -402,7 +402,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, default="", help="Optional checkpoint path")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--samples", type=int, default=32)
-    parser.add_argument("--arch", type=str, default="auto", choices=["auto", "legacy", "c1", "c2", "custom"])
+    parser.add_argument("--arch", type=str, default="auto", choices=["auto", *sorted(ARCH_PRESETS.keys()), "custom"])
     parser.add_argument("--n-globals", type=int, default=21)
     parser.add_argument("--branch-dim", type=int, default=16)
     parser.add_argument("--branch-mid", type=int, default=0, help="0 = same as branch_dim")

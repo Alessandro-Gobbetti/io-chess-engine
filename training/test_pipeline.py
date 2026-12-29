@@ -25,16 +25,95 @@ from model import (
     build_king_dist_lut,
     unpack_compact_batch_gpu,
 )
-from train_binpack import SANITY_LADDER_FENS, prune_old_wandb_artifacts
+from train_binpack import (
+    SANITY_LADDER_FENS,
+    compute_expert_sparsity_reg,
+    compute_sparsity_reg,
+    prune_old_wandb_artifacts,
+)
 
 
 def test_arch_param_counts() -> None:
-    expected = {"legacy": 1_086_636, "c1": 867_628, "c2": 1_131_852}
+    expected = {
+        "legacy": 1_086_636,
+        "legacy_h2": 1_118_892,
+        "c1": 867_628,
+        "c2": 1_131_852,
+    }
     for name, exp_p in expected.items():
         m = ChessNetFactorizedMoE.from_preset(name)
         got = sum(p.numel() for p in m.parameters())
         assert got == exp_p, f"{name}: expected {exp_p}, got {got}"
     print("[PASS] Arch param counts:", expected)
+
+
+def test_sparsity_reg_and_return_acts() -> None:
+    torch.manual_seed(7)
+    B = 32
+    m = ChessNetFactorizedMoE.from_preset("legacy_h2").eval()
+    planes_list = [torch.randn(B, ch, 8, 8) for ch in m.PLANES_PER_TYPE]
+    bypass = torch.randn(B, 12, 8, 8)
+    gv = torch.randn(B, 21)
+    rw = torch.softmax(torch.randn(B, 4), dim=-1)
+
+    with torch.no_grad():
+        out_plain = m(planes_list, bypass, gv, weights=rw)
+        out_acts, mix_act, ex_bn = m(planes_list, bypass, gv, weights=rw, return_acts=True)
+    assert torch.allclose(out_plain, out_acts, atol=1e-7)
+    assert mix_act.shape == (B, 64, 8, 8)
+    assert ex_bn.shape == (B, 4, 32, 8, 8)
+
+    # Zero penalty when active_frac <= target_active
+    zeros = torch.zeros(4, 8)
+    reg_zero = compute_sparsity_reg(zeros, weight=5e-3, target_active=0.18)
+    assert float(reg_zero.item()) == 0.0
+
+    # Positive penalty & valid gradient when active_frac > target_active
+    pos = torch.ones(4, 8, requires_grad=True)
+    reg_pos = compute_sparsity_reg(pos, weight=5e-3, target_active=0.18)
+    assert float(reg_pos.item()) > 0.0
+    reg_pos.backward()
+    assert pos.grad is not None and torch.isfinite(pos.grad).all() and (pos.grad > 0).all()
+
+    # Verify per-expert routing-weighted sparsity ignores unrouted experts
+    ex_zero = torch.zeros(4, 4, 2, 2, 2)
+    rw_mask = torch.tensor([[0.5, 0.5, 0.0, 0.0], [0.4, 0.4, 0.2, 0.0], [0.3, 0.5, 0.2, 0.0], [0.6, 0.2, 0.2, 0.0]])
+    assert float(compute_expert_sparsity_reg(ex_zero, rw_mask, weight=5e-3, target_active=0.18).item()) == 0.0
+    ex_pos = torch.ones(4, 4, 2, 2, 2, requires_grad=True)
+    reg_ex = compute_expert_sparsity_reg(ex_pos, rw_mask, weight=5e-3, target_active=0.18)
+    assert float(reg_ex.item()) > 0.0
+    reg_ex.backward()
+    assert ex_pos.grad is not None and torch.isfinite(ex_pos.grad).all()
+    assert (ex_pos.grad[:, 3] == 0.0).all(), "Unrouted expert must receive exact zero gradient"
+    assert (ex_pos.grad[:, :3] > 0.0).any()
+
+    # 20-step AdamW micro-check: ex_l1=5e-3 should reduce ex_active_frac without collapse
+    sc = torch.linspace(-500, 500, B)
+    res = torch.sign(sc).long()
+    so = torch.zeros(B, dtype=torch.uint8)
+
+    def run_micro(ex_l1: float) -> float:
+        torch.manual_seed(42)
+        net = ChessNetFactorizedMoE.from_preset("legacy_h2").train()
+        opt = torch.optim.AdamW(net.parameters(), lr=3e-3, weight_decay=1e-4)
+        last_frac = 0.0
+        for _ in range(20):
+            opt.zero_grad(set_to_none=True)
+            pred, _, bn = net(planes_list, bypass, gv, weights=rw, return_acts=True)
+            tl, _ = compute_binpack_loss(pred, sc, res, so, loss_type="mse")
+            rl = compute_expert_sparsity_reg(bn, rw, ex_l1, 0.18)
+            loss = tl + rl
+            assert torch.isfinite(loss)
+            loss.backward()
+            opt.step()
+            last_frac = float((bn > 0).float().mean().item())
+        return last_frac
+
+    frac_no_reg = run_micro(0.0)
+    frac_with_reg = run_micro(5e-3)
+    assert frac_with_reg < frac_no_reg, f"Expected ex_l1 to lower active_frac ({frac_with_reg:.3f} vs {frac_no_reg:.3f})"
+    assert frac_with_reg > 0.05, f"Dead-ReLU collapse detected: {frac_with_reg:.3f}"
+    print(f"[PASS] Sparsity reg & return_acts (20-step ex_active: {frac_no_reg:.3f} -> {frac_with_reg:.3f})")
 
 
 def test_binpack_loader_mix_and_resume(tmp: Path) -> None:
@@ -206,11 +285,16 @@ def test_train_resume_and_export(tmp: Path) -> None:
         "--game2-files", str(g2),
         "--test80-weight", "0.50",
         "--game2-weight", "0.50",
-        "--arch", "c1",
+        "--arch", "legacy_h2",
         "--loss", "mse",
         "--eval-scale", "271.591057",
         "--wdl-lambda", "0.90",
         "--balance-weight", "0.0",
+        "--weight-decay", "1e-4",
+        "--ex-l1", "5e-3",
+        "--ex-sparsity-target", "0.18",
+        "--mixer-l1", "1e-3",
+        "--mixer-sparsity-target", "0.35",
         "--max-abs-score", "30000",
         "--tactical-keep-prob", "0.25",
         "--batch-size", "128",
@@ -239,6 +323,8 @@ def test_train_resume_and_export(tmp: Path) -> None:
         check=True,
     )
     assert "[Sanity]" in res.stdout, res.stdout
+    assert "ex_act=" in res.stdout and "mix_act=" in res.stdout, res.stdout
+    print(next(l for l in res.stdout.splitlines() if l.startswith("[Val P") or l.startswith("[End P")))
     print(next(l for l in res.stdout.splitlines() if l.startswith("[Sanity]")))
     exported = run_dir / "exported" / "native_weights.bin"
     assert exported.is_file()
@@ -255,11 +341,12 @@ def test_train_resume_and_export(tmp: Path) -> None:
         check=True,
     )
     assert "bestmove " in proc.stdout, proc.stdout + proc.stderr
-    print("[PASS] 3-phase train + crash resume + C1 export + live io-chess search")
+    print("[PASS] 3-phase train + crash resume + legacy_h2 export + live io-chess search")
 
 
 def main() -> None:
     test_arch_param_counts()
+    test_sparsity_reg_and_return_acts()
     test_losses_and_score_only_invariance()
     test_wandb_artifact_pruning()
     with tempfile.TemporaryDirectory() as td:

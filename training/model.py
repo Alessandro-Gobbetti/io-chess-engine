@@ -24,6 +24,18 @@ ARCH_PRESETS = {
         "expert_hidden2": 0,
         "expert_pool": "flat",
     },
+    "legacy_h2": {
+        "branch_mid": 16,
+        "branch_dim": 16,
+        "mixer_out": 64,
+        "n_bypass": 12,
+        "n_globals": 21,
+        "n_experts": 4,
+        "expert_bottleneck": 32,
+        "expert_hidden": 128,
+        "expert_hidden2": 64,
+        "expert_pool": "flat",
+    },
     "c1": {
         "branch_mid": 32,
         "branch_dim": 16,
@@ -130,29 +142,36 @@ class LightExpert(nn.Module):
             self.head_act3 = None
             self.head_wdl = nn.Linear(hidden_dim, 3)
 
-    def forward_logits(self, x):
+    def forward_logits(self, x, return_bottleneck: bool = False):
         # Compress & ReLU
-        x = self.head_act(self.head_conv(x))
+        bn = self.head_act(self.head_conv(x))
+        h = bn
 
         if self.expert_pool == "flat":
-            x = torch.flatten(x, start_dim=1)
+            h = torch.flatten(h, start_dim=1)
         elif self.expert_pool == "gap":
-            x = x.mean(dim=(2, 3))
+            h = h.mean(dim=(2, 3))
         elif self.expert_pool == "pool2avg":
-            x = F.avg_pool2d(x, kernel_size=2, stride=2)
-            x = torch.flatten(x, start_dim=1)
+            h = F.avg_pool2d(h, kernel_size=2, stride=2)
+            h = torch.flatten(h, start_dim=1)
         else:
-            x = F.max_pool2d(x, kernel_size=2, stride=2)
-            x = torch.flatten(x, start_dim=1)
+            h = F.max_pool2d(h, kernel_size=2, stride=2)
+            h = torch.flatten(h, start_dim=1)
 
         # Dense Math
-        x = self.head_act2(self.head_hidden(x))
+        h = self.head_act2(self.head_hidden(h))
         if self.head_hidden2 is not None:
-            x = self.head_act3(self.head_hidden2(x))
-        return self.head_wdl(x)
+            h = self.head_act3(self.head_hidden2(h))
+        logits = self.head_wdl(h)
+        if return_bottleneck:
+            return logits, bn
+        return logits
 
-    def forward(self, x):
+    def forward(self, x, return_bottleneck: bool = False):
         # Per-expert softmax WDL.
+        if return_bottleneck:
+            logits, bn = self.forward_logits(x, return_bottleneck=True)
+            return F.softmax(logits, dim=1), bn
         return F.softmax(self.forward_logits(x), dim=1)
 
 
@@ -466,12 +485,28 @@ class ChessNetFactorizedMoE(nn.Module):
         g = self.stem_global(global_v).view(-1, x.shape[1], 1, 1)
         return self.mixer_act(x + g)
 
-    def forward_experts_from_features(self, features, return_logits: bool = False):
+    def forward_experts_from_features(
+        self,
+        features,
+        return_logits: bool = False,
+        return_bottlenecks: bool = False,
+    ):
+        if return_bottlenecks:
+            outs = []
+            bns = []
+            for ex in self.experts:
+                if return_logits:
+                    o, bn = ex.forward_logits(features, return_bottleneck=True)
+                else:
+                    o, bn = ex(features, return_bottleneck=True)
+                outs.append(o)
+                bns.append(bn)
+            return torch.stack(outs, dim=1), torch.stack(bns, dim=1)
         if return_logits:
             return torch.stack([ex.forward_logits(features) for ex in self.experts], dim=1)
         return torch.stack([ex(features) for ex in self.experts], dim=1)
 
-    def forward(self, *inputs, weights=None):
+    def forward(self, *inputs, weights=None, return_acts: bool = False):
         if len(inputs) == 3 and isinstance(inputs[0], (list, tuple)):
             planes_list, bypass, global_v = inputs
         elif len(inputs) == 14:
@@ -488,7 +523,12 @@ class ChessNetFactorizedMoE(nn.Module):
         x = self.forward_backbone(planes_list, bypass, global_v)
 
         # 5. Evaluate all experts.
-        expert_wdl = self.forward_experts_from_features(x, return_logits=False)  # [B, E, 3]
+        if return_acts:
+            expert_wdl, expert_bn = self.forward_experts_from_features(
+                x, return_logits=False, return_bottlenecks=True
+            )
+        else:
+            expert_wdl = self.forward_experts_from_features(x, return_logits=False)  # [B, E, 3]
 
         # 6) Mixture routing: use caller-provided weights if given, otherwise
         # compute exact C++ ExpertRouter + MoERouting top-2 sparse weights.
@@ -511,7 +551,9 @@ class ChessNetFactorizedMoE(nn.Module):
                 f"weights must have shape [B, {self.n_experts}] or [{self.n_experts}]"
             )
         wdl_out = (expert_wdl * w.unsqueeze(-1)).sum(dim=1)
-            
+
+        if return_acts:
+            return wdl_out, x, expert_bn
         return wdl_out
     
 

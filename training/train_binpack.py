@@ -170,6 +170,51 @@ def update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float)
         ep.mul_(decay).add_(p.detach(), alpha=1.0 - decay)
 
 
+def compute_sparsity_reg(
+    act: torch.Tensor,
+    weight: float,
+    target_active: float,
+    ramp_width: float = 0.10,
+) -> torch.Tensor:
+    """Target-floored L1 penalty on ReLU activations (pure-tensor, compile-safe)."""
+    if weight <= 0.0:
+        return act.new_zeros(())
+    act_f = act.float()
+    with torch.no_grad():
+        active_frac = (act_f > 0.0).float().mean()
+        gate = ((active_frac - target_active) / max(ramp_width, 1e-6)).clamp(0.0, 1.0)
+    return (weight * gate) * act_f.mean()
+
+
+def compute_expert_sparsity_reg(
+    ex_bn: torch.Tensor,
+    route_weights: torch.Tensor,
+    weight: float,
+    target_active: float,
+    ramp_width: float = 0.10,
+) -> torch.Tensor:
+    """Per-expert routing-weighted, target-floored L1 penalty (pure-tensor, compile-safe).
+
+    Each expert is regularized only on positions it is routed to, and independently
+    ramps to zero once its own routed active fraction reaches target_active.
+    """
+    if weight <= 0.0:
+        return ex_bn.new_zeros(())
+    ex_f = ex_bn.float()  # [B, E, C, H, W]
+    w = route_weights.float()  # [B, E]
+    per_sample_mean = ex_f.mean(dim=(2, 3, 4))  # [B, E]
+    wsum = w.sum(dim=0)  # [E]
+    has_samples = (wsum > 1e-6).float()
+    safe_wsum = wsum.clamp_min(1e-6)
+    with torch.no_grad():
+        per_sample_act = (ex_f > 0.0).float().mean(dim=(2, 3, 4))  # [B, E]
+        active_frac = (per_sample_act * w).sum(dim=0) / safe_wsum  # [E]
+        gate = ((active_frac - target_active) / max(ramp_width, 1e-6)).clamp(0.0, 1.0) * has_samples
+    ex_mean = (per_sample_mean * w).sum(dim=0) / safe_wsum  # [E]
+    active_experts = has_samples.sum().clamp_min(1.0)
+    return (weight * gate * ex_mean).sum() / active_experts
+
+
 @torch.no_grad()
 def run_validation(
     model: torch.nn.Module,
@@ -191,6 +236,8 @@ def run_validation(
     total_kl = 0.0
     total_brier = 0.0
     total_mae = 0.0
+    total_ex_act = 0.0
+    total_mix_act = 0.0
     total_n = 0
 
     t80_loss = 0.0
@@ -218,9 +265,13 @@ def run_validation(
         )
         if amp_dtype is not None and device.type == "cuda":
             with torch.autocast(device_type="cuda", dtype=amp_dtype):
-                pred = model_eval(planes_list, bypass, global_v, weights=rw)
+                pred, mix_act, ex_bn = model_eval(
+                    planes_list, bypass, global_v, weights=rw, return_acts=True
+                )
         else:
-            pred = model_eval(planes_list, bypass, global_v, weights=rw)
+            pred, mix_act, ex_bn = model_eval(
+                planes_list, bypass, global_v, weights=rw, return_acts=True
+            )
 
         loss, metrics = compute_binpack_loss(
             pred,
@@ -239,6 +290,11 @@ def run_validation(
         total_kl += float(metrics["kl_div"].item()) * cnt
         total_brier += float(metrics["brier_mse"].item()) * cnt
         total_mae += float(metrics["score_mae"].item()) * cnt
+        per_sample_ex_act = (ex_bn > 0).float().mean(dim=(2, 3, 4))  # [B, E]
+        rw_f = rw.float()
+        routed_ex_act = (per_sample_ex_act * rw_f).sum(dim=1) / rw_f.sum(dim=1).clamp_min(1e-6)
+        total_ex_act += float(routed_ex_act.mean().item()) * cnt
+        total_mix_act += float((mix_act > 0).float().mean().item()) * cnt
         total_n += cnt
 
         c_t80 = int(metrics["t80_count"].item())
@@ -261,6 +317,8 @@ def run_validation(
         "val/kl_div": total_kl / max(1, total_n),
         "val/brier_mse": total_brier / max(1, total_n),
         "val/score_mae": total_mae / max(1, total_n),
+        "val/ex_active_frac": total_ex_act / max(1, total_n),
+        "val/mixer_active_frac": total_mix_act / max(1, total_n),
     }
     if t80_n > 0:
         out["val/test80_loss"] = t80_loss / t80_n
@@ -490,7 +548,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--game2-weight", type=float, default=0.0)
     ap.add_argument("--searchtree-weight", type=float, default=0.15)
     ap.add_argument("--randmove-weight", type=float, default=0.05)
-    ap.add_argument("--arch", type=str, default="c1", choices=sorted(ARCH_PRESETS.keys()))
+    ap.add_argument("--arch", type=str, default="legacy_h2", choices=sorted(ARCH_PRESETS.keys()))
     ap.add_argument("--phases", type=str, default="1,2,4", help="Comma-separated phases to run")
     ap.add_argument("--p1-positions", type=int, default=400_000_000)
     ap.add_argument("--p2-positions", type=int, default=200_000_000)
@@ -516,7 +574,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--p2-lr-scale", type=float, default=0.8)
     ap.add_argument("--p4-lr-scale", type=float, default=0.3)
-    ap.add_argument("--weight-decay", type=float, default=1e-5)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--ex-l1", type=float, default=5e-3, help="Target-floored L1 penalty on expert bottleneck ReLU activations")
+    ap.add_argument("--ex-sparsity-target", type=float, default=0.18, help="Target active fraction for expert bottleneck ReLU")
+    ap.add_argument("--mixer-l1", type=float, default=1e-3, help="Target-floored L1 penalty on mixer ReLU activations")
+    ap.add_argument("--mixer-sparsity-target", type=float, default=0.35, help="Target active fraction for mixer ReLU")
     ap.add_argument("--grad-clip", type=float, default=2.0)
     ap.add_argument("--ema-decay", type=float, default=0.999)
     ap.add_argument("--warmup-frac", type=float, default=0.02)
@@ -757,6 +819,7 @@ def main() -> None:
         )
         model.train()
         running_loss = torch.zeros((), device=device)
+        running_reg = torch.zeros((), device=device)
         running_steps = 0
         last_val_pos = phase_pos
         last_ckpt_pos = phase_pos
@@ -796,11 +859,23 @@ def main() -> None:
                                 feats = raw.forward_backbone(planes_list, bypass, global_v)
                         else:
                             feats = raw.forward_backbone(planes_list, bypass, global_v)
-                    if amp_dtype is not None:
-                        with torch.autocast(device_type="cuda", dtype=amp_dtype):
-                            ex_wdl = raw.forward_experts_from_features(feats, return_logits=False)
+                    if args.ex_l1 > 0.0:
+                        if amp_dtype is not None:
+                            with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                                ex_wdl, ex_bn = raw.forward_experts_from_features(
+                                    feats, return_logits=False, return_bottlenecks=True
+                                )
+                        else:
+                            ex_wdl, ex_bn = raw.forward_experts_from_features(
+                                feats, return_logits=False, return_bottlenecks=True
+                            )
                     else:
-                        ex_wdl = raw.forward_experts_from_features(feats, return_logits=False)
+                        if amp_dtype is not None:
+                            with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                                ex_wdl = raw.forward_experts_from_features(feats, return_logits=False)
+                        else:
+                            ex_wdl = raw.forward_experts_from_features(feats, return_logits=False)
+                        ex_bn = None
 
                     ex_losses = []
                     for e in range(raw.n_experts):
@@ -818,15 +893,35 @@ def main() -> None:
                             return_metrics=False,
                         )
                         ex_losses.append(le)
-                    loss = torch.stack(ex_losses).mean()
+                    task_loss = torch.stack(ex_losses).mean()
+                    reg_loss = (
+                        compute_expert_sparsity_reg(ex_bn, bw, args.ex_l1, args.ex_sparsity_target)
+                        if ex_bn is not None
+                        else task_loss.new_zeros(())
+                    )
+                    loss = task_loss + reg_loss
                 else:
                     rw = tw if phase == 4 else bw
-                    if amp_dtype is not None:
-                        with torch.autocast(device_type="cuda", dtype=amp_dtype):
-                            pred = model(planes_list, bypass, global_v, weights=rw)
+                    use_reg = (args.ex_l1 > 0.0 or args.mixer_l1 > 0.0)
+                    if use_reg:
+                        if amp_dtype is not None:
+                            with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                                pred, mix_act, ex_bn = model(
+                                    planes_list, bypass, global_v, weights=rw, return_acts=True
+                                )
+                        else:
+                            pred, mix_act, ex_bn = model(
+                                planes_list, bypass, global_v, weights=rw, return_acts=True
+                            )
                     else:
-                        pred = model(planes_list, bypass, global_v, weights=rw)
-                    loss, _ = compute_binpack_loss(
+                        if amp_dtype is not None:
+                            with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                                pred = model(planes_list, bypass, global_v, weights=rw)
+                        else:
+                            pred = model(planes_list, bypass, global_v, weights=rw)
+                        mix_act = None
+                        ex_bn = None
+                    task_loss, _ = compute_binpack_loss(
                         pred,
                         sc,
                         rs,
@@ -838,6 +933,14 @@ def main() -> None:
                         balance_weight=args.balance_weight,
                         return_metrics=False,
                     )
+                    if use_reg:
+                        reg_loss = (
+                            compute_expert_sparsity_reg(ex_bn, rw, args.ex_l1, args.ex_sparsity_target)
+                            + compute_sparsity_reg(mix_act, args.mixer_l1, args.mixer_sparsity_target)
+                        )
+                    else:
+                        reg_loss = task_loss.new_zeros(())
+                    loss = task_loss + reg_loss
 
                 loss.backward()
                 if args.grad_clip > 0:
@@ -849,7 +952,8 @@ def main() -> None:
                     update_ema(ema_model, model, args.ema_decay)
 
                 # Accumulate on GPU — zero per-step CUDA sync!
-                running_loss += loss.detach()
+                running_loss += task_loss.detach()
+                running_reg += reg_loss.detach()
                 running_steps += 1
                 global_step += 1
                 phase_step += 1
@@ -859,12 +963,13 @@ def main() -> None:
 
                 if running_steps >= args.log_every:
                     avg_l = float((running_loss / running_steps).item())
+                    avg_reg = float((running_reg / running_steps).item())
                     elapsed = max(1e-6, time.monotonic() - t_start)
                     pos_s = pos_since_start / elapsed
                     cur_lr = scheduler.get_last_lr()[0]
                     print(
                         f"[P{phase}] step={phase_step}/{total_phase_steps} "
-                        f"pos={phase_pos:,}/{target_pos:,} loss={avg_l:.5f} "
+                        f"pos={phase_pos:,}/{target_pos:,} loss={avg_l:.5f} reg={avg_reg:.5f} "
                         f"lr={cur_lr:.2e} speed={pos_s:,.0f} pos/s"
                     )
                     if wandb_run is not None:
@@ -872,6 +977,7 @@ def main() -> None:
                             {
                                 "phase": phase,
                                 "train/loss": avg_l,
+                                "train/reg_loss": avg_reg,
                                 "train/lr": cur_lr,
                                 "train/pos_per_sec": pos_s,
                                 "positions_seen": positions_seen,
@@ -879,6 +985,7 @@ def main() -> None:
                             step=global_step,
                         )
                     running_loss.zero_()
+                    running_reg.zero_()
                     running_steps = 0
 
                 need_val = (phase_pos - last_val_pos) >= args.val_every_positions
@@ -904,6 +1011,8 @@ def main() -> None:
                     print(
                         f"[Val P{phase}] loss={vloss:.5f} kl={val_metrics['val/kl_div']:.5f} "
                         f"brier={val_metrics['val/brier_mse']:.5f} mae={val_metrics['val/score_mae']:.5f} "
+                        f"ex_act={val_metrics['val/ex_active_frac']*100:.1f}% "
+                        f"mix_act={val_metrics['val/mixer_active_frac']*100:.1f}% "
                         f"{'*BEST*' if is_best else ''}"
                     )
                     print(sanity_str)
@@ -950,6 +1059,8 @@ def main() -> None:
                 print(
                     f"[End P{phase}] val_loss={vloss:.5f} kl={val_metrics['val/kl_div']:.5f} "
                     f"brier={val_metrics['val/brier_mse']:.5f} mae={val_metrics['val/score_mae']:.5f} "
+                    f"ex_act={val_metrics['val/ex_active_frac']*100:.1f}% "
+                    f"mix_act={val_metrics['val/mixer_active_frac']*100:.1f}% "
                     f"{'*BEST*' if is_best else ''}"
                 )
                 print(sanity_str)
