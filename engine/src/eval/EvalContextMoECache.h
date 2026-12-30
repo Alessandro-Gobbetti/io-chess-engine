@@ -130,7 +130,7 @@ private:
   float applyEvalNormalization(float rawEval, const Board &board) const;
   static constexpr uint32_t kMagicWeights = 0x32454F4D; // MOE2
   static constexpr uint32_t kVersionMin = 1;
-  static constexpr uint32_t kVersionMax = 2;
+  static constexpr uint32_t kVersionMax = 3;
   static constexpr int kPlySlots = 16;
 
   /**

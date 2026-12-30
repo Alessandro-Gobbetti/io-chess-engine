@@ -529,7 +529,10 @@ def build_optimizer_and_scheduler(
 
 def set_backbone_grad(model: torch.nn.Module, requires_grad: bool) -> None:
     raw = _unwrap_model(model)
-    for mod in (raw.branches, raw.pointwise_mixer, raw.stem_global):
+    mods = [raw.branches, raw.pointwise_mixer]
+    if raw.stem_global is not None:
+        mods.append(raw.stem_global)
+    for mod in mods:
         for p in mod.parameters():
             p.requires_grad = requires_grad
 
@@ -548,7 +551,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--game2-weight", type=float, default=0.0)
     ap.add_argument("--searchtree-weight", type=float, default=0.15)
     ap.add_argument("--randmove-weight", type=float, default=0.05)
-    ap.add_argument("--arch", type=str, default="legacy_h2", choices=sorted(ARCH_PRESETS.keys()))
+    ap.add_argument("--arch", type=str, default="legacy_h2_ghead", choices=sorted(ARCH_PRESETS.keys()))
     ap.add_argument("--phases", type=str, default="1,2,4", help="Comma-separated phases to run")
     ap.add_argument("--p1-positions", type=int, default=400_000_000)
     ap.add_argument("--p2-positions", type=int, default=200_000_000)
@@ -568,7 +571,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--loss", type=str, default="mse", choices=["ce", "power", "mse"])
     ap.add_argument("--power", type=float, default=2.5)
-    ap.add_argument("--eval-scale", type=float, default=271.591057)
+    ap.add_argument("--eval-scale", type=float, default=410.0)
     ap.add_argument("--wdl-lambda", type=float, default=0.90)
     ap.add_argument("--balance-weight", type=float, default=0.0, help="Smooth 4*s*(1-s) emphasis around balanced positions (0 disables)")
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -863,18 +866,22 @@ def main() -> None:
                         if amp_dtype is not None:
                             with torch.autocast(device_type="cuda", dtype=amp_dtype):
                                 ex_wdl, ex_bn = raw.forward_experts_from_features(
-                                    feats, return_logits=False, return_bottlenecks=True
+                                    feats, global_v=global_v, return_logits=False, return_bottlenecks=True
                                 )
                         else:
                             ex_wdl, ex_bn = raw.forward_experts_from_features(
-                                feats, return_logits=False, return_bottlenecks=True
+                                feats, global_v=global_v, return_logits=False, return_bottlenecks=True
                             )
                     else:
                         if amp_dtype is not None:
                             with torch.autocast(device_type="cuda", dtype=amp_dtype):
-                                ex_wdl = raw.forward_experts_from_features(feats, return_logits=False)
+                                ex_wdl = raw.forward_experts_from_features(
+                                    feats, global_v=global_v, return_logits=False
+                                )
                         else:
-                            ex_wdl = raw.forward_experts_from_features(feats, return_logits=False)
+                            ex_wdl = raw.forward_experts_from_features(
+                                feats, global_v=global_v, return_logits=False
+                            )
                         ex_bn = None
 
                     ex_losses = []

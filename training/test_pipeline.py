@@ -25,11 +25,13 @@ from model import (
     build_king_dist_lut,
     unpack_compact_batch_gpu,
 )
+from export import MAGIC_WEIGHTS, VERSION_V3, _infer_arch_from_state_dict, export_native_weights
 from train_binpack import (
     SANITY_LADDER_FENS,
     compute_expert_sparsity_reg,
     compute_sparsity_reg,
     prune_old_wandb_artifacts,
+    set_backbone_grad,
 )
 
 
@@ -37,6 +39,7 @@ def test_arch_param_counts() -> None:
     expected = {
         "legacy": 1_086_636,
         "legacy_h2": 1_118_892,
+        "legacy_h2_ghead": 1_128_236,
         "c1": 867_628,
         "c2": 1_131_852,
     }
@@ -45,6 +48,48 @@ def test_arch_param_counts() -> None:
         got = sum(p.numel() for p in m.parameters())
         assert got == exp_p, f"{name}: expected {exp_p}, got {got}"
     print("[PASS] Arch param counts:", expected)
+
+
+def test_global_inject_hidden_properties() -> None:
+    import struct
+
+    torch.manual_seed(13)
+    B = 8
+    m = ChessNetFactorizedMoE.from_preset("legacy_h2_ghead").eval()
+    assert m.stem_global is None and m.global_inject == "hidden"
+    planes_list = [torch.randn(B, ch, 8, 8) for ch in m.PLANES_PER_TYPE]
+    bypass = torch.randn(B, 12, 8, 8)
+    g1 = torch.randn(B, 21)
+    g2 = torch.randn(B, 21) + 1.5
+    rw = torch.softmax(torch.randn(B, 4), dim=-1)
+
+    with torch.no_grad():
+        bb1 = m.forward_backbone(planes_list, bypass, g1)
+        bb2 = m.forward_backbone(planes_list, bypass, g2)
+        assert torch.equal(bb1, bb2), "Spatial backbone must be 100% independent of global_v"
+        out1 = m(planes_list, bypass, g1, weights=rw)
+        out2 = m(planes_list, bypass, g2, weights=rw)
+        assert not torch.allclose(out1, out2, atol=1e-4), "Globals must affect expert head output"
+
+    # Phase 2 freeze: branches & mixer frozen, per-expert head_global stays trainable
+    set_backbone_grad(m, False)
+    assert all(not p.requires_grad for p in m.branches.parameters())
+    assert all(not p.requires_grad for p in m.pointwise_mixer.parameters())
+    assert all(p.requires_grad for ex in m.experts for p in ex.head_global.parameters())
+    set_backbone_grad(m, True)
+
+    # Infer & export round-trip
+    inferred = _infer_arch_from_state_dict(m.state_dict())
+    assert inferred["global_inject"] == "hidden" and inferred["n_globals"] == 21
+    with tempfile.TemporaryDirectory() as td:
+        out_path = Path(td) / "native_weights.bin"
+        export_native_weights(out_path, m)
+        raw = out_path.read_bytes()
+        magic, ver = struct.unpack_from("<II", raw, 0)
+        assert magic == MAGIC_WEIGHTS and ver == VERSION_V3
+        g_mode_code = struct.unpack_from("<I", raw, 11 * 4)[0]
+        assert g_mode_code == 1
+    print("[PASS] legacy_h2_ghead pure-spatial backbone, head_global grad, and MOE2 v3 export")
 
 
 def test_sparsity_reg_and_return_acts() -> None:
@@ -285,9 +330,9 @@ def test_train_resume_and_export(tmp: Path) -> None:
         "--game2-files", str(g2),
         "--test80-weight", "0.50",
         "--game2-weight", "0.50",
-        "--arch", "legacy_h2",
+        "--arch", "legacy_h2_ghead",
         "--loss", "mse",
-        "--eval-scale", "271.591057",
+        "--eval-scale", "410.0",
         "--wdl-lambda", "0.90",
         "--balance-weight", "0.0",
         "--weight-decay", "1e-4",
@@ -341,11 +386,12 @@ def test_train_resume_and_export(tmp: Path) -> None:
         check=True,
     )
     assert "bestmove " in proc.stdout, proc.stdout + proc.stderr
-    print("[PASS] 3-phase train + crash resume + legacy_h2 export + live io-chess search")
+    print("[PASS] 3-phase train + crash resume + legacy_h2_ghead export + live io-chess search")
 
 
 def main() -> None:
     test_arch_param_counts()
+    test_global_inject_hidden_properties()
     test_sparsity_reg_and_return_acts()
     test_losses_and_score_only_invariance()
     test_wandb_artifact_pruning()

@@ -27,12 +27,17 @@ MAGIC_INPUTS = 0x32504E49  # "INP2"
 MAGIC_REFS = 0x32464552  # "REF2"
 VERSION = 1
 VERSION_V2 = 2
+VERSION_V3 = 3
 MAX_BRANCH_PLANES = 10
 POOL_TO_CODE = {
     "flat": 0,
     "gap": 1,
     "pool2avg": 2,
     "pool2max": 3,
+}
+GLOBAL_INJECT_TO_CODE = {
+    "mixer": 0,
+    "hidden": 1,
 }
 
 
@@ -65,7 +70,12 @@ def _infer_arch_from_state_dict(sd: Dict[str, torch.Tensor]) -> dict:
     mixer_out = int(sd["pointwise_mixer.weight"].shape[0])
     mixer_in = int(sd["pointwise_mixer.weight"].shape[1])
     n_bypass = mixer_in - 12 * branch_dim
-    n_globals = int(sd["stem_global.weight"].shape[1])
+    if "experts.0.head_global.weight" in sd:
+        global_inject = "hidden"
+        n_globals = int(sd["experts.0.head_global.weight"].shape[1])
+    else:
+        global_inject = "mixer"
+        n_globals = int(sd["stem_global.weight"].shape[1])
     expert_bottleneck = int(sd["experts.0.head_conv.weight"].shape[0])
     expert_hidden = int(sd["experts.0.head_hidden.weight"].shape[0])
     expert_hidden2 = (
@@ -91,6 +101,7 @@ def _infer_arch_from_state_dict(sd: Dict[str, torch.Tensor]) -> dict:
         "expert_bottleneck": expert_bottleneck,
         "expert_hidden": expert_hidden,
         "expert_hidden2": expert_hidden2,
+        "global_inject": global_inject,
     }
 
 
@@ -133,8 +144,10 @@ class OnnxBackboneWrapper(nn.Module):
 
         x = torch.cat(branch_outs + [bypass_in], dim=1)
         x = self.model.pointwise_mixer(x)
-        g = self.model.stem_global(global_in).view(-1, x.shape[1], 1, 1)
-        x = self.model.mixer_act(x + g)
+        if self.model.stem_global is not None:
+            g = self.model.stem_global(global_in).view(-1, x.shape[1], 1, 1)
+            x = x + g
+        x = self.model.mixer_act(x)
         return x
 
 
@@ -143,8 +156,8 @@ class OnnxExpertWrapper(nn.Module):
         super().__init__()
         self.expert = expert
 
-    def forward(self, features: torch.Tensor):
-        wdl = self.expert(features)
+    def forward(self, features: torch.Tensor, global_in: torch.Tensor | None = None):
+        wdl = self.expert(features, global_v=global_in)
         return wdl
 
 
@@ -153,7 +166,7 @@ def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
     branch_dim = model.branches[0].conv2.out_channels
     mixer_out = model.pointwise_mixer.out_channels
     n_bypass = model.pointwise_mixer.in_channels - 12 * branch_dim
-    n_globals = model.stem_global.in_features
+    n_globals = model.n_globals
     n_experts = model.n_experts
     expert_bottleneck = model.experts[0].head_conv.out_channels
     expert_hidden = model.experts[0].head_hidden.out_features
@@ -162,11 +175,35 @@ def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
         if getattr(model.experts[0], "head_hidden2", None) is not None
         else 0
     )
+    global_inject = getattr(model, "global_inject", "mixer")
+    global_inject_code = GLOBAL_INJECT_TO_CODE[global_inject]
     pool_code = POOL_TO_CODE[model.expert_pool]
-    use_v2 = (branch_mid != branch_dim) or (expert_hidden2 > 0)
+    use_v3 = global_inject != "mixer"
+    use_v2 = (not use_v3) and ((branch_mid != branch_dim) or (expert_hidden2 > 0))
 
     with out_path.open("wb") as f:
-        if use_v2:
+        if use_v3:
+            _write_u32s(
+                f,
+                [
+                    MAGIC_WEIGHTS,
+                    VERSION_V3,
+                    branch_mid,
+                    branch_dim,
+                    mixer_out,
+                    n_bypass,
+                    n_globals,
+                    n_experts,
+                    expert_bottleneck,
+                    expert_hidden,
+                    expert_hidden2,
+                    global_inject_code,
+                    pool_code,
+                    12,
+                    MAX_BRANCH_PLANES,
+                ],
+            )
+        elif use_v2:
             _write_u32s(
                 f,
                 [
@@ -228,8 +265,6 @@ def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
             model.pointwise_mixer.weight.detach().cpu().numpy().astype(np.float32).reshape(mixer_out, 12 * branch_dim + n_bypass)
         )
         mixer_b = model.pointwise_mixer.bias.detach().cpu().numpy().astype(np.float32)
-        stem_w = model.stem_global.weight.detach().cpu().numpy().astype(np.float32)
-        stem_b = model.stem_global.bias.detach().cpu().numpy().astype(np.float32)
         # Kept in file format for backward compatibility with native loader.
         # Routing is no longer learned in Python training, so these are zeros.
         gate_w = np.zeros((n_experts, n_globals), dtype=np.float32)
@@ -237,8 +272,11 @@ def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
 
         _write_f32_array(f, mixer_w)
         _write_f32_array(f, mixer_b)
-        _write_f32_array(f, stem_w)
-        _write_f32_array(f, stem_b)
+        if not use_v3:
+            stem_w = model.stem_global.weight.detach().cpu().numpy().astype(np.float32)
+            stem_b = model.stem_global.bias.detach().cpu().numpy().astype(np.float32)
+            _write_f32_array(f, stem_w)
+            _write_f32_array(f, stem_b)
         _write_f32_array(f, gate_w)
         _write_f32_array(f, gate_b)
 
@@ -253,6 +291,10 @@ def export_native_weights(out_path: Path, model: ChessNetFactorizedMoE) -> None:
             _write_f32_array(f, ex_conv_b)
             _write_f32_array(f, ex_hidden_w)
             _write_f32_array(f, ex_hidden_b)
+
+            if use_v3:
+                ex_global_w = ex.head_global.weight.detach().cpu().numpy().astype(np.float32)
+                _write_f32_array(f, ex_global_w)
 
             if expert_hidden2 > 0:
                 ex_h2_w = ex.head_hidden2.weight.detach().cpu().numpy().astype(np.float32)
@@ -353,7 +395,7 @@ def export_inputs_and_refs(
     rng = np.random.default_rng(seed)
     branch_dim = model.branches[0].conv2.out_channels
     n_bypass = model.pointwise_mixer.in_channels - 12 * branch_dim
-    n_globals = model.stem_global.in_features
+    n_globals = model.n_globals
 
     branches, bypass, global_v = _sample_factorized_inputs(
         rng, list(model.PLANES_PER_TYPE), n_samples, n_bypass, n_globals
@@ -413,6 +455,7 @@ def main() -> None:
     parser.add_argument("--expert-hidden", type=int, default=128)
     parser.add_argument("--expert-hidden2", type=int, default=0, help="Optional 2nd expert hidden layer (0 disables)")
     parser.add_argument("--expert-pool", type=str, default="flat", choices=["flat", "gap", "pool2avg", "pool2max"])
+    parser.add_argument("--global-inject", type=str, default="mixer", choices=["mixer", "hidden"])
     parser.add_argument("--skip-onnx", action="store_true", help="Skip ONNX export and only write native weights + parity inputs/refs")
     parser.add_argument("--require-onnx", action="store_true", help="Fail if ONNX Python dependencies are unavailable")
     args = parser.parse_args()
@@ -445,6 +488,7 @@ def main() -> None:
                 "expert_hidden": args.expert_hidden,
                 "expert_hidden2": args.expert_hidden2,
                 "expert_pool": args.expert_pool,
+                "global_inject": args.global_inject,
             }
     elif args.arch in ARCH_PRESETS:
         arch_cfg = dict(ARCH_PRESETS[args.arch])
@@ -461,6 +505,7 @@ def main() -> None:
             "expert_hidden": args.expert_hidden,
             "expert_hidden2": args.expert_hidden2,
             "expert_pool": args.expert_pool,
+            "global_inject": args.global_inject,
         }
 
     model = ChessNetFactorizedMoE(**arch_cfg)
@@ -553,20 +598,32 @@ def main() -> None:
         **onnx_extra_kwargs,
     )
 
-    dummy_features = torch.randn(1, args.mixer_out, 8, 8, dtype=torch.float32)
+    dummy_features = torch.randn(1, model.mixer_out, 8, 8, dtype=torch.float32)
     for i, expert in enumerate(model.experts):
         expert_wrapper = OnnxExpertWrapper(expert).eval()
         expert_path = out_dir / f"expert{i}.onnx"
-        torch.onnx.export(
-            expert_wrapper,
-            (dummy_features,),
-            expert_path.as_posix(),
-            input_names=["features"],
-            output_names=["wdl"],
-            dynamic_axes={
+        if model.global_inject == "hidden":
+            onnx_inputs = (dummy_features, dummy_global)
+            in_names = ["features", "global_in"]
+            dyn_axes = {
+                "features": {0: "batch"},
+                "global_in": {0: "batch"},
+                "wdl": {0: "batch"},
+            }
+        else:
+            onnx_inputs = (dummy_features,)
+            in_names = ["features"]
+            dyn_axes = {
                 "features": {0: "batch"},
                 "wdl": {0: "batch"},
-            },
+            }
+        torch.onnx.export(
+            expert_wrapper,
+            onnx_inputs,
+            expert_path.as_posix(),
+            input_names=in_names,
+            output_names=["wdl"],
+            dynamic_axes=dyn_axes,
             opset_version=17,
             do_constant_folding=True,
             **onnx_extra_kwargs,

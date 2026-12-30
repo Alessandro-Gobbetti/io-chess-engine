@@ -36,6 +36,19 @@ ARCH_PRESETS = {
         "expert_hidden2": 64,
         "expert_pool": "flat",
     },
+    "legacy_h2_ghead": {
+        "branch_mid": 16,
+        "branch_dim": 16,
+        "mixer_out": 64,
+        "n_bypass": 12,
+        "n_globals": 21,
+        "n_experts": 4,
+        "expert_bottleneck": 32,
+        "expert_hidden": 128,
+        "expert_hidden2": 64,
+        "expert_pool": "flat",
+        "global_inject": "hidden",
+    },
     "c1": {
         "branch_mid": 32,
         "branch_dim": 16,
@@ -109,6 +122,7 @@ class LightExpert(nn.Module):
         hidden_dim=128,
         hidden_dim2=0,
         expert_pool="flat",
+        n_globals: int = 0,
     ):
         super().__init__()
         if expert_pool not in {"flat", "gap", "pool2avg", "pool2max"}:
@@ -117,6 +131,7 @@ class LightExpert(nn.Module):
             )
         self.expert_pool = expert_pool
         self.hidden_dim2 = int(hidden_dim2)
+        self.n_globals = int(n_globals)
         
         # 1x1 Bottleneck Compressor (e.g., 64 -> 32 or 24 channels)
         self.head_conv = nn.Conv2d(mixer_channels, bottleneck_channels, kernel_size=1)
@@ -131,6 +146,13 @@ class LightExpert(nn.Module):
 
         # Fast Dense Layer after chosen pooling path.
         self.head_hidden = nn.Linear(hidden_in, hidden_dim)
+        # Optional on-the-fly global injection into hiddenAcc before ReLU (bias omitted;
+        # head_hidden already carries bias[hidden_dim]).
+        self.head_global = (
+            nn.Linear(self.n_globals, hidden_dim, bias=False)
+            if self.n_globals > 0
+            else None
+        )
         self.head_act2 = nn.ReLU(inplace=True)
 
         if self.hidden_dim2 > 0:
@@ -142,7 +164,7 @@ class LightExpert(nn.Module):
             self.head_act3 = None
             self.head_wdl = nn.Linear(hidden_dim, 3)
 
-    def forward_logits(self, x, return_bottleneck: bool = False):
+    def forward_logits(self, x, global_v=None, return_bottleneck: bool = False):
         # Compress & ReLU
         bn = self.head_act(self.head_conv(x))
         h = bn
@@ -158,8 +180,13 @@ class LightExpert(nn.Module):
             h = F.max_pool2d(h, kernel_size=2, stride=2)
             h = torch.flatten(h, start_dim=1)
 
-        # Dense Math
-        h = self.head_act2(self.head_hidden(h))
+        # Dense Math (optionally injecting global_v on-the-fly before ReLU)
+        h_pre = self.head_hidden(h)
+        if self.head_global is not None:
+            if global_v is None:
+                raise ValueError("global_v is required when LightExpert.head_global is enabled")
+            h_pre = h_pre + self.head_global(global_v)
+        h = self.head_act2(h_pre)
         if self.head_hidden2 is not None:
             h = self.head_act3(self.head_hidden2(h))
         logits = self.head_wdl(h)
@@ -167,12 +194,12 @@ class LightExpert(nn.Module):
             return logits, bn
         return logits
 
-    def forward(self, x, return_bottleneck: bool = False):
+    def forward(self, x, global_v=None, return_bottleneck: bool = False):
         # Per-expert softmax WDL.
         if return_bottleneck:
-            logits, bn = self.forward_logits(x, return_bottleneck=True)
+            logits, bn = self.forward_logits(x, global_v=global_v, return_bottleneck=True)
             return F.softmax(logits, dim=1), bn
-        return F.softmax(self.forward_logits(x), dim=1)
+        return F.softmax(self.forward_logits(x, global_v=global_v), dim=1)
 
 
 def apply_top2_routing(base_weights: torch.Tensor, dominant_cutoff: float = 0.8):
@@ -407,11 +434,16 @@ class ChessNetFactorizedMoE(nn.Module):
                  expert_bottleneck=32,
                  expert_hidden=128,
                  expert_hidden2=0,
-                 expert_pool="flat"):
+                 expert_pool="flat",
+                 global_inject="mixer"):
         super().__init__()
         if expert_pool not in {"flat", "gap", "pool2avg", "pool2max"}:
             raise ValueError(
                 "expert_pool must be one of: flat, gap, pool2avg, pool2max"
+            )
+        if global_inject not in {"mixer", "hidden"}:
+            raise ValueError(
+                "global_inject must be one of: mixer, hidden"
             )
         if branch_mid is None:
             branch_mid = branch_dim
@@ -424,6 +456,7 @@ class ChessNetFactorizedMoE(nn.Module):
         self.expert_hidden = int(expert_hidden)
         self.expert_hidden2 = int(expert_hidden2)
         self.expert_pool = expert_pool
+        self.global_inject = global_inject
         self.n_experts = n_experts
         
         # 1. The 12 Independent Piece Branches
@@ -440,8 +473,13 @@ class ChessNetFactorizedMoE(nn.Module):
         mixer_in_channels = (12 * self.branch_dim) + self.n_bypass
         self.pointwise_mixer = nn.Conv2d(mixer_in_channels, self.mixer_out, kernel_size=1)
         
-        # 3. Global Scalar Injection
-        self.stem_global = nn.Linear(self.n_globals, self.mixer_out)
+        # 3. Global Scalar Injection (mixer broadcast for v1/v2, per-expert hidden for v3)
+        if self.global_inject == "mixer":
+            self.stem_global = nn.Linear(self.n_globals, self.mixer_out)
+            expert_n_globals = 0
+        else:
+            self.stem_global = None
+            expert_n_globals = self.n_globals
         
         self.mixer_act = nn.ReLU(inplace=True)
         
@@ -453,6 +491,7 @@ class ChessNetFactorizedMoE(nn.Module):
                 hidden_dim=self.expert_hidden,
                 hidden_dim2=self.expert_hidden2,
                 expert_pool=expert_pool,
+                n_globals=expert_n_globals,
             ) for _ in range(n_experts)
         ])
 
@@ -476,18 +515,22 @@ class ChessNetFactorizedMoE(nn.Module):
             "expert_hidden": self.expert_hidden,
             "expert_hidden2": self.expert_hidden2,
             "expert_pool": self.expert_pool,
+            "global_inject": self.global_inject,
         }
 
-    def forward_backbone(self, planes_list, bypass, global_v):
+    def forward_backbone(self, planes_list, bypass, global_v=None):
         branch_outs = [branch(planes_list[i]) for i, branch in enumerate(self.branches)]
         x = torch.cat(branch_outs + [bypass], dim=1)
         x = self.pointwise_mixer(x)
-        g = self.stem_global(global_v).view(-1, x.shape[1], 1, 1)
-        return self.mixer_act(x + g)
+        if self.stem_global is not None:
+            g = self.stem_global(global_v).view(-1, x.shape[1], 1, 1)
+            x = x + g
+        return self.mixer_act(x)
 
     def forward_experts_from_features(
         self,
         features,
+        global_v=None,
         return_logits: bool = False,
         return_bottlenecks: bool = False,
     ):
@@ -496,15 +539,15 @@ class ChessNetFactorizedMoE(nn.Module):
             bns = []
             for ex in self.experts:
                 if return_logits:
-                    o, bn = ex.forward_logits(features, return_bottleneck=True)
+                    o, bn = ex.forward_logits(features, global_v=global_v, return_bottleneck=True)
                 else:
-                    o, bn = ex(features, return_bottleneck=True)
+                    o, bn = ex(features, global_v=global_v, return_bottleneck=True)
                 outs.append(o)
                 bns.append(bn)
             return torch.stack(outs, dim=1), torch.stack(bns, dim=1)
         if return_logits:
-            return torch.stack([ex.forward_logits(features) for ex in self.experts], dim=1)
-        return torch.stack([ex(features) for ex in self.experts], dim=1)
+            return torch.stack([ex.forward_logits(features, global_v=global_v) for ex in self.experts], dim=1)
+        return torch.stack([ex(features, global_v=global_v) for ex in self.experts], dim=1)
 
     def forward(self, *inputs, weights=None, return_acts: bool = False):
         if len(inputs) == 3 and isinstance(inputs[0], (list, tuple)):
@@ -525,16 +568,18 @@ class ChessNetFactorizedMoE(nn.Module):
         # 5. Evaluate all experts.
         if return_acts:
             expert_wdl, expert_bn = self.forward_experts_from_features(
-                x, return_logits=False, return_bottlenecks=True
+                x, global_v=global_v, return_logits=False, return_bottlenecks=True
             )
         else:
-            expert_wdl = self.forward_experts_from_features(x, return_logits=False)  # [B, E, 3]
+            expert_wdl = self.forward_experts_from_features(
+                x, global_v=global_v, return_logits=False
+            )  # [B, E, 3]
 
         # 6) Mixture routing: use caller-provided weights if given, otherwise
         # compute exact C++ ExpertRouter + MoERouting top-2 sparse weights.
         w = weights
         if w is None:
-            if self.n_experts == 4 and self.stem_global.in_features >= 15:
+            if self.n_experts == 4 and self.n_globals >= 15:
                 w, _ = compute_factorized_top2_weights(planes_list, global_v)
                 w = w.to(dtype=expert_wdl.dtype)
             else:
@@ -579,13 +624,13 @@ if __name__ == "__main__":
     print("\nParameter Counts:")
     total_params = sum(p.numel() for p in model.parameters())
     branches_params = sum(p.numel() for n, p in model.named_parameters() if "branches" in n)
-    stem_global_params = sum(p.numel() for n, p in model.named_parameters() if "stem_global" in n)
+    stem_global_params = sum(p.numel() for n, p in model.named_parameters() if "stem_global" in n or "head_global" in n)
     pointwise_mixer_params = sum(p.numel() for n, p in model.named_parameters() if "pointwise_mixer" in n)
     backbone_params = sum(p.numel() for n, p in model.named_parameters() if "branches" in n or "pointwise_mixer" in n or "stem_global" in n)
     expert_params = sum(p.numel() for n, p in model.named_parameters() if "experts" in n)
     print(f"  Total: {total_params}")
     print(f"  Branches: {branches_params} ({branches_params/total_params:.2%})")
-    print(f"  Stem Global: {stem_global_params} ({stem_global_params/total_params:.2%})")
+    print(f"  Global Inj (stem/head): {stem_global_params} ({stem_global_params/total_params:.2%})")
     print(f"  Pointwise Mixer: {pointwise_mixer_params} ({pointwise_mixer_params/total_params:.2%})")
     print(f"  Backbone (Branches + Mixer + Stem): {backbone_params} ({backbone_params/total_params:.2%})")
     print(f"  Experts: {expert_params} ({expert_params/total_params:.2%})")

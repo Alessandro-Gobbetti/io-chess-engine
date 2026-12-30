@@ -62,7 +62,7 @@ void EvalContextMoECache::load_weights_into_target(
   if (magic != kMagicWeights || version < kVersionMin || version > kVersionMax)
     throw std::runtime_error("Invalid weights header");
 
-  if (version == 2) {
+  if (version == 3) {
     cfg.branchMid = static_cast<int>(read_u32(in));
     cfg.branchDim = static_cast<int>(read_u32(in));
     cfg.mixerOut = static_cast<int>(read_u32(in));
@@ -72,6 +72,22 @@ void EvalContextMoECache::load_weights_into_target(
     cfg.expertBottleneck = static_cast<int>(read_u32(in));
     cfg.expertHidden = static_cast<int>(read_u32(in));
     cfg.expertHidden2 = static_cast<int>(read_u32(in));
+    const uint32_t gModeCode = read_u32(in);
+    if (gModeCode > 1u)
+      throw std::runtime_error("Invalid globalInjectMode in MOE2 v3 header");
+    cfg.globalInjectMode = (gModeCode == 1u) ? GlobalInjectMode::ExpertHidden
+                                             : GlobalInjectMode::Mixer;
+  } else if (version == 2) {
+    cfg.branchMid = static_cast<int>(read_u32(in));
+    cfg.branchDim = static_cast<int>(read_u32(in));
+    cfg.mixerOut = static_cast<int>(read_u32(in));
+    cfg.nBypass = static_cast<int>(read_u32(in));
+    cfg.nGlobals = static_cast<int>(read_u32(in));
+    cfg.nExperts = static_cast<int>(read_u32(in));
+    cfg.expertBottleneck = static_cast<int>(read_u32(in));
+    cfg.expertHidden = static_cast<int>(read_u32(in));
+    cfg.expertHidden2 = static_cast<int>(read_u32(in));
+    cfg.globalInjectMode = GlobalInjectMode::Mixer;
   } else {
     cfg.branchDim = static_cast<int>(read_u32(in));
     cfg.branchMid = cfg.branchDim;
@@ -82,6 +98,7 @@ void EvalContextMoECache::load_weights_into_target(
     cfg.expertBottleneck = static_cast<int>(read_u32(in));
     cfg.expertHidden = static_cast<int>(read_u32(in));
     cfg.expertHidden2 = 0;
+    cfg.globalInjectMode = GlobalInjectMode::Mixer;
   }
   cfg.expertPoolMode = pool_mode_from_code(static_cast<int>(read_u32(in)));
   const int numBranches = static_cast<int>(read_u32(in));
@@ -125,7 +142,8 @@ void EvalContextMoECache::load_weights_into_target(
 
   cfg.nThreads = 1;
   weights.init_architecture(cfg.branchConvLayers, cfg.branchMid,
-                            cfg.expertBottleneck, cfg.expertHidden2);
+                            cfg.expertBottleneck, cfg.expertHidden2,
+                            cfg.globalInjectMode);
 
   for (int b = 0; b < 12; ++b) {
     auto &br = weights.branches[(size_t)b];
@@ -165,8 +183,13 @@ void EvalContextMoECache::load_weights_into_target(
     }
   }
   read_floats(in, weights.mixerB, (size_t)cfg.mixerOut);
-  read_floats(in, weights.globalW, (size_t)cfg.mixerOut * cfg.nGlobals);
-  read_floats(in, weights.globalB, (size_t)cfg.mixerOut);
+  if (cfg.globalInjectMode == GlobalInjectMode::Mixer) {
+    read_floats(in, weights.globalW, (size_t)cfg.mixerOut * cfg.nGlobals);
+    read_floats(in, weights.globalB, (size_t)cfg.mixerOut);
+  } else {
+    weights.globalW.fill(0.0f);
+    weights.globalB.fill(0.0f);
+  }
   read_floats(in, weights.gateW, (size_t)cfg.nExperts * cfg.nGlobals);
   read_floats(in, weights.gateB, (size_t)cfg.nExperts);
 
@@ -182,6 +205,7 @@ void EvalContextMoECache::load_weights_into_target(
     ex.bConv.fill(0.0f);
     ex.wHT.fill(0.0f);
     ex.bH.fill(0.0f);
+    ex.wGlobal.fill(0.0f);
     ex.wH2.fill(0.0f);
     ex.bH2.fill(0.0f);
     ex.wWdl.fill(0.0f);
@@ -214,6 +238,9 @@ void EvalContextMoECache::load_weights_into_target(
     }
 
     read_floats(in, ex.bH, (size_t)cfg.expertHidden);
+    if (cfg.globalInjectMode == GlobalInjectMode::ExpertHidden) {
+      read_floats(in, ex.wGlobal, (size_t)cfg.expertHidden * cfg.nGlobals);
+    }
     if (cfg.expertHidden2 > 0) {
       read_floats(in, ex.wH2, (size_t)cfg.expertHidden2 * cfg.expertHidden);
       read_floats(in, ex.bH2, (size_t)cfg.expertHidden2);
@@ -371,17 +398,20 @@ inline bool compact_branch_changed_bits(
 template <typename StateT, typename BranchElemT>
 inline void copy_compact_state_fields(StateT &dst, const StateT &src,
                                       const int *active_experts,
-                                      int activeExpertCount, int ebo) {
+                                      int activeExpertCount, int ebo,
+                                      bool globalsInHead) {
   std::memcpy(dst.branchCache.data(), src.branchCache.data(),
               dst.branchCache.size() * sizeof(BranchElemT));
   std::memcpy(dst.mixerLinearAccum.data(), src.mixerLinearAccum.data(),
               dst.mixerLinearAccum.size() * sizeof(float));
   std::memcpy(dst.mixerReluCache.data(), src.mixerReluCache.data(),
               dst.mixerReluCache.size() * sizeof(BranchElemT));
-  std::memcpy(dst.oldGlobalV.data(), src.oldGlobalV.data(),
-              sizeof(float) * NET_GLOBALS);
-  std::memcpy(dst.oldGproj.data(), src.oldGproj.data(),
-              sizeof(float) * NET_MIXER_OUT);
+  if (!globalsInHead) {
+    std::memcpy(dst.oldGlobalV.data(), src.oldGlobalV.data(),
+                sizeof(float) * NET_GLOBALS);
+    std::memcpy(dst.oldGproj.data(), src.oldGproj.data(),
+                sizeof(float) * NET_MIXER_OUT);
+  }
   dst.prevInput = src.prevInput;
   dst.exValid.fill(0);
   const size_t exElems = static_cast<size_t>(ebo) * 64;
@@ -412,7 +442,8 @@ inline StateT *evaluate_compact_slots(
     std::array<std::array<uint32_t, PlySlots>, 2> &slotAges,
     uint32_t &validMask, const CompactFactorizedInput &cur, int stm, int ply,
     uint32_t effectiveRebuildInterval, const int *active_experts,
-    int activeExpertCount, int ebo, std::atomic<uint64_t> &totalRebuilds,
+    int activeExpertCount, int ebo, bool globalsInHead,
+    std::atomic<uint64_t> &totalRebuilds,
     UpdateFn &&updateFn, RebuildFn &&rebuildFn,
     EnsureExpertsFn &&ensureExpertsFn) {
   static_assert(PlySlots <= 32, "PlySlots must fit in uint32_t bitmask");
@@ -490,8 +521,8 @@ inline StateT *evaluate_compact_slots(
          src.prevInput.chebIdx == cur.chebIdx &&
          std::memcmp(src.prevInput.bypassBits + 2, cur.bypassBits + 2,
                      10 * sizeof(uint64_t)) == 0 &&
-         std::memcmp(src.oldGlobalV.data(), cur.global,
-                     sizeof(float) * NET_GLOBALS) == 0);
+         (globalsInHead || std::memcmp(src.oldGlobalV.data(), cur.global,
+                                       sizeof(float) * NET_GLOBALS) == 0));
     if (metaExact) {
       bool expertsReady = true;
       for (int k = 0; k < activeExpertCount; ++k) {
@@ -541,7 +572,8 @@ inline StateT *evaluate_compact_slots(
     std::array<int, 12> dirty{};
     const int dirtyCount = unpackDirtyMask(bestMask, dirty);
     copy_compact_state_fields<StateT, BranchElemT>(dst, src, active_experts,
-                                                   activeExpertCount, ebo);
+                                                   activeExpertCount, ebo,
+                                                   globalsInHead);
     updateFn(dst, dirty.data(), dirtyCount);
     dst.evalsSinceFull = src.evalsSinceFull + 1;
     stmSlotAge[(size_t)dstIdx] = dst.evalsSinceFull;
@@ -580,6 +612,8 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
     const int active_experts[2] = {active_e0, active_e1};
 
     const int stm = (board.sideToMove() == Color::WHITE) ? 1 : 0;
+    const bool globalsInHead =
+        (sharedModel_->weights.globalInjectMode == GlobalInjectMode::ExpertHidden);
 
 #if IO_CHESS_HAS_NEON_FP16
     if (useHybridFP16_ && compactSlotsF16_ && compactScratchF16_) {
@@ -598,7 +632,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
               *compactSlotsF16_, *compactSlotBitsF16_, compactSlotAgeF16_,
               compactValidMaskF16_[(size_t)stm], cur, stm, ply,
               effectiveRebuild, active_experts, activeExpertCount,
-              sharedModel_->weights.ebo, totalRebuilds_,
+              sharedModel_->weights.ebo, globalsInHead, totalRebuilds_,
               [&](MoECompactStateF16F32Acc &dst, const int *dirty, int dc) {
                 update_incremental_f16_f32acc(
                     sharedModel_->weights, sharedModel_->packedWeightsF16, dst,
@@ -626,12 +660,12 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
       if (useDominantExpertOnly) {
         run_active_expert_f16_f32acc(sharedModel_->weights,
                                      sharedModel_->packedWeightsF16, *usedSlot,
-                                     active_e0, wdl);
+                                     active_e0, wdl, cur.global);
       } else {
         run_top2_experts_f16_f32acc(sharedModel_->weights,
                                     sharedModel_->packedWeightsF16, *usedSlot,
                                     active_e0, active_e1, active_w0, active_w1,
-                                    wdl);
+                                    wdl, cur.global);
       }
       return {wdl[0], wdl[1], wdl[2]};
     }
@@ -647,7 +681,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
             compactValidMask_[(size_t)stm],
             cur, stm, ply, static_cast<uint32_t>(rebuildEveryNEvals_),
             active_experts, activeExpertCount, sharedModel_->weights.ebo,
-            totalRebuilds_,
+            globalsInHead, totalRebuilds_,
             [&](MoECompactState &dst, const int *dirty, int dc) {
               update_incremental_compact(
                   sharedModel_->weights, sharedModel_->packedWeights, dst,
@@ -689,7 +723,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
     float wdl[3] = {0.0f, 0.0f, 0.0f};
     if (useDominantExpertOnly) {
       run_active_expert_compact(sharedModel_->weights, *usedSlot, active_e0,
-                                wdl, &sharedModel_->packedWeights
+                                wdl, &sharedModel_->packedWeights, cur.global
 #if IO_CHESS_HAS_AVX2_F16C
                                 ,
                                 f16c
@@ -698,7 +732,7 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
     } else {
       run_top2_experts_compact(sharedModel_->weights, *usedSlot, active_e0,
                                active_e1, active_w0, active_w1, wdl,
-                               &sharedModel_->packedWeights
+                               &sharedModel_->packedWeights, cur.global
 #if IO_CHESS_HAS_AVX2_F16C
                                ,
                                f16c
@@ -755,9 +789,10 @@ WDLConverter::WDL EvalContextMoECache::evaluateWDL(const Board &board,
 
   float wdl[3] = {0.0f, 0.0f, 0.0f};
   if (useDominantExpertOnly) {
-    model.run_active_expert(active_e0, wdl);
+    model.run_active_expert(active_e0, wdl, cur.global);
   } else {
-    model.run_top2_experts(active_e0, active_e1, active_w0, active_w1, wdl);
+    model.run_top2_experts(active_e0, active_e1, active_w0, active_w1, wdl,
+                           cur.global);
   }
 
   prevInput = cur;

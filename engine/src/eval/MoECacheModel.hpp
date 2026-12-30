@@ -3402,9 +3402,9 @@ static inline int expert_bottleneck_flat_inc_dense_simd(
 
 static inline int expert_bottleneck_flat_inc_sparse_simd(
     const float *HOT_RESTRICT deltaRelu, uint64_t dirtyOcMask,
-    const int *dirtySqIdx, int dirtySqCount, const float *HOT_RESTRICT wConv,
+    const int *dirtySqIdx, int dirtySqCount, const float *HOT_RESTRICT wConvT,
     float *HOT_RESTRICT exPreAccum, float *HOT_RESTRICT exPropRelu,
-    uint16_t *HOT_RESTRICT nzIdx, float *HOT_RESTRICT nzVal, int nf, int ebo) {
+    uint16_t *HOT_RESTRICT nzIdx, float *HOT_RESTRICT nzVal, int ebo) {
   int dirtyIcs[64];
   int nDirtyIcs = 0;
   uint64_t m = dirtyOcMask;
@@ -3419,61 +3419,150 @@ static inline int expert_bottleneck_flat_inc_sparse_simd(
   if (nDirtyIcs == 0 || dirtySqCount == 0)
     return 0;
 
-  // Gather sparse dirty squares per dirty channel sequentially for vector dot
-  // products.
-  alignas(64) float gathered[16][64];
+  int nzCount = 0;
+  alignas(64) float dBuf[NET_EXPERT_BOTTLENECK];
+
+  // Column-broadcast across [ebo]: zero gathering, zero repacking, zero hsums.
   for (int k = 0; k < dirtySqCount; ++k) {
     const int sq = dirtySqIdx[k];
-    for (int i = 0; i < nDirtyIcs; ++i) {
-      gathered[k][i] = deltaRelu[(size_t)dirtyIcs[i] * 64 + sq];
-    }
-  }
-
-  int nzCount = 0;
-  for (int bo = 0; bo < ebo; ++bo) {
-    const float *w = &wConv[(size_t)bo * nf];
-    alignas(32) float wPacked[64];
-    for (int i = 0; i < nDirtyIcs; ++i)
-      wPacked[i] = w[dirtyIcs[i]];
-
-    float *pbo = &exPreAccum[(size_t)bo * 64];
-    float *pprop = &exPropRelu[(size_t)bo * 64];
-    for (int k = 0; k < dirtySqCount; ++k) {
-      const int sq = dirtySqIdx[k];
-      const float *g = gathered[k];
-      float delta = 0.0f;
 #if defined(__ARM_NEON) && defined(__aarch64__)
-      float32x4_t acc = vdupq_n_f32(0.0f);
-      int i = 0;
-      for (; i + 4 <= nDirtyIcs; i += 4)
-        acc = vfmaq_f32(acc, vld1q_f32(&g[i]), vld1q_f32(&wPacked[i]));
-      delta = vaddvq_f32(acc);
-      for (; i < nDirtyIcs; ++i)
-        delta += g[i] * wPacked[i];
-#elif defined(__AVX2__)
-      __m256 acc = _mm256_setzero_ps();
-      int i = 0;
-      for (; i + 8 <= nDirtyIcs; i += 8) {
-        acc = avx2_fmadd_ps(_mm256_load_ps(&g[i]), _mm256_load_ps(&wPacked[i]),
-                            acc);
+    if (ebo == 32) {
+      float32x4_t d0 = vdupq_n_f32(0.0f), d1 = vdupq_n_f32(0.0f);
+      float32x4_t d2 = vdupq_n_f32(0.0f), d3 = vdupq_n_f32(0.0f);
+      float32x4_t d4 = vdupq_n_f32(0.0f), d5 = vdupq_n_f32(0.0f);
+      float32x4_t d6 = vdupq_n_f32(0.0f), d7 = vdupq_n_f32(0.0f);
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == 0.0f)
+          continue;
+        const float *w = &wConvT[(size_t)ic * 32];
+        d0 = vfmaq_n_f32(d0, vld1q_f32(w + 0), dv);
+        d1 = vfmaq_n_f32(d1, vld1q_f32(w + 4), dv);
+        d2 = vfmaq_n_f32(d2, vld1q_f32(w + 8), dv);
+        d3 = vfmaq_n_f32(d3, vld1q_f32(w + 12), dv);
+        d4 = vfmaq_n_f32(d4, vld1q_f32(w + 16), dv);
+        d5 = vfmaq_n_f32(d5, vld1q_f32(w + 20), dv);
+        d6 = vfmaq_n_f32(d6, vld1q_f32(w + 24), dv);
+        d7 = vfmaq_n_f32(d7, vld1q_f32(w + 28), dv);
       }
-      delta = avx2_hsum_ps(acc);
-      for (; i < nDirtyIcs; ++i)
-        delta += g[i] * wPacked[i];
+      vst1q_f32(dBuf + 0, d0);
+      vst1q_f32(dBuf + 4, d1);
+      vst1q_f32(dBuf + 8, d2);
+      vst1q_f32(dBuf + 12, d3);
+      vst1q_f32(dBuf + 16, d4);
+      vst1q_f32(dBuf + 20, d5);
+      vst1q_f32(dBuf + 24, d6);
+      vst1q_f32(dBuf + 28, d7);
+    } else if (ebo == 24) {
+      float32x4_t d0 = vdupq_n_f32(0.0f), d1 = vdupq_n_f32(0.0f);
+      float32x4_t d2 = vdupq_n_f32(0.0f), d3 = vdupq_n_f32(0.0f);
+      float32x4_t d4 = vdupq_n_f32(0.0f), d5 = vdupq_n_f32(0.0f);
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == 0.0f)
+          continue;
+        const float *w = &wConvT[(size_t)ic * 24];
+        d0 = vfmaq_n_f32(d0, vld1q_f32(w + 0), dv);
+        d1 = vfmaq_n_f32(d1, vld1q_f32(w + 4), dv);
+        d2 = vfmaq_n_f32(d2, vld1q_f32(w + 8), dv);
+        d3 = vfmaq_n_f32(d3, vld1q_f32(w + 12), dv);
+        d4 = vfmaq_n_f32(d4, vld1q_f32(w + 16), dv);
+        d5 = vfmaq_n_f32(d5, vld1q_f32(w + 20), dv);
+      }
+      vst1q_f32(dBuf + 0, d0);
+      vst1q_f32(dBuf + 4, d1);
+      vst1q_f32(dBuf + 8, d2);
+      vst1q_f32(dBuf + 12, d3);
+      vst1q_f32(dBuf + 16, d4);
+      vst1q_f32(dBuf + 20, d5);
+    } else {
+      std::memset(dBuf, 0, sizeof(float) * (size_t)ebo);
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == 0.0f)
+          continue;
+        const float *w = &wConvT[(size_t)ic * ebo];
+        for (int bo = 0; bo < ebo; bo += 4)
+          vst1q_f32(dBuf + bo, vfmaq_n_f32(vld1q_f32(dBuf + bo), vld1q_f32(w + bo), dv));
+      }
+    }
+#elif defined(__AVX2__)
+    if (ebo == 32) {
+      __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+      __m256 d2 = _mm256_setzero_ps(), d3 = _mm256_setzero_ps();
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == 0.0f)
+          continue;
+        const __m256 vd = _mm256_set1_ps(dv);
+        const float *w = &wConvT[(size_t)ic * 32];
+        d0 = avx2_fmadd_ps(vd, _mm256_loadu_ps(w + 0), d0);
+        d1 = avx2_fmadd_ps(vd, _mm256_loadu_ps(w + 8), d1);
+        d2 = avx2_fmadd_ps(vd, _mm256_loadu_ps(w + 16), d2);
+        d3 = avx2_fmadd_ps(vd, _mm256_loadu_ps(w + 24), d3);
+      }
+      _mm256_store_ps(dBuf + 0, d0);
+      _mm256_store_ps(dBuf + 8, d1);
+      _mm256_store_ps(dBuf + 16, d2);
+      _mm256_store_ps(dBuf + 24, d3);
+    } else if (ebo == 24) {
+      __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+      __m256 d2 = _mm256_setzero_ps();
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == 0.0f)
+          continue;
+        const __m256 vd = _mm256_set1_ps(dv);
+        const float *w = &wConvT[(size_t)ic * 24];
+        d0 = avx2_fmadd_ps(vd, _mm256_loadu_ps(w + 0), d0);
+        d1 = avx2_fmadd_ps(vd, _mm256_loadu_ps(w + 8), d1);
+        d2 = avx2_fmadd_ps(vd, _mm256_loadu_ps(w + 16), d2);
+      }
+      _mm256_store_ps(dBuf + 0, d0);
+      _mm256_store_ps(dBuf + 8, d1);
+      _mm256_store_ps(dBuf + 16, d2);
+    } else {
+      std::memset(dBuf, 0, sizeof(float) * (size_t)ebo);
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == 0.0f)
+          continue;
+        const __m256 vd = _mm256_set1_ps(dv);
+        const float *w = &wConvT[(size_t)ic * ebo];
+        for (int bo = 0; bo < ebo; bo += 8)
+          _mm256_store_ps(dBuf + bo, avx2_fmadd_ps(vd, _mm256_loadu_ps(w + bo), _mm256_load_ps(dBuf + bo)));
+      }
+    }
 #else
-      for (int i = 0; i < nDirtyIcs; ++i)
-        delta += g[i] * wPacked[i];
+    std::memset(dBuf, 0, sizeof(float) * (size_t)ebo);
+    for (int i = 0; i < nDirtyIcs; ++i) {
+      const int ic = dirtyIcs[i];
+      const float dv = deltaRelu[(size_t)ic * 64 + sq];
+      if (dv == 0.0f)
+        continue;
+      const float *w = &wConvT[(size_t)ic * ebo];
+      for (int bo = 0; bo < ebo; ++bo)
+        dBuf[bo] += dv * w[bo];
+    }
 #endif
-      const float new_pre = pbo[sq] + delta;
-      pbo[sq] = new_pre;
+    for (int bo = 0; bo < ebo; ++bo) {
+      const size_t idx = (size_t)bo * 64 + sq;
+      const float new_pre = exPreAccum[idx] + dBuf[bo];
+      exPreAccum[idx] = new_pre;
       const float new_r = std::max(0.0f, new_pre);
-      const float prev_r = pprop[sq];
+      const float prev_r = exPropRelu[idx];
       const float dr = new_r - prev_r;
       const bool emit = (std::abs(dr) > kBottleneckDeadband) ||
                         (new_r == 0.0f && prev_r != 0.0f);
       if (emit) {
-        pprop[sq] = new_r;
-        nzIdx[nzCount] = static_cast<uint16_t>(bo * 64 + sq);
+        exPropRelu[idx] = new_r;
+        nzIdx[nzCount] = static_cast<uint16_t>(idx);
         nzVal[nzCount] = dr;
         ++nzCount;
       }
@@ -3481,6 +3570,17 @@ static inline int expert_bottleneck_flat_inc_sparse_simd(
   }
   return nzCount;
 }
+
+/**
+ * @enum GlobalInjectMode
+ * @brief Controls where the 21 global features are injected.
+ */
+enum class GlobalInjectMode : uint32_t {
+  Mixer = 0,        // Broadcast into 8x8 mixer before ReLU (MOE2 v1/v2)
+  ExpertHidden = 1, // Per-expert FC 21->128 added on-the-fly before ReLU (MOE2 v3)
+};
+
+static constexpr int kDenseDirtySqThreshold = 24;
 
 /**
  * @enum ExpertPoolMode
@@ -3530,6 +3630,7 @@ struct BenchConfig {
   int minParallelActiveExperts = 3;
   int denseDirtySqThreshold = 16;
   ExpertPoolMode expertPoolMode = ExpertPoolMode::Flat;
+  GlobalInjectMode globalInjectMode = GlobalInjectMode::Mixer;
   bool routeSlowGlobals = false;
 
   int branchConvLayers = 3;
@@ -3618,6 +3719,8 @@ struct Expert {
                                     NET_EXPERT_HIDDEN> wHT{}; // [ebo*64][eh]
                                                               // (transposed wH)
   alignas(32) std::array<float, NET_EXPERT_HIDDEN> bH{};      // [eh]
+  alignas(64) std::array<float, (size_t)NET_EXPERT_HIDDEN *
+                                    NET_GLOBALS> wGlobal{}; // [eh][nGlobals] (MOE2 v3)
 
   int eh2 = 0;
   alignas(32) std::array<float, (size_t)kMaxExpertHidden2 *
@@ -3652,6 +3755,7 @@ struct SharedMoEWeights {
   int branchMid = NET_BRANCH_DIM;
   int ebo = NET_EXPERT_BOTTLENECK;
   int eh2 = 0;
+  GlobalInjectMode globalInjectMode = GlobalInjectMode::Mixer;
 
   std::array<Branch, 12> branches{};
 
@@ -3673,10 +3777,12 @@ struct SharedMoEWeights {
 
   void init_architecture(int branchConvLayers, int mid = NET_BRANCH_DIM,
                          int bottleneck = NET_EXPERT_BOTTLENECK,
-                         int hidden2 = 0) {
+                         int hidden2 = 0,
+                         GlobalInjectMode gMode = GlobalInjectMode::Mixer) {
     branchMid = mid;
     ebo = bottleneck;
     eh2 = hidden2;
+    globalInjectMode = gMode;
     auto init_branch = [&](int ic) {
       Branch br;
       br.l0.ic = ic;
@@ -3717,6 +3823,9 @@ struct PackedCompactWeights {
       NET_EXPERTS> exWH2T{}; // [e][eh][eh2]
   alignas(64) std::array<float, (size_t)NET_GLOBALS *
                                     NET_MIXER_OUT> globalWT{}; // [nGlobals][nf]
+  alignas(64) std::array<
+      std::array<float, (size_t)NET_GLOBALS * NET_EXPERT_HIDDEN>,
+      NET_EXPERTS> exWGlobalT{}; // [e][nGlobals][eh] (MOE2 v3)
 
   void build(const SharedMoEWeights &w) {
     constexpr int nf = NET_MIXER_OUT;
@@ -3764,6 +3873,18 @@ struct PackedCompactWeights {
       for (int oc = 0; oc < nf; ++oc) {
         globalWT[(size_t)i * nf + oc] =
             w.globalW[(size_t)oc * NET_GLOBALS + i];
+      }
+    }
+    if (w.globalInjectMode == GlobalInjectMode::ExpertHidden) {
+      for (int e = 0; e < NET_EXPERTS; ++e) {
+        const auto &ex = w.experts[(size_t)e];
+        auto &wGT = exWGlobalT[(size_t)e];
+        for (int i = 0; i < NET_GLOBALS; ++i) {
+          for (int h = 0; h < NET_EXPERT_HIDDEN; ++h) {
+            wGT[(size_t)i * NET_EXPERT_HIDDEN + h] =
+                ex.wGlobal[(size_t)h * NET_GLOBALS + i];
+          }
+        }
       }
     }
   }
@@ -4098,6 +4219,142 @@ static inline void compute_global_projs_simd(const float *HOT_RESTRICT globalB,
 #endif
 }
 
+alignas(64) inline constexpr float kZeroMixerGproj[NET_MIXER_OUT]{};
+
+// Adds per-expert global projection into hiddenAcc[0..NET_EXPERT_HIDDEN-1]
+// on-the-fly without mutating the cached spatial hiddenAcc buffer.
+static inline void add_expert_global_proj_simd(
+    const float *HOT_RESTRICT hacc, const float *HOT_RESTRICT wGlobalT,
+    const float *HOT_RESTRICT g, float *HOT_RESTRICT hOut) {
+  static_assert((NET_EXPERT_HIDDEN % 64) == 0,
+                "NET_EXPERT_HIDDEN must be a multiple of 64");
+#if defined(__ARM_NEON) && defined(__aarch64__)
+  for (int out = 0; out < NET_EXPERT_HIDDEN; out += 64) {
+    float32x4_t a0 = vld1q_f32(&hacc[out + 0]);
+    float32x4_t a1 = vld1q_f32(&hacc[out + 4]);
+    float32x4_t a2 = vld1q_f32(&hacc[out + 8]);
+    float32x4_t a3 = vld1q_f32(&hacc[out + 12]);
+    float32x4_t a4 = vld1q_f32(&hacc[out + 16]);
+    float32x4_t a5 = vld1q_f32(&hacc[out + 20]);
+    float32x4_t a6 = vld1q_f32(&hacc[out + 24]);
+    float32x4_t a7 = vld1q_f32(&hacc[out + 28]);
+    float32x4_t a8 = vld1q_f32(&hacc[out + 32]);
+    float32x4_t a9 = vld1q_f32(&hacc[out + 36]);
+    float32x4_t a10 = vld1q_f32(&hacc[out + 40]);
+    float32x4_t a11 = vld1q_f32(&hacc[out + 44]);
+    float32x4_t a12 = vld1q_f32(&hacc[out + 48]);
+    float32x4_t a13 = vld1q_f32(&hacc[out + 52]);
+    float32x4_t a14 = vld1q_f32(&hacc[out + 56]);
+    float32x4_t a15 = vld1q_f32(&hacc[out + 60]);
+    for (int i = 0; i < NET_GLOBALS; ++i) {
+      const float gv = g[i];
+      if (gv == 0.0f)
+        continue;
+      const float *w = &wGlobalT[(size_t)i * NET_EXPERT_HIDDEN + out];
+      a0 = vfmaq_n_f32(a0, vld1q_f32(w + 0), gv);
+      a1 = vfmaq_n_f32(a1, vld1q_f32(w + 4), gv);
+      a2 = vfmaq_n_f32(a2, vld1q_f32(w + 8), gv);
+      a3 = vfmaq_n_f32(a3, vld1q_f32(w + 12), gv);
+      a4 = vfmaq_n_f32(a4, vld1q_f32(w + 16), gv);
+      a5 = vfmaq_n_f32(a5, vld1q_f32(w + 20), gv);
+      a6 = vfmaq_n_f32(a6, vld1q_f32(w + 24), gv);
+      a7 = vfmaq_n_f32(a7, vld1q_f32(w + 28), gv);
+      a8 = vfmaq_n_f32(a8, vld1q_f32(w + 32), gv);
+      a9 = vfmaq_n_f32(a9, vld1q_f32(w + 36), gv);
+      a10 = vfmaq_n_f32(a10, vld1q_f32(w + 40), gv);
+      a11 = vfmaq_n_f32(a11, vld1q_f32(w + 44), gv);
+      a12 = vfmaq_n_f32(a12, vld1q_f32(w + 48), gv);
+      a13 = vfmaq_n_f32(a13, vld1q_f32(w + 52), gv);
+      a14 = vfmaq_n_f32(a14, vld1q_f32(w + 56), gv);
+      a15 = vfmaq_n_f32(a15, vld1q_f32(w + 60), gv);
+    }
+    vst1q_f32(&hOut[out + 0], a0);
+    vst1q_f32(&hOut[out + 4], a1);
+    vst1q_f32(&hOut[out + 8], a2);
+    vst1q_f32(&hOut[out + 12], a3);
+    vst1q_f32(&hOut[out + 16], a4);
+    vst1q_f32(&hOut[out + 20], a5);
+    vst1q_f32(&hOut[out + 24], a6);
+    vst1q_f32(&hOut[out + 28], a7);
+    vst1q_f32(&hOut[out + 32], a8);
+    vst1q_f32(&hOut[out + 36], a9);
+    vst1q_f32(&hOut[out + 40], a10);
+    vst1q_f32(&hOut[out + 44], a11);
+    vst1q_f32(&hOut[out + 48], a12);
+    vst1q_f32(&hOut[out + 52], a13);
+    vst1q_f32(&hOut[out + 56], a14);
+    vst1q_f32(&hOut[out + 60], a15);
+  }
+#elif defined(__AVX2__)
+  for (int out = 0; out < NET_EXPERT_HIDDEN; out += 64) {
+    __m256 a0 = _mm256_load_ps(&hacc[out + 0]);
+    __m256 a1 = _mm256_load_ps(&hacc[out + 8]);
+    __m256 a2 = _mm256_load_ps(&hacc[out + 16]);
+    __m256 a3 = _mm256_load_ps(&hacc[out + 24]);
+    __m256 a4 = _mm256_load_ps(&hacc[out + 32]);
+    __m256 a5 = _mm256_load_ps(&hacc[out + 40]);
+    __m256 a6 = _mm256_load_ps(&hacc[out + 48]);
+    __m256 a7 = _mm256_load_ps(&hacc[out + 56]);
+    for (int i = 0; i < NET_GLOBALS; ++i) {
+      const float gv = g[i];
+      if (gv == 0.0f)
+        continue;
+      const __m256 vg = _mm256_set1_ps(gv);
+      const float *w = &wGlobalT[(size_t)i * NET_EXPERT_HIDDEN + out];
+      a0 = avx2_fmadd_ps(_mm256_load_ps(w + 0), vg, a0);
+      a1 = avx2_fmadd_ps(_mm256_load_ps(w + 8), vg, a1);
+      a2 = avx2_fmadd_ps(_mm256_load_ps(w + 16), vg, a2);
+      a3 = avx2_fmadd_ps(_mm256_load_ps(w + 24), vg, a3);
+      a4 = avx2_fmadd_ps(_mm256_load_ps(w + 32), vg, a4);
+      a5 = avx2_fmadd_ps(_mm256_load_ps(w + 40), vg, a5);
+      a6 = avx2_fmadd_ps(_mm256_load_ps(w + 48), vg, a6);
+      a7 = avx2_fmadd_ps(_mm256_load_ps(w + 56), vg, a7);
+    }
+    _mm256_store_ps(&hOut[out + 0], a0);
+    _mm256_store_ps(&hOut[out + 8], a1);
+    _mm256_store_ps(&hOut[out + 16], a2);
+    _mm256_store_ps(&hOut[out + 24], a3);
+    _mm256_store_ps(&hOut[out + 32], a4);
+    _mm256_store_ps(&hOut[out + 40], a5);
+    _mm256_store_ps(&hOut[out + 48], a6);
+    _mm256_store_ps(&hOut[out + 56], a7);
+  }
+#elif defined(__wasm_simd128__)
+  for (int out = 0; out < NET_EXPERT_HIDDEN; out += 16) {
+    v128_t a0 = wasm_v128_load(&hacc[out + 0]);
+    v128_t a1 = wasm_v128_load(&hacc[out + 4]);
+    v128_t a2 = wasm_v128_load(&hacc[out + 8]);
+    v128_t a3 = wasm_v128_load(&hacc[out + 12]);
+    for (int i = 0; i < NET_GLOBALS; ++i) {
+      const float gv = g[i];
+      if (gv == 0.0f)
+        continue;
+      const v128_t vg = wasm_f32x4_splat(gv);
+      const float *w = &wGlobalT[(size_t)i * NET_EXPERT_HIDDEN + out];
+      a0 = wasm_f32x4_add(a0, wasm_f32x4_mul(wasm_v128_load(w + 0), vg));
+      a1 = wasm_f32x4_add(a1, wasm_f32x4_mul(wasm_v128_load(w + 4), vg));
+      a2 = wasm_f32x4_add(a2, wasm_f32x4_mul(wasm_v128_load(w + 8), vg));
+      a3 = wasm_f32x4_add(a3, wasm_f32x4_mul(wasm_v128_load(w + 12), vg));
+    }
+    wasm_v128_store(&hOut[out + 0], a0);
+    wasm_v128_store(&hOut[out + 4], a1);
+    wasm_v128_store(&hOut[out + 8], a2);
+    wasm_v128_store(&hOut[out + 12], a3);
+  }
+#else
+  std::memcpy(hOut, hacc, sizeof(float) * NET_EXPERT_HIDDEN);
+  for (int i = 0; i < NET_GLOBALS; ++i) {
+    const float gv = g[i];
+    if (gv == 0.0f)
+      continue;
+    const float *w = &wGlobalT[(size_t)i * NET_EXPERT_HIDDEN];
+    FORCE_VECTORIZE
+    for (int h = 0; h < NET_EXPERT_HIDDEN; ++h)
+      hOut[h] += w[h] * gv;
+  }
+#endif
+}
+
 static inline void
 rebuild_compact_expert(const SharedMoEWeights &shared,
                        const PackedCompactWeights &packed, MoECompactState &st,
@@ -4227,13 +4484,18 @@ full_rebuild_compact(const SharedMoEWeights &shared,
     }
   }
 
-  compute_global_projs_simd(shared.globalB.data(), packed.globalWT.data(),
-                            inp.global, st.oldGproj.data());
-  std::memcpy(st.oldGlobalV.data(), inp.global, sizeof(float) * NET_GLOBALS);
+  const bool globalsInHead =
+      (shared.globalInjectMode == GlobalInjectMode::ExpertHidden);
+  if (!globalsInHead) {
+    compute_global_projs_simd(shared.globalB.data(), packed.globalWT.data(),
+                              inp.global, st.oldGproj.data());
+    std::memcpy(st.oldGlobalV.data(), inp.global, sizeof(float) * NET_GLOBALS);
+  }
 
-  mixer_full_accum_relu_simd(shared.mixerB.data(), st.oldGproj.data(), planes,
-                             wRows, numPlanes, nf, st.mixerLinearAccum.data(),
-                             st.mixerReluCache.data());
+  mixer_full_accum_relu_simd(
+      shared.mixerB.data(), globalsInHead ? kZeroMixerGproj : st.oldGproj.data(),
+      planes, wRows, numPlanes, nf, st.mixerLinearAccum.data(),
+      st.mixerReluCache.data());
 
   st.exValid.fill(0);
   for (int i = 0; i < active_count; ++i) {
@@ -4278,13 +4540,15 @@ static inline void update_incremental_compact(
 
   // Instant exact-state short-circuit (e.g., transpositions to identical
   // features).
+  const bool globalsInHead =
+      (shared.globalInjectMode == GlobalInjectMode::ExpertHidden);
   if (dirty_count == 0 && cur.usKingSq == st.prevInput.usKingSq &&
       cur.themKingSq == st.prevInput.themKingSq &&
       cur.chebIdx == st.prevInput.chebIdx &&
       std::memcmp(cur.bypassBits, st.prevInput.bypassBits,
                   sizeof(cur.bypassBits)) == 0 &&
-      std::memcmp(cur.global, st.oldGlobalV.data(),
-                  sizeof(float) * NET_GLOBALS) == 0) {
+      (globalsInHead || std::memcmp(cur.global, st.oldGlobalV.data(),
+                                    sizeof(float) * NET_GLOBALS) == 0)) {
     st.prevInput = cur;
     for (int i = 0; i < active_count; ++i) {
       const int e = active_experts[i];
@@ -4475,42 +4739,71 @@ static inline void update_incremental_compact(
                                  planeQuadMasks, numActivePlanes, nf);
   }
 
-  // C) Global deltas -> per-channel gproj check + vectorized mixer ReLU delta
-  const bool rawGlobalsMatch = (std::memcmp(cur.global, st.oldGlobalV.data(),
-                                            sizeof(float) * NET_GLOBALS) == 0);
-  if (!rawGlobalsMatch) {
-    compute_global_projs_simd(shared.globalB.data(), packed.globalWT.data(),
-                              cur.global, sc.newGproj.data());
-  }
-
+  // C) Global deltas (mixer mode) or pure-spatial mixer ReLU delta (head mode)
   uint64_t dirty_oc_mask = 0ULL;
   uint64_t delta_sq_mask = 0ULL;
-  const uint8_t dirtyQuadMask = quad_mask_from_u64(dirty_sq_mask);
-  for (int oc = 0; oc < nf; ++oc) {
-    const bool gChanged =
-        !rawGlobalsMatch &&
-        (std::abs(sc.newGproj[(size_t)oc] - st.oldGproj[(size_t)oc]) >
-         kGlobalProjDeadband);
-    if (!gChanged && dirty_sq_mask == 0ULL) {
-      continue;
+  if (globalsInHead) {
+    if (dirty_sq_mask == 0ULL) {
+      st.prevInput = cur;
+      for (int i = 0; i < active_count; ++i) {
+        const int e = active_experts[i];
+        if (!st.exValid[(size_t)e]) {
+          rebuild_compact_expert(shared, packed, st, sc, e
+#if IO_CHESS_HAS_AVX2_F16C
+                                 ,
+                                 f16c
+#endif
+          );
+        }
+      }
+      return;
     }
-    const float gb =
-        gChanged ? sc.newGproj[(size_t)oc] : st.oldGproj[(size_t)oc];
-    if (gChanged) {
-      st.oldGproj[(size_t)oc] = gb;
+    const uint8_t dirtyQuadMask = quad_mask_from_u64(dirty_sq_mask);
+    for (int oc = 0; oc < nf; ++oc) {
+      const uint64_t chDeltaSq = mixer_relu_dense_channel_simd(
+          &st.mixerLinearAccum[(size_t)oc * 64], 0.0f,
+          &st.mixerReluCache[(size_t)oc * 64], &sc.deltaRelu[(size_t)oc * 64],
+          dirtyQuadMask);
+      if (chDeltaSq != 0ULL) {
+        dirty_oc_mask |= (1ULL << oc);
+        delta_sq_mask |= chDeltaSq;
+      }
     }
-    const uint64_t chDeltaSq = mixer_relu_dense_channel_simd(
-        &st.mixerLinearAccum[(size_t)oc * 64], gb,
-        &st.mixerReluCache[(size_t)oc * 64], &sc.deltaRelu[(size_t)oc * 64],
-        gChanged ? uint8_t{0xFu} : dirtyQuadMask);
-    if (chDeltaSq != 0ULL) {
-      dirty_oc_mask |= (1ULL << oc);
-      delta_sq_mask |= chDeltaSq;
+  } else {
+    const bool rawGlobalsMatch = (std::memcmp(cur.global, st.oldGlobalV.data(),
+                                              sizeof(float) * NET_GLOBALS) == 0);
+    if (!rawGlobalsMatch) {
+      compute_global_projs_simd(shared.globalB.data(), packed.globalWT.data(),
+                                cur.global, sc.newGproj.data());
     }
-  }
 
-  if (!rawGlobalsMatch) {
-    std::memcpy(st.oldGlobalV.data(), cur.global, sizeof(float) * NET_GLOBALS);
+    const uint8_t dirtyQuadMask = quad_mask_from_u64(dirty_sq_mask);
+    for (int oc = 0; oc < nf; ++oc) {
+      const bool gChanged =
+          !rawGlobalsMatch &&
+          (std::abs(sc.newGproj[(size_t)oc] - st.oldGproj[(size_t)oc]) >
+           kGlobalProjDeadband);
+      if (!gChanged && dirty_sq_mask == 0ULL) {
+        continue;
+      }
+      const float gb =
+          gChanged ? sc.newGproj[(size_t)oc] : st.oldGproj[(size_t)oc];
+      if (gChanged) {
+        st.oldGproj[(size_t)oc] = gb;
+      }
+      const uint64_t chDeltaSq = mixer_relu_dense_channel_simd(
+          &st.mixerLinearAccum[(size_t)oc * 64], gb,
+          &st.mixerReluCache[(size_t)oc * 64], &sc.deltaRelu[(size_t)oc * 64],
+          gChanged ? uint8_t{0xFu} : dirtyQuadMask);
+      if (chDeltaSq != 0ULL) {
+        dirty_oc_mask |= (1ULL << oc);
+        delta_sq_mask |= chDeltaSq;
+      }
+    }
+
+    if (!rawGlobalsMatch) {
+      std::memcpy(st.oldGlobalV.data(), cur.global, sizeof(float) * NET_GLOBALS);
+    }
   }
   st.prevInput = cur;
 
@@ -4534,8 +4827,8 @@ static inline void update_incremental_compact(
 #else
   const int dirtySqCount = chess::Bitboard(delta_sq_mask).count();
 #endif
-  const bool dense_dirty = (dirtySqCount >= 16);
-  int dirtySqIdx[16];
+  const bool dense_dirty = (dirtySqCount >= kDenseDirtySqThreshold);
+  int dirtySqIdx[32];
   if (!dense_dirty) {
     uint64_t work = delta_sq_mask;
     int idxCount = 0;
@@ -4573,9 +4866,9 @@ static inline void update_incremental_compact(
     } else {
       nzCount = expert_bottleneck_flat_inc_sparse_simd(
           sc.deltaRelu.data(), dirty_oc_mask, dirtySqIdx, dirtySqCount,
-          ex.wConv.data(), st.exPreAccum[(size_t)e].data(),
+          packed.exWConvT[(size_t)e].data(), st.exPreAccum[(size_t)e].data(),
           st.exPropRelu[(size_t)e].data(), sc.nzIdx.data(), sc.nzVal.data(),
-          NET_MIXER_OUT, shared.ebo);
+          shared.ebo);
     }
     if (nzCount > 0) {
 #if IO_CHESS_HAS_AVX2_F16C
@@ -4599,21 +4892,39 @@ static inline void update_incremental_compact(
 static inline void run_active_expert_compact(const SharedMoEWeights &shared,
                                              const MoECompactState &st, int e,
                                              float out_wdl[3],
-                                             const PackedCompactWeights *packed = nullptr
+                                             const PackedCompactWeights *packed = nullptr,
+                                             const float *curGlobal = nullptr
 #if IO_CHESS_HAS_AVX2_F16C
                                              ,
                                              const PackedWeightsF16C *f16c = nullptr
 #endif
 ) {
   const auto &ex = shared.experts[(size_t)e];
+  const float *hIn = st.hiddenAcc[(size_t)e].data();
+  alignas(64) float hWithGlobal[NET_EXPERT_HIDDEN];
+  if (shared.globalInjectMode == GlobalInjectMode::ExpertHidden) {
+    if (packed) {
+      add_expert_global_proj_simd(hIn, packed->exWGlobalT[(size_t)e].data(),
+                                  curGlobal, hWithGlobal);
+    } else {
+      for (int h = 0; h < NET_EXPERT_HIDDEN; ++h) {
+        float s = hIn[h];
+        const float *w = &ex.wGlobal[(size_t)h * NET_GLOBALS];
+        for (int i = 0; i < NET_GLOBALS; ++i)
+          s += w[i] * curGlobal[i];
+        hWithGlobal[h] = s;
+      }
+    }
+    hIn = hWithGlobal;
+  }
   const float *wH2T = packed ? packed->exWH2T[(size_t)e].data() : nullptr;
 #if IO_CHESS_HAS_AVX2_F16C
   const uint16_t *wH2T_f16 = f16c ? f16c->exWH2T[(size_t)e].data() : nullptr;
-  run_expert_head_simd(st.hiddenAcc[(size_t)e].data(), ex.wWdl.data(),
+  run_expert_head_simd(hIn, ex.wWdl.data(),
                        ex.bWdl.data(), NET_EXPERT_HIDDEN, out_wdl,
                        ex.wH2.data(), ex.bH2.data(), ex.eh2, wH2T, wH2T_f16);
 #else
-  run_expert_head_simd(st.hiddenAcc[(size_t)e].data(), ex.wWdl.data(),
+  run_expert_head_simd(hIn, ex.wWdl.data(),
                        ex.bWdl.data(), NET_EXPERT_HIDDEN, out_wdl,
                        ex.wH2.data(), ex.bH2.data(), ex.eh2, wH2T);
 #endif
@@ -4623,7 +4934,8 @@ static inline void run_top2_experts_compact(const SharedMoEWeights &shared,
                                             const MoECompactState &st, int e0,
                                             int e1, float w0, float w1,
                                             float out_wdl[3],
-                                            const PackedCompactWeights *packed = nullptr
+                                            const PackedCompactWeights *packed = nullptr,
+                                            const float *curGlobal = nullptr
 #if IO_CHESS_HAS_AVX2_F16C
                                             ,
                                             const PackedWeightsF16C *f16c = nullptr
@@ -4631,11 +4943,11 @@ static inline void run_top2_experts_compact(const SharedMoEWeights &shared,
 ) {
   float wdl0[3], wdl1[3];
 #if IO_CHESS_HAS_AVX2_F16C
-  run_active_expert_compact(shared, st, e0, wdl0, packed, f16c);
-  run_active_expert_compact(shared, st, e1, wdl1, packed, f16c);
+  run_active_expert_compact(shared, st, e0, wdl0, packed, curGlobal, f16c);
+  run_active_expert_compact(shared, st, e1, wdl1, packed, curGlobal, f16c);
 #else
-  run_active_expert_compact(shared, st, e0, wdl0, packed);
-  run_active_expert_compact(shared, st, e1, wdl1, packed);
+  run_active_expert_compact(shared, st, e0, wdl0, packed, curGlobal);
+  run_active_expert_compact(shared, st, e1, wdl1, packed, curGlobal);
 #endif
   for (int o = 0; o < 3; ++o)
     out_wdl[o] = w0 * wdl0[o] + w1 * wdl1[o];
@@ -4710,6 +5022,9 @@ struct PackedWeightsF16 {
                                            // king fallback
   alignas(64) std::array<float, (size_t)NET_GLOBALS *
                                     NET_MIXER_OUT> globalWT{}; // [nGlobals][nf]
+  alignas(64) std::array<
+      std::array<float, (size_t)NET_GLOBALS * NET_EXPERT_HIDDEN>,
+      NET_EXPERTS> exWGlobalT{}; // [e][nGlobals][eh] (MOE2 v3)
 
   struct ExpertF16 {
     alignas(64) std::array<float16_t, (size_t)nf * ebo> wConvT{};
@@ -4787,6 +5102,7 @@ struct PackedWeightsF16 {
       }
     }
     globalWT = packed.globalWT;
+    exWGlobalT = packed.exWGlobalT;
   }
 };
 
@@ -5672,9 +5988,9 @@ static inline int expert_bottleneck_flat_inc_dense_f16_to_f32_simd(
 static inline int expert_bottleneck_flat_inc_sparse_f16_to_f32_simd(
     const float16_t *HOT_RESTRICT deltaRelu, uint64_t dirtyOcMask,
     const int *dirtySqIdx, int dirtySqCount,
-    const float16_t *HOT_RESTRICT wConv, float *HOT_RESTRICT exPreAccum,
+    const float16_t *HOT_RESTRICT wConvT, float *HOT_RESTRICT exPreAccum,
     float16_t *HOT_RESTRICT exPropRelu, uint16_t *HOT_RESTRICT nzIdx,
-    float16_t *HOT_RESTRICT nzVal, int nf, int ebo) {
+    float16_t *HOT_RESTRICT nzVal, int ebo) {
   int dirtyIcs[64];
   int nDirtyIcs = 0;
   uint64_t m = dirtyOcMask;
@@ -5685,55 +6001,75 @@ static inline int expert_bottleneck_flat_inc_sparse_f16_to_f32_simd(
   if (nDirtyIcs == 0 || dirtySqCount == 0)
     return 0;
 
-  alignas(64) float16_t gathered[16][64];
-  for (int k = 0; k < dirtySqCount; ++k) {
-    const int sq = dirtySqIdx[k];
-    for (int i = 0; i < nDirtyIcs; ++i) {
-      gathered[k][i] = deltaRelu[(size_t)dirtyIcs[i] * 64 + sq];
-    }
-  }
-
   const float16_t kZero16 = static_cast<float16_t>(0.0f);
   const float16_t kPosDb = static_cast<float16_t>(kBottleneckDeadband);
   const float16_t kNegDb = static_cast<float16_t>(-kBottleneckDeadband);
+  const float16x8_t vzero16 = vdupq_n_f16(kZero16);
+  alignas(16) float16_t dBuf[NET_EXPERT_BOTTLENECK];
   int nzCount = 0;
-  for (int bo = 0; bo < ebo; ++bo) {
-    const float16_t *w = &wConv[(size_t)bo * nf];
-    float16_t wPacked[64];
-    for (int i = 0; i < nDirtyIcs; ++i)
-      wPacked[i] = w[dirtyIcs[i]];
 
-    float *pbo = &exPreAccum[(size_t)bo * 64];
-    float16_t *pprop = &exPropRelu[(size_t)bo * 64];
-    for (int k = 0; k < dirtySqCount; ++k) {
-      const int sq = dirtySqIdx[k];
-      const float16_t *g = gathered[k];
-      float delta = 0.0f;
-      int i = 0;
-      if (nDirtyIcs >= 8) {
-        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
-        for (; i + 8 <= nDirtyIcs; i += 8) {
-          const float16x8_t gv = vld1q_f16(&g[i]);
-          const float16x8_t wv = vld1q_f16(&wPacked[i]);
-          a0 = vfmaq_f32(a0, vcvt_f32_f16(vget_low_f16(gv)),
-                         vcvt_f32_f16(vget_low_f16(wv)));
-          a1 = vfmaq_f32(a1, vcvt_f32_f16(vget_high_f16(gv)),
-                         vcvt_f32_f16(vget_high_f16(wv)));
-        }
-        delta = vaddvq_f32(vaddq_f32(a0, a1));
+  // Column-broadcast across [ebo]: zero gathering, zero repacking, zero hsums,
+  // and skips channels whose delta is zero on this specific square.
+  for (int k = 0; k < dirtySqCount; ++k) {
+    const int sq = dirtySqIdx[k];
+    if (ebo == 32) {
+      float16x8_t d0 = vzero16, d1 = vzero16, d2 = vzero16, d3 = vzero16;
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float16_t dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == kZero16)
+          continue;
+        const float16_t *w = &wConvT[(size_t)ic * 32];
+        d0 = vfmaq_n_f16(d0, vld1q_f16(w + 0), dv);
+        d1 = vfmaq_n_f16(d1, vld1q_f16(w + 8), dv);
+        d2 = vfmaq_n_f16(d2, vld1q_f16(w + 16), dv);
+        d3 = vfmaq_n_f16(d3, vld1q_f16(w + 24), dv);
       }
-      for (; i < nDirtyIcs; ++i)
-        delta += static_cast<float>(g[i]) * static_cast<float>(wPacked[i]);
+      vst1q_f16(dBuf + 0, d0);
+      vst1q_f16(dBuf + 8, d1);
+      vst1q_f16(dBuf + 16, d2);
+      vst1q_f16(dBuf + 24, d3);
+    } else if (ebo == 24) {
+      float16x8_t d0 = vzero16, d1 = vzero16, d2 = vzero16;
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float16_t dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == kZero16)
+          continue;
+        const float16_t *w = &wConvT[(size_t)ic * 24];
+        d0 = vfmaq_n_f16(d0, vld1q_f16(w + 0), dv);
+        d1 = vfmaq_n_f16(d1, vld1q_f16(w + 8), dv);
+        d2 = vfmaq_n_f16(d2, vld1q_f16(w + 16), dv);
+      }
+      vst1q_f16(dBuf + 0, d0);
+      vst1q_f16(dBuf + 8, d1);
+      vst1q_f16(dBuf + 16, d2);
+    } else {
+      for (int bo = 0; bo < ebo; bo += 8)
+        vst1q_f16(dBuf + bo, vzero16);
+      for (int i = 0; i < nDirtyIcs; ++i) {
+        const int ic = dirtyIcs[i];
+        const float16_t dv = deltaRelu[(size_t)ic * 64 + sq];
+        if (dv == kZero16)
+          continue;
+        const float16_t *w = &wConvT[(size_t)ic * ebo];
+        for (int bo = 0; bo < ebo; bo += 8)
+          vst1q_f16(dBuf + bo,
+                    vfmaq_n_f16(vld1q_f16(dBuf + bo), vld1q_f16(w + bo), dv));
+      }
+    }
 
-      const float new_pre = pbo[sq] + delta;
-      pbo[sq] = new_pre;
+    for (int bo = 0; bo < ebo; ++bo) {
+      const size_t idx = (size_t)bo * 64 + sq;
+      const float new_pre = exPreAccum[idx] + static_cast<float>(dBuf[bo]);
+      exPreAccum[idx] = new_pre;
       const float16_t new_r = static_cast<float16_t>(std::max(0.0f, new_pre));
-      const float16_t prev_r = pprop[sq];
+      const float16_t prev_r = exPropRelu[idx];
       const float16_t dr = new_r - prev_r;
       if ((dr > kPosDb) || (dr < kNegDb) ||
           (new_r == kZero16 && prev_r != kZero16)) {
-        pprop[sq] = new_r;
-        nzIdx[nzCount] = static_cast<uint16_t>(bo * 64 + sq);
+        exPropRelu[idx] = new_r;
+        nzIdx[nzCount] = static_cast<uint16_t>(idx);
         nzVal[nzCount] = dr;
         ++nzCount;
       }
@@ -5953,13 +6289,18 @@ static inline void full_rebuild_f16_f32acc(
     }
   }
 
-  compute_global_projs_simd(shared.globalB.data(), pw.globalWT.data(),
-                            inp.global, st.oldGproj.data());
-  std::memcpy(st.oldGlobalV.data(), inp.global, sizeof(float) * NET_GLOBALS);
+  const bool globalsInHead =
+      (shared.globalInjectMode == GlobalInjectMode::ExpertHidden);
+  if (!globalsInHead) {
+    compute_global_projs_simd(shared.globalB.data(), pw.globalWT.data(),
+                              inp.global, st.oldGproj.data());
+    std::memcpy(st.oldGlobalV.data(), inp.global, sizeof(float) * NET_GLOBALS);
+  }
 
   mixer_full_accum_relu_f16_to_f32_simd(
-      shared.mixerB.data(), st.oldGproj.data(), planes, wRows, numPlanes, nf,
-      st.mixerLinearAccum.data(), st.mixerReluCache.data());
+      shared.mixerB.data(), globalsInHead ? kZeroMixerGproj : st.oldGproj.data(),
+      planes, wRows, numPlanes, nf, st.mixerLinearAccum.data(),
+      st.mixerReluCache.data());
 
   st.exValid.fill(0);
   for (int i = 0; i < active_count; ++i)
@@ -5986,13 +6327,15 @@ static inline void update_incremental_f16_f32acc(
     return;
   }
 
+  const bool globalsInHead =
+      (shared.globalInjectMode == GlobalInjectMode::ExpertHidden);
   if (dirty_count == 0 && cur.usKingSq == st.prevInput.usKingSq &&
       cur.themKingSq == st.prevInput.themKingSq &&
       cur.chebIdx == st.prevInput.chebIdx &&
       std::memcmp(cur.bypassBits, st.prevInput.bypassBits,
                   sizeof(cur.bypassBits)) == 0 &&
-      std::memcmp(cur.global, st.oldGlobalV.data(),
-                  sizeof(float) * NET_GLOBALS) == 0) {
+      (globalsInHead || std::memcmp(cur.global, st.oldGlobalV.data(),
+                                    sizeof(float) * NET_GLOBALS) == 0)) {
     st.prevInput = cur;
     for (int i = 0; i < active_count; ++i) {
       const int e = active_experts[i];
@@ -6120,46 +6463,73 @@ static inline void update_incremental_f16_f32acc(
                                             numActivePlanes, nf);
   }
 
-  const bool rawGlobalsMatch = (std::memcmp(cur.global, st.oldGlobalV.data(),
-                                            sizeof(float) * NET_GLOBALS) == 0);
-  if (!rawGlobalsMatch) {
-    compute_global_projs_simd(shared.globalB.data(), pw.globalWT.data(),
-                              cur.global, sc.newGproj.data());
-  }
-
   uint64_t dirty_oc_mask = 0ULL;
   uint64_t delta_sq_mask = 0ULL;
   uint64_t halfDirtyOc[2]{};
-  for (int oc = 0; oc < nf; ++oc) {
-    const bool gChanged =
-        !rawGlobalsMatch &&
-        (std::abs(sc.newGproj[(size_t)oc] - st.oldGproj[(size_t)oc]) >
-         kGlobalProjDeadband);
-    if (!gChanged && dirty_quad_mask == 0) {
-      continue;
+  if (globalsInHead) {
+    if (dirty_quad_mask == 0) {
+      st.prevInput = cur;
+      for (int i = 0; i < active_count; ++i) {
+        const int e = active_experts[i];
+        if (!st.exValid[(size_t)e])
+          rebuild_compact_expert_f16_f32acc(shared, pw, st, sc, e);
+      }
+      return;
     }
-    const float gb =
-        gChanged ? sc.newGproj[(size_t)oc] : st.oldGproj[(size_t)oc];
-    if (gChanged) {
-      st.oldGproj[(size_t)oc] = gb;
+    for (int oc = 0; oc < nf; ++oc) {
+      const uint64_t chDeltaSq = mixer_relu_dense_channel_f16_from_f32_simd(
+          &st.mixerLinearAccum[(size_t)oc * 64], 0.0f,
+          &st.mixerReluCache[(size_t)oc * 64], &sc.deltaRelu[(size_t)oc * 64],
+          dirty_quad_mask);
+      if (chDeltaSq != 0ULL) {
+        const uint64_t ocBit = (1ULL << oc);
+        dirty_oc_mask |= ocBit;
+        delta_sq_mask |= chDeltaSq;
+        if (chDeltaSq & 0xFFFFFFFFULL)
+          halfDirtyOc[0] |= ocBit;
+        if (chDeltaSq >> 32)
+          halfDirtyOc[1] |= ocBit;
+      }
     }
-    const uint64_t chDeltaSq = mixer_relu_dense_channel_f16_from_f32_simd(
-        &st.mixerLinearAccum[(size_t)oc * 64], gb,
-        &st.mixerReluCache[(size_t)oc * 64], &sc.deltaRelu[(size_t)oc * 64],
-        gChanged ? uint8_t{0xFu} : dirty_quad_mask);
-    if (chDeltaSq != 0ULL) {
-      const uint64_t ocBit = (1ULL << oc);
-      dirty_oc_mask |= ocBit;
-      delta_sq_mask |= chDeltaSq;
-      if (chDeltaSq & 0xFFFFFFFFULL)
-        halfDirtyOc[0] |= ocBit;
-      if (chDeltaSq >> 32)
-        halfDirtyOc[1] |= ocBit;
+  } else {
+    const bool rawGlobalsMatch = (std::memcmp(cur.global, st.oldGlobalV.data(),
+                                              sizeof(float) * NET_GLOBALS) == 0);
+    if (!rawGlobalsMatch) {
+      compute_global_projs_simd(shared.globalB.data(), pw.globalWT.data(),
+                                cur.global, sc.newGproj.data());
     }
-  }
 
-  if (!rawGlobalsMatch) {
-    std::memcpy(st.oldGlobalV.data(), cur.global, sizeof(float) * NET_GLOBALS);
+    for (int oc = 0; oc < nf; ++oc) {
+      const bool gChanged =
+          !rawGlobalsMatch &&
+          (std::abs(sc.newGproj[(size_t)oc] - st.oldGproj[(size_t)oc]) >
+           kGlobalProjDeadband);
+      if (!gChanged && dirty_quad_mask == 0) {
+        continue;
+      }
+      const float gb =
+          gChanged ? sc.newGproj[(size_t)oc] : st.oldGproj[(size_t)oc];
+      if (gChanged) {
+        st.oldGproj[(size_t)oc] = gb;
+      }
+      const uint64_t chDeltaSq = mixer_relu_dense_channel_f16_from_f32_simd(
+          &st.mixerLinearAccum[(size_t)oc * 64], gb,
+          &st.mixerReluCache[(size_t)oc * 64], &sc.deltaRelu[(size_t)oc * 64],
+          gChanged ? uint8_t{0xFu} : dirty_quad_mask);
+      if (chDeltaSq != 0ULL) {
+        const uint64_t ocBit = (1ULL << oc);
+        dirty_oc_mask |= ocBit;
+        delta_sq_mask |= chDeltaSq;
+        if (chDeltaSq & 0xFFFFFFFFULL)
+          halfDirtyOc[0] |= ocBit;
+        if (chDeltaSq >> 32)
+          halfDirtyOc[1] |= ocBit;
+      }
+    }
+
+    if (!rawGlobalsMatch) {
+      std::memcpy(st.oldGlobalV.data(), cur.global, sizeof(float) * NET_GLOBALS);
+    }
   }
   st.prevInput = cur;
 
@@ -6173,8 +6543,8 @@ static inline void update_incremental_f16_f32acc(
   }
 
   const int dirtySqCount = __builtin_popcountll(delta_sq_mask);
-  const bool dense_dirty = (dirtySqCount >= 16);
-  int dirtySqIdx[16];
+  const bool dense_dirty = (dirtySqCount >= kDenseDirtySqThreshold);
+  int dirtySqIdx[32];
   if (!dense_dirty) {
     uint64_t work = delta_sq_mask;
     int idxCount = 0;
@@ -6202,9 +6572,9 @@ static inline void update_incremental_f16_f32acc(
     } else {
       nzCount = expert_bottleneck_flat_inc_sparse_f16_to_f32_simd(
           sc.deltaRelu.data(), dirty_oc_mask, dirtySqIdx, dirtySqCount,
-          ex.wConv.data(), st.exPreAccum[(size_t)e].data(),
+          ex.wConvT.data(), st.exPreAccum[(size_t)e].data(),
           st.exPropRelu[(size_t)e].data(), sc.nzIdx.data(), sc.nzVal.data(),
-          NET_MIXER_OUT, shared.ebo);
+          shared.ebo);
     }
     if (nzCount > 0) {
       expert_hidden_accum_from_nz_fhm_simd(
@@ -6368,15 +6738,23 @@ static inline void
 run_active_expert_f16_f32acc(const SharedMoEWeights &shared,
                              const PackedWeightsF16 &pw,
                              const MoECompactStateF16F32Acc &st, int e,
-                             float out_wdl[3]) {
+                             float out_wdl[3],
+                             const float *curGlobal = nullptr) {
   const auto &ex = shared.experts[(size_t)e];
+  const float *hIn = st.hiddenAcc[(size_t)e].data();
+  alignas(64) float hWithGlobal[NET_EXPERT_HIDDEN];
+  if (shared.globalInjectMode == GlobalInjectMode::ExpertHidden) {
+    add_expert_global_proj_simd(hIn, pw.exWGlobalT[(size_t)e].data(),
+                                curGlobal, hWithGlobal);
+    hIn = hWithGlobal;
+  }
   if (ex.eh2 == 64) {
     run_expert_head_f16_fhm_simd(
-        st.hiddenAcc[(size_t)e].data(), pw.experts[(size_t)e].wH2T.data(),
+        hIn, pw.experts[(size_t)e].wH2T.data(),
         ex.bH2.data(), ex.wWdl.data(), ex.bWdl.data(), NET_EXPERT_HIDDEN,
         out_wdl);
   } else {
-    run_expert_head_simd(st.hiddenAcc[(size_t)e].data(), ex.wWdl.data(),
+    run_expert_head_simd(hIn, ex.wWdl.data(),
                          ex.bWdl.data(), NET_EXPERT_HIDDEN, out_wdl,
                          ex.wH2.data(), ex.bH2.data(), ex.eh2);
   }
@@ -6386,10 +6764,11 @@ static inline void
 run_top2_experts_f16_f32acc(const SharedMoEWeights &shared,
                             const PackedWeightsF16 &pw,
                             const MoECompactStateF16F32Acc &st, int e0, int e1,
-                            float w0, float w1, float out_wdl[3]) {
+                            float w0, float w1, float out_wdl[3],
+                            const float *curGlobal = nullptr) {
   float wdl0[3], wdl1[3];
-  run_active_expert_f16_f32acc(shared, pw, st, e0, wdl0);
-  run_active_expert_f16_f32acc(shared, pw, st, e1, wdl1);
+  run_active_expert_f16_f32acc(shared, pw, st, e0, wdl0, curGlobal);
+  run_active_expert_f16_f32acc(shared, pw, st, e1, wdl1, curGlobal);
   for (int o = 0; o < 3; ++o)
     out_wdl[o] = w0 * wdl0[o] + w1 * wdl1[o];
 }
@@ -6427,6 +6806,7 @@ struct MoEDoubleAccumulator {
   int branchMid = NET_BRANCH_DIM;
   int ebo = NET_EXPERT_BOTTLENECK;
   int eh2 = 0;
+  GlobalInjectMode globalInjectMode = GlobalInjectMode::Mixer;
 
   const SharedMoEWeights *weights = nullptr;
   std::shared_ptr<SharedMoEWeights> ownedWeights{};
@@ -7123,9 +7503,12 @@ struct MoEDoubleAccumulator {
 
     // 3) Build post-ReLU mixer cache.
     auto tRelu0 = profile_now();
+    const bool globalsInHead =
+        (shared.globalInjectMode == GlobalInjectMode::ExpertHidden);
     for (int oc = 0; oc < nf; ++oc) {
-      const float g = global_proj_at(oc, inp.global);
-      oldGproj[(size_t)oc] = g;
+      const float g = globalsInHead ? 0.0f : global_proj_at(oc, inp.global);
+      if (!globalsInHead)
+        oldGproj[(size_t)oc] = g;
       for (int sq = 0; sq < 64; ++sq) {
         const float v = mixerLinearAccum[(size_t)oc * 64 + sq] + g;
         mixerReluCache[(size_t)oc * 64 + sq] = std::max(0.0f, v);
@@ -7148,7 +7531,8 @@ struct MoEDoubleAccumulator {
     auto tEx1 = profile_now();
     profile.fullExpertCacheUs += profile_us(tEx0, tEx1);
 
-    std::memcpy(oldGlobalV.data(), inp.global, sizeof(float) * nGlobals);
+    if (!globalsInHead)
+      std::memcpy(oldGlobalV.data(), inp.global, sizeof(float) * nGlobals);
 
     initialized = true;
   }
@@ -7278,25 +7662,31 @@ struct MoEDoubleAccumulator {
     profile.incBypassDeltaUs += profile_us(tB0, tB1);
 
     // C) Per-channel global projection delta check + vectorized dense ReLU.
+    const bool globalsInHead =
+        (shared.globalInjectMode == GlobalInjectMode::ExpertHidden);
     auto tCD0 = profile_now();
-    const bool rawGlobalsMatch = (std::memcmp(cur.global, oldGlobalV.data(),
-                                              sizeof(float) * nGlobals) == 0);
-    if (rawGlobalsMatch) {
-      std::memcpy(scratchGproj.data(), oldGproj.data(), sizeof(float) * nf);
-    } else {
-      for (int oc = 0; oc < nf; ++oc)
-        scratchGproj[(size_t)oc] = global_proj_at(oc, cur.global);
+    const bool rawGlobalsMatch =
+        globalsInHead || (std::memcmp(cur.global, oldGlobalV.data(),
+                                      sizeof(float) * nGlobals) == 0);
+    if (!globalsInHead) {
+      if (rawGlobalsMatch) {
+        std::memcpy(scratchGproj.data(), oldGproj.data(), sizeof(float) * nf);
+      } else {
+        for (int oc = 0; oc < nf; ++oc)
+          scratchGproj[(size_t)oc] = global_proj_at(oc, cur.global);
+      }
     }
     auto tCD1 = profile_now();
     profile.incGlobalReluUs += profile_us(tCD0, tCD1);
-    std::memcpy(oldGlobalV.data(), cur.global, sizeof(float) * nGlobals);
+    if (!globalsInHead)
+      std::memcpy(oldGlobalV.data(), cur.global, sizeof(float) * nGlobals);
 
     std::array<uint64_t, kMaxMixerOut> chanMasks{};
     std::array<uint8_t, kMaxMixerOut> chanGlobalChanged{};
     bool allDense = true;
     for (int oc = 0; oc < nf; ++oc) {
       const bool chGlobalChanged =
-          !rawGlobalsMatch &&
+          !globalsInHead && !rawGlobalsMatch &&
           (std::abs(scratchGproj[(size_t)oc] - oldGproj[(size_t)oc]) > 1e-8f);
       chanGlobalChanged[(size_t)oc] = chGlobalChanged ? 1u : 0u;
       const uint64_t cm = chGlobalChanged ? ~0ULL : dirty_sq_mask;
@@ -7313,8 +7703,11 @@ struct MoEDoubleAccumulator {
     bool any_mixer_delta = false;
     uint64_t delta_sq_mask = 0ULL;
     for (int oc = 0; oc < nf; ++oc) {
-      const float gb = chanGlobalChanged[(size_t)oc] ? scratchGproj[(size_t)oc]
-                                                     : oldGproj[(size_t)oc];
+      const float gb = globalsInHead
+                           ? 0.0f
+                           : (chanGlobalChanged[(size_t)oc]
+                                  ? scratchGproj[(size_t)oc]
+                                  : oldGproj[(size_t)oc]);
       uint64_t mask = chanMasks[(size_t)oc];
       if (mask == 0ULL)
         continue;
@@ -7710,9 +8103,23 @@ struct MoEDoubleAccumulator {
    * @param out_wdl A 3-element float array where the un-normalized WDL logits
    * will be stored.
    */
-  void run_active_expert(int e, float out_wdl[3]) {
-    const auto &ex = shared_weights().experts[(size_t)e];
-    run_expert_head_simd(hiddenAcc[(size_t)e].data(), ex.wWdl.data(),
+  void run_active_expert(int e, float out_wdl[3],
+                         const float *curGlobal = nullptr) {
+    const auto &shared = shared_weights();
+    const auto &ex = shared.experts[(size_t)e];
+    const float *hIn = hiddenAcc[(size_t)e].data();
+    alignas(64) float hWithGlobal[NET_EXPERT_HIDDEN];
+    if (shared.globalInjectMode == GlobalInjectMode::ExpertHidden) {
+      for (int h = 0; h < eh; ++h) {
+        float s = hIn[h];
+        const float *w = &ex.wGlobal[(size_t)h * nGlobals];
+        for (int i = 0; i < nGlobals; ++i)
+          s += w[i] * curGlobal[i];
+        hWithGlobal[h] = s;
+      }
+      hIn = hWithGlobal;
+    }
+    run_expert_head_simd(hIn, ex.wWdl.data(),
                          ex.bWdl.data(), eh, out_wdl, ex.wH2.data(),
                          ex.bH2.data(), ex.eh2);
   }
@@ -7730,11 +8137,12 @@ struct MoEDoubleAccumulator {
    * @param w1 Routing weight (probability) for the second-best expert.
    * @param out_wdl Array to store the combined WDL logits.
    */
-  void run_top2_experts(int e0, int e1, float w0, float w1, float out_wdl[3]) {
+  void run_top2_experts(int e0, int e1, float w0, float w1, float out_wdl[3],
+                        const float *curGlobal = nullptr) {
     float wdl0[3] = {0.0f, 0.0f, 0.0f};
     float wdl1[3] = {0.0f, 0.0f, 0.0f};
-    run_active_expert(e0, wdl0);
-    run_active_expert(e1, wdl1);
+    run_active_expert(e0, wdl0, curGlobal);
+    run_active_expert(e1, wdl1, curGlobal);
     for (int o = 0; o < 3; ++o)
       out_wdl[o] = w0 * wdl0[o] + w1 * wdl1[o];
   }
